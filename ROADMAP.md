@@ -3,7 +3,7 @@
 Goal: native arm64 build that holds **≥ 30 FPS in the front-end menus and in
 active campaign missions**, with no CPU fallback in steady state.
 
-Where we are (2026-11-25, branch `apple-silicon/bringup`):
+Where we are (2026-12-12, branch `apple-silicon/bringup`):
 
 - `nv2a_metal.mm` is a GPU-resident Metal renderer. It has exact visibility
   counts, cube maps, stencil (`Depth32Float_Stencil8`) and fog factors that
@@ -16,16 +16,22 @@ Where we are (2026-11-25, branch `apple-silicon/bringup`):
   | + G8B8 render targets | 7.3* | 8,186 | 1,364 (border colour) |
   | + any texture border colour | 10.0 | 11,852 | 0 |
   | + GPU render-to-texture (colour) | 12.0 | 1,600 | 0 |
-  | + GPU depth-as-texture | **12.9** | **833** (≈1/frame) | **0** |
+  | + GPU depth-as-texture | 12.9 | 833 (≈1/frame) | 0 |
+  | + GPU vertex programs | **52.4** | 3,534 (≈1/frame) | **0** |
 
   \*Different screen from the earlier ~9.4: keypresses were not delivered.
-- The menu now has no fallbacks and no mid-frame GPU waits. The pushbuffer
-  thread is CPU-bound, and **~68% of it is CPU vertex programs**
-  (`execute_program`). That is Phase 3 and now the biggest item.
+- The menu has no fallbacks, no mid-frame GPU waits and no CPU vertex
+  programs: all 30 title programs compile to MSL in about 0.5 s in total,
+  and only the ~100 draws issued during those compiles use the CPU
+  interpreter. Vertex programs alone took it from 12.7 to 52.4 FPS (A/B with
+  `RECOMP_METAL_VERTEX_PROGRAMS=0`, same build). The pushbuffer thread now
+  mostly waits. The busiest remaining CPU work is the audio DSP emulator
+  (`dsp56k_*`) and attribute fetching (`fetch_attr`).
 - `RECOMP_PERF=1` logs `[PERF]`, `[PERF-VISIBILITY]` and `[NV2A-METAL]` lines:
   accepted and declined draws, declines grouped by reason, render-to-texture
   blits and reuses, sampled declines, and textures that force a write-back.
-- Missions have not been measured yet.
+- Missions have not been measured yet. The probe still cannot press keys to
+  get past the title screen (see Phase 0).
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
@@ -112,18 +118,22 @@ per-frame sync, uploads and vertex work (Phase 3).
 
 ## Phase 3: GPU vertex work
 
-- [ ] **Run NV2A vertex programs on the GPU**, as the D3D11 backend already
-  does (`nv2a_gpu_draw_program_indexed`, `nv2a_gpu_draw_buffers` in
-  `nv2a_gpu_d3d11.c`).
-  - Implement the optional `draw_program_indexed` and `draw_buffers` hooks in
-    `Nv2aBackend` for Metal.
-  - Translate vertex-shader microcode to MSL once per program hash, sharing the
-    decoder with the D3D11 HLSL generator where possible.
-  - Upload the 192 constant registers as one buffer per draw from an upload
-    ring.
-  - Cover fixed-function transform and lighting with a generated MSL path, or
-    reuse the D3D11 generator's structure.
-- [ ] **Pass vertex attributes straight through.** Bind guest vertex memory
+- [x] **Run NV2A vertex programs on the GPU** through the
+  `draw_program_indexed` hook. `nv2a_metal_vsh.cpp` translates each program
+  to MSL, following `nv2a_vsh_interp.c` exactly (zero-guarded multiplies,
+  `rcp(0)`, `log(0)`, the ILU-pairs-write-R1 rule). Compiles run in the
+  background with safe math, and a batch stays on the CPU interpreter until
+  its program is ready. The 192 constants go in with `setVertexBytes`.
+  Programs that write constants (`CXT_WRITE`) and the flat legacy colour path
+  stay on the CPU. `RECOMP_METAL_VERTEX_PROGRAMS=0` turns this off and `=sync`
+  compiles before the first draw. `metal_backend_vertex_programs` compares
+  every opcode family, and oD1/oFog in three fog modes, pixel for pixel
+  against the interpreter.
+  - [ ] Fixed-function transform and lighting (`xf_mode` without a program)
+    still runs on the CPU, if MA2 uses it at all. Check in missions.
+- [ ] **Pass vertex attributes straight through** (the `draw_buffers` hook).
+  The CPU still fetches and converts each unique vertex's attributes
+  (`fetch_attr`), now the largest pushbuffer cost. Bind guest vertex memory
   (unified memory) as `MTLBuffer` ranges, or copy it into a ring, instead of
   decoding vertices on the CPU. Handle the NV2A attribute formats
   (`CMP`/packed normals, `S32K`, `UB_OGL` vs `UB_D3D`) in the vertex fetch.
