@@ -104,7 +104,7 @@ There is an early native port for Apple Silicon Macs (arm64 macOS) on the `apple
 Where it stands:
 
 - The game boots from your own disc, reaches the menus and loads into the first mission. Scripted movement, camera and firing work there.
-- Graphics go through Metal, with the original CPU renderer kept as a reference and fallback. The title menu now draws entirely on the GPU, vertex programs included, at about 50 FPS. Missions haven't been measured yet, and the goal is 30 FPS there too.
+- Graphics go through Metal, with the original CPU renderer kept as a reference and fallback. The title menu now draws entirely on the GPU, vertex programs included, at about 50 FPS. The first mission runs at about 23 FPS; the goal there is 30.
 - Sound runs through SDL, but nobody has checked yet that it actually plays properly. Physical controllers, cutscene video quality and quitting cleanly also still need work.
 - The installer and scenario editor are still Windows only.
 

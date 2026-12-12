@@ -32,8 +32,19 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
 - `RECOMP_PERF=1` logs `[PERF]`, `[PERF-VISIBILITY]` and `[NV2A-METAL]` lines:
   accepted and declined draws, declines grouped by reason, render-to-texture
   blits and reuses, sampled declines, and textures that force a write-back.
-- Missions have not been measured yet. The probe still cannot press keys to
-  get past the title screen (see Phase 0).
+- First mission (`perf_probe.sh --mission`, 60 s from player control; the
+  player stands at the mortar tutorial prompt):
+
+  | Step | Median FPS | GPU waits / frame | Declined draws / frame |
+  |---|---|---|---|
+  | GPU attribute fetch (menu state of the art) | 9.5 | ~11 | ~73 (surface 47, texture_format 24, primitive 2) |
+  | + anisotropic textures on the GPU | 12.3 | ~9 | ~51 (surface 44, 3D texture 6) |
+  | + swizzled render targets resident | **23.5** | ~7.6 | **~6.7** (3D texture 5.9, line strip 0.8) |
+
+  The remaining declines still cost a sync, write-back and reload each:
+  `nv2a_dispatch_sync_all` waits are about a quarter of the pushbuffer
+  thread, and `registered_depth_transfer` (the CPU path's depth copy) and
+  resident reloads most of the rest.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
@@ -57,15 +68,15 @@ decline per frame can cost more than the rest of the frame.
   paths). It runs an isolated HOME with `RECOMP_PERF=1`, waits for drawing,
   captures N seconds plus an optional `sample` profile, and prints FPS, the
   last Metal counters and decline samples.
-  - [ ] Input: keypresses use System Events, which needs Accessibility
-    permission for the terminal. Grant it, or add an in-process scripted input
-    hook, so runs can reach the main menu and a mission.
+  - [x] Input goes through `RECOMP_UI_LIVE` (in-process). `--mission` taps
+    Return until `RECOMP_BOT_DIAG` reports the player's look component
+    (about 290 s after launch: the opening cinematic does not skip), then
+    measures. `--dump-every N` saves frames to check the scene.
   - [ ] Add p50/p99 frame time (needs per-frame timestamps, not the 5 s
     `[PERF]` average).
 - [ ] **Fixed benchmark scenes.** Pick three and keep them:
   1. main menu idle,
-  2. first mission, first 60 s after the HUD appears (reuse the
-     `RECOMP_BOT_DIAG` route),
+  2. first mission, first 60 s after the HUD appears (`--mission`; done),
   3. a heavy combat or explosion moment.
 - [ ] **Profiling recipe.** Run `sample $(pgrep -x mechassault2_recomp_guest)`
   for CPU, with the Metal System Trace in Instruments for GPU and command
@@ -104,9 +115,19 @@ per-frame sync, uploads and vertex work (Phase 3).
 
 ## Phase 2: Mission coverage
 
-- [ ] Run the mission scenes and rank the remaining declines by frequency and
-  cost: `texture_format`, `texture_stage`, `polygon_offset`, `alias`,
-  `clip_overflow`, `non_finite`, and so on.
+- [x] Run the first mission and rank its declines (table above).
+- [x] Anisotropic textures (CONTROL0 log2 anisotropy with linear filters)
+  set the sampler's `maxAnisotropy`, as D3D11 does; only a custom border
+  colour still declines.
+- [x] Swizzled (type 2) A8R8G8B8 render targets are resident: Morton-order
+  load and write-back with the CPU rasterizer's masks, and single-level
+  `0x06`/`0x07` textures of the same address and extent are GPU copies.
+  Depth with a swizzled colour target still declines.
+- [ ] **3D (volume) textures**, about 6 declines a frame in the first
+  mission: `fmt1a/64x64/lv7/dim3` on a fixed-function draw
+  (`program=00002`). Needs `texture3d` bindings in the generated shader and a
+  3D Morton decode.
+- [ ] Line strips (`prim=4`, about 1 a frame).
 - [ ] Close declines in order of cost. Likely candidates:
   - more texture formats (palettized P8, YUY2/UYVY, compressed formats on
     linear surfaces),
@@ -153,9 +174,10 @@ per-frame sync, uploads and vertex work (Phase 3).
 
 ## Phase 4: Textures and uploads
 
-- [ ] Extend GPU render-to-texture to swizzled formats (`0x06`/`0x07`/`0x28`)
-  and to sub-rectangles of a surface, if missions use them. Watch for
-  `[NV2A-METAL] texture writeback` lines.
+- [x] GPU render-to-texture for swizzled `0x06`/`0x07` (Phase 2).
+- [ ] `0x28` (SZ_G8B8) and sub-rectangles of a surface, if a scene uses
+  them. Watch for `[NV2A-METAL] texture writeback` lines (none in the first
+  mission).
 
 - [ ] **Faster texture-cache misses.** Decoding currently runs one texel at a
   time.
@@ -232,7 +254,8 @@ per-frame sync, uploads and vertex work (Phase 3).
 - [ ] Uncapped or 60 FPS mode, only if game logic tolerates it. Several
   toolkit ports run at 60 (Gladius on Apple Silicon at 60 fps; TimeSplitters 2
   and BLiNX at 60 fps under recompose).
-- [ ] Anisotropic filtering and FSR or other upscaling shader profiles, as in
+- [ ] User-selectable anisotropic filtering (the guest's own level is
+  honoured since Phase 2) and FSR or other upscaling shader profiles, as in
   blinx2-recomp.
 - [ ] An optional in-game FPS overlay key (Gladius uses F9 for FPS and F10 for
   the frame cap).
