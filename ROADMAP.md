@@ -39,7 +39,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   |---|---|---|---|
   | GPU attribute fetch (menu state of the art) | 9.5 | ~11 | ~73 (surface 47, texture_format 24, primitive 2) |
   | + anisotropic textures on the GPU | 12.3 | ~9 | ~51 (surface 44, 3D texture 6) |
-  | + swizzled render targets resident | **23.5** | ~7.6 | **~6.7** (3D texture 5.9, line strip 0.8) |
+  | + swizzled render targets resident | 23.5 | ~7.6 | ~6.7 (3D texture 5.9, line strip 0.8) |
+  | + 3D (volume) textures on the GPU | **39.7** | ~5.2 | **~1.4** (line strip) |
 
   The remaining declines still cost a sync, write-back and reload each:
   `nv2a_dispatch_sync_all` waits are about a quarter of the pushbuffer
@@ -123,11 +124,14 @@ per-frame sync, uploads and vertex work (Phase 3).
   load and write-back with the CPU rasterizer's masks, and single-level
   `0x06`/`0x07` textures of the same address and extent are GPU copies.
   Depth with a swizzled colour target still declines.
-- [ ] **3D (volume) textures**, about 6 declines a frame in the first
-  mission: `fmt1a/64x64/lv7/dim3` on a fixed-function draw
-  (`program=00002`). Needs `texture3d` bindings in the generated shader and a
-  3D Morton decode.
-- [ ] Line strips (`prim=4`, about 1 a frame).
+- [x] **3D (volume) textures** (`fmt1a/64x64/lv7/dim3`, stage 0 PROJECT3D):
+  swizzled or compressed volumes upload as Metal 3D textures with every
+  level, bound at `texture(8 + stage)`, and the sampler honours W
+  addressing. Volumes in other stage modes (the CPU samples them at w = 0),
+  linear volumes and custom W borders still decline. First mission
+  23.5 -> 39.7 FPS median.
+- [ ] Line strips (`prim=4`, about 1.4 a frame): now the only mission
+  decline (`n=6`, untextured, alpha-blended).
 - [ ] Close declines in order of cost. Likely candidates:
   - more texture formats (palettized P8, YUY2/UYVY, compressed formats on
     linear surfaces),
