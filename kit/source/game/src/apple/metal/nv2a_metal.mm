@@ -85,6 +85,7 @@ struct Surface {
 
 struct Geometry {
     uint32_t width, height, x, y, w, h;
+    bool swizzled = false;  // type-2 surface: Morton order, whole extent from the format
 };
 
 struct Vertex {
@@ -185,6 +186,7 @@ struct Resident {
     uint64_t offset = 0;
     size_t bytes = 0;
     bool depth = false;
+    bool swizzled = false; // Morton order in guest RAM; pitch is width * bpp
     bool stale = false;   // guest RAM is newer than the texture
     Rect dirty;           // texture is newer than guest RAM here
     uint64_t serial = 0;  // unique per resident surface
@@ -424,9 +426,21 @@ static void fail(Ma2MetalRenderer *m, Failure kind, const char *detail,
 
 static bool geometry(const Nv2aGpuState *s, Geometry &g)
 {
-    if (!s || (s->format & 0xf000u) || ((s->format >> 8) & 15u) > 1u)
+    if (!s || (s->format & 0xf000u) || ((s->format >> 8) & 15u) > 2u)
         return false;
     uint32_t format = s->format & 15u;
+    if (((s->format >> 8) & 15u) == 2u) {
+        // Swizzled render target (A8R8G8B8 only): Morton order over the
+        // power-of-two extent in the format word; the pitch is unused.
+        uint32_t width = 1u << ((s->format >> 16) & 15u);
+        uint32_t height = 1u << ((s->format >> 24) & 15u);
+        if (format != kColorA8R8G8B8 || s->bpp != 4 ||
+            width > kMaxExtent || height > kMaxExtent || !s->clip_w || !s->clip_h ||
+            (uint64_t)s->clip_x + s->clip_w > width || (uint64_t)s->clip_y + s->clip_h > height)
+            return false;
+        g = {width, height, s->clip_x, s->clip_y, s->clip_w, s->clip_h, true};
+        return true;
+    }
     if (!((format == kColorA8R8G8B8 && s->bpp == 4) ||
           ((format == kColorR5G6B5 || format == kColorG8B8) && s->bpp == 2)) ||
         !s->pitch || s->pitch % s->bpp)
@@ -456,6 +470,20 @@ static bool mapped_surface(uint32_t va, uint32_t pitch, uint32_t bpp,
     if (!base) return false;
     out = {va, pitch, bpp, (size_t)bytes, static_cast<uint8_t *>(base)};
     return true;
+}
+
+/* The guest colour surface a draw or clear writes. A swizzled one spans its
+ * whole extent whatever the clip, since Morton order scatters every row. */
+static uint32_t color_pitch(const Nv2aGpuState *s, const Geometry &g)
+{
+    return g.swizzled ? g.width * s->bpp : s->pitch;
+}
+
+static bool color_surface_of(const Nv2aGpuState *s, const Geometry &g, Surface &out)
+{
+    if (!g.swizzled) return mapped_surface(s->color_va, s->pitch, s->bpp, g, out);
+    Geometry whole = {g.width, g.height, 0, 0, g.width, g.height, true};
+    return mapped_surface(s->color_va, color_pitch(s, g), s->bpp, whole, out);
 }
 
 static bool overlap(const Surface &a, const Surface &b)
@@ -735,7 +763,20 @@ static bool write_back_color(Ma2MetalRenderer *m, Resident &r)
     }
     ++m->color_writebacks;
     MTLRegion region = MTLRegionMake2D(d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0);
-    if (r.bpp == 4) {
+    if (r.swizzled) {
+        // Texel (x, y) lives at the Morton offset the CPU rasterizer uses.
+        uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0, mx, my;
+        std::vector<uint32_t> pixels((size_t)w * h);
+        [r.texture getBytes:pixels.data() bytesPerRow:(NSUInteger)w * 4
+                 fromRegion:region mipmapLevel:0];
+        xbox_swizzle_masks(r.width, r.height, &mx, &my);
+        uint32_t oy = swizzle_deposit(d.y0, my);
+        for (uint32_t y = 0; y < h; ++y, oy = (oy - my) & my) {
+            uint32_t ox = swizzle_deposit(d.x0, mx);
+            for (uint32_t x = 0; x < w; ++x, ox = (ox - mx) & mx)
+                memcpy(base + (size_t)(ox | oy) * 4, &pixels[(size_t)y * w + x], 4);
+        }
+    } else if (r.bpp == 4) {
         [r.texture getBytes:base + (size_t)d.y0 * r.pitch + (size_t)d.x0 * 4
                 bytesPerRow:r.pitch fromRegion:region mipmapLevel:0];
     } else {
@@ -779,7 +820,19 @@ static bool load(Ma2MetalRenderer *m, Resident &r)
         ++m->color_loads;
         ++r.version;
         MTLRegion region = MTLRegionMake2D(0, 0, r.width, r.height);
-        if (r.bpp == 4) {
+        if (r.swizzled) {
+            uint32_t mx, my;
+            std::vector<uint32_t> pixels((size_t)r.width * r.height);
+            xbox_swizzle_masks(r.width, r.height, &mx, &my);
+            uint32_t oy = 0;
+            for (uint32_t y = 0; y < r.height; ++y, oy = (oy - my) & my) {
+                uint32_t ox = 0;
+                for (uint32_t x = 0; x < r.width; ++x, ox = (ox - mx) & mx)
+                    memcpy(&pixels[(size_t)y * r.width + x], base + (size_t)(ox | oy) * 4, 4);
+            }
+            [r.texture replaceRegion:region mipmapLevel:0 withBytes:pixels.data()
+                         bytesPerRow:(NSUInteger)r.width * 4];
+        } else if (r.bpp == 4) {
             [r.texture replaceRegion:region mipmapLevel:0 withBytes:base bytesPerRow:r.pitch];
         } else {
             // G8B8 expands to A=1, R=0, G:B from the guest's 16 bits.
@@ -913,13 +966,14 @@ static uint32_t texture_extent(uint32_t needed)
  * when the surface cannot be represented; no GPU command has been issued. */
 static Resident *resident(Ma2MetalRenderer *m, bool depth, uint32_t va, uint32_t pitch,
                           uint32_t bpp, uint32_t format, uint32_t height,
-                          const Resident *keep, bool &declined)
+                          const Resident *keep, bool &declined, bool swizzled = false)
 {
     declined = false;
     uint32_t width = pitch / bpp;
     for (auto &surface : m->surfaces) {
         Resident &r = *surface;
-        if (r.depth != depth || r.va != va || r.pitch != pitch || r.format != format) continue;
+        if (r.depth != depth || r.va != va || r.pitch != pitch || r.format != format ||
+            r.swizzled != swizzled) continue;
         if (r.height >= height) {
             if (r.stale && !load(m, r)) return nullptr;
             return &r;
@@ -955,6 +1009,7 @@ static Resident *resident(Ma2MetalRenderer *m, bool depth, uint32_t va, uint32_t
     r->width = width; r->height = height;
     r->domain = domain; r->offset = offset; r->bytes = mapped.bytes;
     r->depth = depth;
+    r->swizzled = swizzled;
     r->serial = ++m->resident_ids;
     r->texture = surface_texture(m, depth, format, texture_extent(width), texture_extent(height));
     if (!r->texture || !load(m, *r)) return nullptr;
@@ -1381,16 +1436,19 @@ static int clear_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, uint32_t mask,
     if (cformat == kColorR5G6B5)
         return clear_unresident(m, s, g, mask, color, depth_value,
                                 color_write, depth_write, stencil_write);
+    // A swizzled colour target's depth layout is not modelled.
+    if (g.swizzled && (depth_write || stencil_write)) return 0;
 
     Surface color_surface = {}, z_surface = {};
-    if (color_write && !mapped_surface(s->color_va, s->pitch, s->bpp, g, color_surface)) return 0;
+    if (color_write && !color_surface_of(s, g, color_surface)) return 0;
     if ((depth_write || stencil_write) && !depth_surface(s, g, z_surface)) return 0;
     if (color_write && (depth_write || stencil_write) && overlap(color_surface, z_surface)) return 0;
 
     bool declined = false;
     Resident *target = nullptr, *depth = nullptr;
     if (color_write) {
-        target = resident(m, false, s->color_va, s->pitch, s->bpp, cformat, g.height, nullptr, declined);
+        target = resident(m, false, s->color_va, color_pitch(s, g), s->bpp, cformat, g.height,
+                          nullptr, declined, g.swizzled);
         if (!target) return declined && !m->failed ? 0 : 1;
     }
     if (depth_write || stencil_write) {
@@ -1763,9 +1821,10 @@ static bool encode_depth_pack(Ma2MetalRenderer *m, Resident &source, SurfaceCopy
 
 /* Render to texture: a linear texture that is exactly a resident colour
  * surface is copied on the GPU, in command order, instead of written back,
- * waited for and decoded texel by texel. Channels match the CPU decoder:
- * LIN_A8R8G8B8 and LIN_G8B8 (0xFF000000 | G:B) are the resident texels as
- * stored; LIN_X8R8G8B8 reads alpha as one. A Z24S8 depth surface read as
+ * waited for and decoded texel by texel. So is a single-level swizzled
+ * A8R8G8B8/X8R8G8B8 texture with a swizzled surface's address and extent.
+ * Channels match the CPU decoder: A8R8G8B8 and LIN_G8B8 (0xFF000000 | G:B)
+ * are the resident texels as stored; X8R8G8B8 reads alpha as one. A Z24S8 depth surface read as
  * LIN_A8R8G8B8/X8R8G8B8 is packed to its guest dwords by a compute pass.
  * Returns 0 when not applicable. */
 static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
@@ -1774,18 +1833,22 @@ static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
     const Nv2aGpuTexture &t = upload.levels[0].descriptor;
     if (upload.cube || upload.levels.size() != 1) return 0;
     uint32_t surface_format;
+    bool swizzled = false;
     switch (t.color) {
     case 0x12: case 0x1E: surface_format = kColorA8R8G8B8; break;
     case 0x17: surface_format = kColorG8B8; break;
+    case 0x06: case 0x07: surface_format = kColorA8R8G8B8; swizzled = true; break;
     default: return 0;
     }
     Resident *source = nullptr;
     for (auto &surface : m->surfaces) {
         Resident &r = *surface;
-        bool format_ok = r.depth ? r.format == 2 && surface_format == kColorA8R8G8B8
-                                 : r.format == surface_format;
-        if (format_ok && r.va == t.offset && r.pitch == t.pitch &&
-            t.width <= r.width && t.height <= r.height) {
+        bool format_ok = r.depth ? r.format == 2 && surface_format == kColorA8R8G8B8 && !swizzled
+                                 : r.format == surface_format && r.swizzled == swizzled;
+        // A swizzled texture's layout depends on its extent: it must be the surface's.
+        bool extent_ok = swizzled ? t.width == r.width && t.height == r.height
+                                  : r.pitch == t.pitch && t.width <= r.width && t.height <= r.height;
+        if (format_ok && r.va == t.offset && extent_ok) {
             source = &r;
             break;
         }
@@ -1813,7 +1876,7 @@ static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
                                         width:t.width height:t.height mipmapped:NO];
         desc.usage = MTLTextureUsageShaderRead;
         desc.storageMode = MTLStorageModePrivate;
-        if (t.color == 0x1E)
+        if (t.color == 0x1E || t.color == 0x07)
             desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
                                                          MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
         copy.texture = [m->device newTextureWithDescriptor:desc];
@@ -2373,6 +2436,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     if (!draw_depth_stencil(s, test) || (s->stencil_test && zformat_check != 2))
         return decline_draw(m, s->stencil_test ? DeclineStencil : DeclineState, s, v, count, primitive);
     bool needs_depth = s->depth_test || s->stencil_test;
+    if (needs_depth && g.swizzled) return decline_draw(m, DeclineSurface, s, v, count, primitive);
     if (s->polygon_offset_enable) return decline(m, DeclinePolygonOffset);
     if ((s->alpha_test && !(s->use_rc || s->textured)) ||
         (s->color_mask & ~0x01010101u))
@@ -2396,7 +2460,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             !blend_operation(s->blend_equation, op)) return decline(m, DeclineState);
     }
     Surface color_surface = {}, z_surface = {};
-    if (!mapped_surface(s->color_va, s->pitch, s->bpp, g, color_surface)) return decline(m, DeclineSurface);
+    if (!color_surface_of(s, g, color_surface)) return decline(m, DeclineSurface);
     if (needs_depth && !depth_surface(s, g, z_surface)) return decline(m, DeclineSurface);
     if (needs_depth && overlap(color_surface, z_surface)) return decline(m, DeclineAlias);
     std::vector<Vertex> vertices;
@@ -2478,8 +2542,8 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         }
     }
     bool declined = false;
-    Resident *target = resident(m, false, s->color_va, s->pitch, s->bpp, cformat, g.height,
-                                nullptr, declined);
+    Resident *target = resident(m, false, s->color_va, color_pitch(s, g), s->bpp, cformat, g.height,
+                                nullptr, declined, g.swizzled);
     if (!target) return declined && !m->failed ? decline(m, DeclineSurface) : 1;
     Resident *depth = nullptr;
     if (needs_depth) {

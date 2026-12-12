@@ -1166,6 +1166,93 @@ static bool render_to_texture_tests(Ma2MetalRenderer *renderer)
     return true;
 }
 
+/* Byte offset of texel (x, y) in a swizzled (Morton order) surface,
+ * computed independently of the runtime's swizzle helpers: x and y bits
+ * interleave from bit 0, x first, while each axis still has bits. */
+static uint32_t morton(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    uint32_t out = 0, shift = 0;
+    for (uint32_t bit = 1; bit < width || bit < height; bit <<= 1) {
+        if (bit < width) out |= (x & bit ? 1u : 0u) << shift++;
+        if (bit < height) out |= (y & bit ? 1u : 0u) << shift++;
+    }
+    return out * 4;
+}
+
+/* Swizzled render targets stay resident: they load from and write back to
+ * guest RAM in Morton order, and a swizzled texture with the surface's
+ * address and extent is copied on the GPU (the texel callback fails if it
+ * is ever called). */
+static bool swizzled_target_tests(Ma2MetalRenderer *renderer)
+{
+    Nv2aGpuState target = state();
+    target.color_va = OTHER; target.pitch = 2048; target.bpp = 4;
+    target.format = 0x02030228;  // A8R8G8B8, swizzled, 8x4
+    target.clip_x = 2; target.clip_y = 1; target.clip_w = 3; target.clip_h = 2;
+    auto pattern = [](uint32_t x, uint32_t y) { return 0xff000000u | x << 8 | y; };
+    auto expected = [&](uint32_t x, uint32_t y) {
+        if (x >= 3 && y >= 2) return 0xffff8000u;                  // the triangle
+        if (x >= 2 && x < 5 && y >= 1 && y < 3) return 0x80402010u; // the clear
+        return pattern(x, y);
+    };
+    uint8_t *ram = memory(OTHER, 8 * 4 * 4);
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 8; ++x) {
+            uint32_t value = pattern(x, y);
+            std::memcpy(ram + morton(x, y, 8, 4), &value, 4);
+        }
+    CHECK(nv2a_dispatch_clear(&target, 0xf0, 0x80402010, 0));
+    target.clip_x = 0; target.clip_y = 0; target.clip_w = 8; target.clip_h = 4;
+    Nv2aVshOutput v[3];
+    make_triangle(v, 0, 1, 0.5f, 0, 1);  // covers x >= 3, y >= 2 of 8x4
+    CHECK(nv2a_dispatch_draw(&target, v, 3, 5, nullptr));
+    ram = memory(OTHER, 8 * 4 * 4);
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 8; ++x) {
+            uint32_t value = 0;
+            std::memcpy(&value, ram + morton(x, y, 8, 4), 4);
+            if (value != expected(x, y))
+                std::fprintf(stderr, "swizzled (%u,%u): got %08x, expected %08x\n",
+                             x, y, value, expected(x, y));
+            CHECK(value == expected(x, y));
+        }
+
+    // Depth with a swizzled colour target is not modelled: both decline.
+    Nv2aGpuState depth = target;
+    depth.depth_test = 1;
+    CHECK(!nv2a_dispatch_draw(&depth, v, 3, 5, nullptr));
+    CHECK(!nv2a_dispatch_clear(&target, 0xf3, 0, 0));
+
+    Nv2aGpuState s = fixture_state();
+    fixture_vertices(v);
+    s.use_rc = 0; s.textured = 1; s.legacy = 1;
+    s.textures[0] = fixture_texture(1);
+    s.textures[0].offset = OTHER; s.textures[0].width = 8; s.textures[0].height = 4;
+    failing_texel_calls = 0;
+    for (uint32_t texel : {0u, 9u, 17u, 31u}) {
+        uint32_t x = texel % 8, y = texel / 8;
+        for (auto &vertex : v) {
+            vertex.tex[0][0] = (x + 0.5f) / 8; vertex.tex[0][1] = (y + 0.5f) / 4;
+            vertex.tex[0][3] = 1;
+        }
+        s.textures[0].color = 0x06;
+        CHECK(expect_texture_draw(renderer, s, v, failing_texel, expected(x, y)));
+        s.textures[0].color = 0x07;
+        CHECK(expect_texture_draw(renderer, s, v, failing_texel, expected(x, y) | 0xff000000u));
+    }
+    // Contents drawn after a copy reach the next sample.
+    target.clip_x = 1; target.clip_y = 1; target.clip_w = 1; target.clip_h = 1;
+    CHECK(nv2a_dispatch_clear(&target, 0xf0, 0x11223344, 0));
+    for (auto &vertex : v) {
+        vertex.tex[0][0] = 1.5f / 8; vertex.tex[0][1] = 1.5f / 4;
+    }
+    s.textures[0].color = 0x06;
+    CHECK(expect_texture_draw(renderer, s, v, failing_texel, 0x11223344u));
+    CHECK(failing_texel_calls == 0);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
 static bool unsupported_tests(Ma2MetalRenderer *renderer)
 {
     Nv2aGpuState s = state();
@@ -2025,6 +2112,7 @@ int main(int argc, char **argv)
              texture_combiner_tests(renderer) && texture_sampler_tests(renderer) &&
              texture_decoder_tests(renderer) && textured_alpha_depth_tests(renderer) &&
              texture_decline_tests(renderer) && render_to_texture_tests(renderer) &&
+             swizzled_target_tests(renderer) &&
              !nv2a_dispatch_failed();
     }
     else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
