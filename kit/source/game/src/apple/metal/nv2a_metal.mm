@@ -54,6 +54,7 @@ namespace {
 constexpr uint32_t kMaxExtent = 4096;
 constexpr uint32_t kMaxVertices = 4096;
 constexpr uint64_t kMaxTextureBytes = UINT64_C(64) * 1024 * 1024;
+constexpr uint32_t kMaxVolumeExtent = 2048;  // Metal's 3D texture limit
 constexpr size_t kUploadBlock = size_t(16) << 20;
 constexpr size_t kUploadBlocksBeforeSync = 8;
 constexpr uint32_t kVisibilitySlots = 4096;
@@ -137,6 +138,7 @@ struct TextureLevel {
 struct TextureUpload {
     bool sampled = false, mipmapped = false, min_linear = false, mag_linear = false;
     bool cube = false;
+    bool volume = false;       // 3D: levels carry their depth
     uint32_t anisotropy = 1;   // NV2A CONTROL0 log2 max anisotropy, as D3D11 applies it
     float min_lod = 0, max_lod = 0;
     uint64_t span = 0;         // guest bytes behind every level (and face)
@@ -306,6 +308,7 @@ struct Ma2MetalRenderer {
     __strong NSMutableDictionary<NSNumber *, id<MTLDepthStencilState>> *depth_states = nil;
     __strong id<MTLTexture> white = nil;
     __strong id<MTLTexture> white_cube = nil;
+    __strong id<MTLTexture> white_volume = nil;
     __strong id<MTLSamplerState> white_sampler = nil;
 
     std::vector<std::unique_ptr<Resident>> surfaces;
@@ -1599,14 +1602,21 @@ static bool prepare_textures(const Nv2aGpuState *s, Nv2aGpuTexel texel,
         reason = DeclineTextureFormat;
         if (!texel || !t.valid || !t.width || !t.height ||
             t.width > kMaxExtent || t.height > kMaxExtent ||
-            t.dimensionality > 2)
+            t.dimensionality > 3)
             return false;
-        bool border = t.addr_u == 4 || t.addr_v == 4;
+        // Volumes: only PROJECT3D reads the third coordinate. The CPU samples
+        // a volume at w = 0 in every other mode; those draws stay on the CPU.
+        bool volume = t.dimensionality == 3;
+        uint32_t depth = volume ? t.depth : 1;
+        if (volume && (mode != 2 || t.cube || !depth || depth > kMaxVolumeExtent ||
+                       t.width > kMaxVolumeExtent || t.height > kMaxVolumeExtent))
+            return false;
+        bool border = t.addr_u == 4 || t.addr_v == 4 || (volume && t.addr_w == 4);
         // Other border colours are blended in the shader by coverage, which
         // is exact only for one level and one filter, as the CPU samples.
         bool custom_border = border && t.border_color != 0 &&
             t.border_color != 0xff000000u && t.border_color != 0xffffffffu;
-        if (custom_border && t.cube) return false;
+        if (custom_border && (t.cube || volume)) return false;
 
         uint32_t block = d3d8_format_dxt_block_bytes(t.color);
         bool packed = block || d3d8_format_is_swizzled(t.color);
@@ -1616,6 +1626,8 @@ static bool prepare_textures(const Nv2aGpuState *s, Nv2aGpuTexel texel,
         if (!packed && (!t.pitch || row_pixels * texel_bytes > t.pitch)) return false;
         // Cube maps: square swizzled or compressed faces, as the CPU samples them.
         if (t.cube && (!packed || t.width != t.height)) return false;
+        // Volumes: swizzled or compressed, so coordinates are normalised.
+        if (volume && !packed) return false;
 
         uint32_t min_filter = (t.filter >> 16) & 255, mag_filter = (t.filter >> 24) & 15;
         TextureUpload &upload = uploads[stage];
@@ -1637,7 +1649,7 @@ static bool prepare_textures(const Nv2aGpuState *s, Nv2aGpuTexel texel,
         }
         uint32_t levels = upload.mipmapped && t.levels ? std::min(t.levels, 13u) : 1;
         uint32_t max_levels = 1;
-        for (uint32_t extent = std::max(t.width, t.height); extent > 1; extent >>= 1)
+        for (uint32_t extent = std::max({t.width, t.height, depth}); extent > 1; extent >>= 1)
             ++max_levels;
         if (levels > max_levels) return false;
         upload.max_lod = upload.mipmapped ? (float)(levels - 1) : 0;
@@ -1653,17 +1665,19 @@ static bool prepare_textures(const Nv2aGpuState *s, Nv2aGpuTexel texel,
         g.tex_info[stage].value[0] = packed ? 1.0f : 1.0f / t.width;
         g.tex_info[stage].value[1] = packed ? 1.0f : 1.0f / t.height;
         g.tex_info[stage].value[2] = 1;
-        g.tex_info[stage].value[3] = t.cube ? 1.0f : 0.0f;
+        g.tex_info[stage].value[3] = volume ? 2.0f : t.cube ? 1.0f : 0.0f;
+        upload.volume = volume;
 
         uint64_t offset = 0, decoded_bytes = 0;
         upload.levels.reserve(levels);
         for (uint32_t level = 0; level < levels; ++level) {
             uint32_t width = std::max(t.width >> level, 1u);
             uint32_t height = std::max(t.height >> level, 1u);
-            uint64_t bytes = block ? (uint64_t)((width + 3) / 4) * ((height + 3) / 4) * block
-                           : packed ? (uint64_t)width * height * texel_bytes
-                                    : (uint64_t)t.pitch * height;
-            decoded_bytes += (uint64_t)width * height * 4;
+            uint32_t slices = std::max(depth >> level, 1u);
+            uint64_t bytes = (block ? (uint64_t)((width + 3) / 4) * ((height + 3) / 4) * block
+                            : packed ? (uint64_t)width * height * texel_bytes
+                                     : (uint64_t)t.pitch * height) * slices;
+            decoded_bytes += (uint64_t)width * height * slices * 4;
             if (bytes > kMaxTextureBytes || offset + bytes > kMaxTextureBytes ||
                 decoded_bytes > kMaxTextureBytes ||
                 offset + bytes > UINT64_C(0x100000000) - t.offset)
@@ -1672,7 +1686,7 @@ static bool prepare_textures(const Nv2aGpuState *s, Nv2aGpuTexel texel,
             descriptor.offset += (uint32_t)offset;
             descriptor.width = width;
             descriptor.height = height;
-            descriptor.depth = 1;
+            descriptor.depth = slices;
             upload.levels.push_back({descriptor, bytes});
             offset += bytes;
         }
@@ -1711,13 +1725,15 @@ static id<MTLSamplerState> sampler(Ma2MetalRenderer *m, const Nv2aGpuTexture &t,
                    (uint64_t)mip << 8 | (uint64_t)border << 10 |
                    (uint64_t)__builtin_ctz(upload.anisotropy) << 12 |
                    (uint64_t)(uint32_t)(upload.min_lod * 16) << 16 |
-                   (uint64_t)(uint32_t)(upload.max_lod * 16) << 32;
+                   (uint64_t)(uint32_t)(upload.max_lod * 16) << 32 |
+                   (uint64_t)(upload.volume ? t.addr_w & 7 : 0) << 48;
     id<MTLSamplerState> cached = m->samplers[@(key)];
     if (cached) return cached;
     MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
     desc.normalizedCoordinates = YES;
     desc.sAddressMode = texture_address(t.addr_u);
     desc.tAddressMode = texture_address(t.addr_v);
+    desc.rAddressMode = upload.volume ? texture_address(t.addr_w) : MTLSamplerAddressModeClampToEdge;
     desc.minFilter = upload.min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     desc.magFilter = upload.mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     desc.mipFilter = mip == 0 ? MTLSamplerMipFilterNotMipmapped :
@@ -1831,7 +1847,7 @@ static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
                             __strong id<MTLTexture> &out)
 {
     const Nv2aGpuTexture &t = upload.levels[0].descriptor;
-    if (upload.cube || upload.levels.size() != 1) return 0;
+    if (upload.cube || upload.volume || upload.levels.size() != 1) return 0;
     uint32_t surface_format;
     bool swizzled = false;
     switch (t.color) {
@@ -1943,7 +1959,7 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
         return -1;
     uint32_t fields[] = {t.offset, t.width, t.height, t.pitch, t.color, t.palette,
                          (uint32_t)upload.levels.size(), (uint32_t)upload.span,
-                         (uint32_t)upload.cube};
+                         (uint32_t)upload.cube, upload.volume ? t.depth : 0};
     uint64_t key = hash_bytes(fields, sizeof(fields), 0x6d61326d6574616cull);
     const void *bytes = ma2_metal_translate(t.offset, (size_t)upload.span);
     const void *palette = paletted ? ma2_metal_translate(t.palette, 1024) : nullptr;
@@ -1976,17 +1992,26 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
             const Nv2aGpuTexture &d = upload.levels[level].descriptor;
             std::vector<uint32_t> &out = pixels[face * count + level];
             uint32_t face_offset = (uint32_t)(upload.face_stride * face);
-            out.resize((size_t)d.width * d.height);
-            for (uint32_t y = 0; y < d.height; ++y)
-                for (uint32_t x = 0; x < d.width; ++x)
-                    if (!texel(&d, face_offset, x, y, 0, &out[(size_t)y * d.width + x]))
-                        return 0;
+            size_t image = (size_t)d.width * d.height;
+            out.resize(image * d.depth);
+            for (uint32_t z = 0; z < d.depth; ++z)
+                for (uint32_t y = 0; y < d.height; ++y)
+                    for (uint32_t x = 0; x < d.width; ++x)
+                        if (!texel(&d, face_offset, x, y, z, &out[image * z + (size_t)y * d.width + x]))
+                            return 0;
         }
-    MTLTextureDescriptor *desc = upload.cube
+    MTLTextureDescriptor *desc = upload.volume ? [[MTLTextureDescriptor alloc] init] : upload.cube
         ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                 size:t.width mipmapped:count > 1]
         : [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                     width:t.width height:t.height mipmapped:count > 1];
+    if (upload.volume) {
+        desc.textureType = MTLTextureType3D;
+        desc.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        desc.width = t.width;
+        desc.height = t.height;
+        desc.depth = t.depth;
+    }
     desc.mipmapLevelCount = count;
     desc.usage = MTLTextureUsageShaderRead;
     desc.storageMode = MTLStorageModeShared;
@@ -1999,10 +2024,10 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
     for (uint32_t face = 0; face < faces; ++face)
         for (size_t level = 0; level < count; ++level) {
             const Nv2aGpuTexture &d = upload.levels[level].descriptor;
-            [texture replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height)
+            [texture replaceRegion:MTLRegionMake3D(0, 0, 0, d.width, d.height, d.depth)
                        mipmapLevel:level slice:face withBytes:pixels[face * count + level].data()
                        bytesPerRow:(size_t)d.width * 4 bytesPerImage:(size_t)d.width * d.height * 4];
-            total += (uint64_t)d.width * d.height * 4;
+            total += (uint64_t)d.width * d.height * d.depth * 4;
         }
     if (cacheable) {
         m->textures[content] = {texture, total, ++m->texture_clock};
@@ -2016,6 +2041,7 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
 struct TextureResources {
     __strong id<MTLTexture> textures[4] = {};
     __strong id<MTLTexture> cubes[4] = {};
+    __strong id<MTLTexture> volumes[4] = {};
     __strong id<MTLSamplerState> samplers[4] = {};
 };
 
@@ -2026,16 +2052,19 @@ static int bind_textures(Ma2MetalRenderer *m, const Nv2aGpuState *s, Nv2aGpuTexe
     for (unsigned stage = 0; stage < 4; ++stage) {
         const TextureUpload &upload = uploads[stage];
         if (!upload.sampled) continue;
-        __strong id<MTLTexture> &slot = upload.cube ? resources.cubes[stage] : resources.textures[stage];
+        __strong id<MTLTexture> &slot = upload.cube ? resources.cubes[stage]
+                                      : upload.volume ? resources.volumes[stage]
+                                                      : resources.textures[stage];
         int status = resolve_texture(m, upload, texel, slot);
         if (status <= 0) return status;
         if (upload.cube) continue;
         resources.samplers[stage] = sampler(m, s->textures[stage], upload);
         if (!resources.samplers[stage]) return -1;
-        if (first < 0) first = (int)stage;
+        if (first < 0 && !upload.volume) first = (int)stage;
     }
     for (unsigned stage = 0; stage < 4; ++stage) {
         if (!resources.cubes[stage]) resources.cubes[stage] = m->white_cube;
+        if (!resources.volumes[stage]) resources.volumes[stage] = m->white_volume;
         if (uploads[stage].cube && !resources.samplers[stage])
             resources.samplers[stage] = sampler(m, s->textures[stage], uploads[stage]);
         if (!resources.textures[stage])
@@ -2601,6 +2630,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         for (unsigned stage = 0; stage < 4; ++stage) {
             [encoder setFragmentTexture:resources.textures[stage] atIndex:stage];
             [encoder setFragmentTexture:resources.cubes[stage] atIndex:4 + stage];
+            [encoder setFragmentTexture:resources.volumes[stage] atIndex:8 + stage];
             [encoder setFragmentSamplerState:resources.samplers[stage] atIndex:stage];
         }
     }
@@ -2945,12 +2975,18 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             white_cube.usage = MTLTextureUsageShaderRead;
             white_cube.storageMode = MTLStorageModeShared;
             m->white_cube = [m->device newTextureWithDescriptor:white_cube];
+            MTLTextureDescriptor *white_volume = [[MTLTextureDescriptor alloc] init];
+            white_volume.textureType = MTLTextureType3D;
+            white_volume.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            white_volume.usage = MTLTextureUsageShaderRead;
+            white_volume.storageMode = MTLStorageModeShared;
+            m->white_volume = [m->device newTextureWithDescriptor:white_volume];
             m->white_sampler = [m->device newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
             if (!m->vertex || !m->color || !m->color_depth || !m->shaded ||
                 !m->shaded_depth || !m->clear_vertex || !m->clear_color || !m->clear_depth ||
                 !m->clear || !m->pack_depth || !m->pipelines || !m->samplers || !m->depth_states ||
                 !m->inflight || !m->visibility || !m->white || !m->white_cube ||
-                !m->white_sampler) {
+                !m->white_volume || !m->white_sampler) {
                 fail(m, Failure::Shader, "entry points or renderer resources", error, false);
                 ma2_metal_destroy(m);
                 return nullptr;
@@ -2961,6 +2997,8 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             for (NSUInteger face = 0; face < 6; ++face)
                 [m->white_cube replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:face
                                    withBytes:&opaque_white bytesPerRow:4 bytesPerImage:4];
+            [m->white_volume replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel:0 slice:0
+                                 withBytes:&opaque_white bytesPerRow:4 bytesPerImage:4];
             return m;
         } @catch (NSException *exception) {
             fail(m, Failure::Device, exception.reason.UTF8String, nil, false);

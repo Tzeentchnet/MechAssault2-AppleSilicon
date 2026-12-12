@@ -90,19 +90,23 @@ struct Guest {
 
 // Mirrors the 2D texture-stage and combiner path in nv2a_gpu_shader.h.
 // A stage holding a guest cube map binds it at texture(4 + stage) and sets
-// texInfo.w; every other stage samples its 2D texture.
+// texInfo.w to 1; a guest volume binds at texture(8 + stage) with texInfo.w 2;
+// every other stage samples its 2D texture.
 #define MA2_TEXTURE_PARAMS \
     texture2d<float> tex0, texture2d<float> tex1, texture2d<float> tex2, texture2d<float> tex3, \
     texturecube<float> cube0, texturecube<float> cube1, texturecube<float> cube2, \
     texturecube<float> cube3, \
+    texture3d<float> vol0, texture3d<float> vol1, texture3d<float> vol2, texture3d<float> vol3, \
     sampler smp0, sampler smp1, sampler smp2, sampler smp3
 #define MA2_TEXTURE_ARGS tex0, tex1, tex2, tex3, cube0, cube1, cube2, cube3, \
-    smp0, smp1, smp2, smp3
+    vol0, vol1, vol2, vol3, smp0, smp1, smp2, smp3
 #define MA2_TEXTURE_BINDINGS \
     texture2d<float> tex0 [[texture(0)]], texture2d<float> tex1 [[texture(1)]], \
     texture2d<float> tex2 [[texture(2)]], texture2d<float> tex3 [[texture(3)]], \
     texturecube<float> cube0 [[texture(4)]], texturecube<float> cube1 [[texture(5)]], \
     texturecube<float> cube2 [[texture(6)]], texturecube<float> cube3 [[texture(7)]], \
+    texture3d<float> vol0 [[texture(8)]], texture3d<float> vol1 [[texture(9)]], \
+    texture3d<float> vol2 [[texture(10)]], texture3d<float> vol3 [[texture(11)]], \
     sampler smp0 [[sampler(0)]], sampler smp1 [[sampler(1)]], \
     sampler smp2 [[sampler(2)]], sampler smp3 [[sampler(3)]]
 
@@ -120,6 +124,13 @@ float4 texture_sample(uint stage, float3 c, bool cube, constant Guest &g,
                       MA2_TEXTURE_PARAMS)
 {
     if (!g.texInfo[stage].z) return 1.0f;
+    if (g.texInfo[stage].w == 2) {
+        // Swizzled or compressed volumes only: coordinates are normalised.
+        if (stage == 0) return vol0.sample(smp0, c, bias(g.textureBias[0]));
+        if (stage == 1) return vol1.sample(smp1, c, bias(g.textureBias[1]));
+        if (stage == 2) return vol2.sample(smp2, c, bias(g.textureBias[2]));
+        return vol3.sample(smp3, c, bias(g.textureBias[3]));
+    }
     if (cube && g.texInfo[stage].w != 0) {
         float3 d = all(c == 0.0f) ? float3(1, 0, 0) : c;
         if (stage == 0) return cube0.sample(smp0, d, bias(g.textureBias[0]));

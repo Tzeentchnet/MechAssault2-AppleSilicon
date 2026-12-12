@@ -999,6 +999,99 @@ static bool textured_alpha_depth_tests(Ma2MetalRenderer *renderer)
     return true;
 }
 
+/* A 4x4x4 swizzled volume at VOLUME: red is the slice, green x, blue y.
+ * Smaller levels repeat the pattern at their own extent. */
+enum : uint32_t { VOLUME = 0x2000u };
+static unsigned volume_texel_calls;
+static uint32_t volume_level_depths;  // bit d set when a level of depth d decoded
+
+static int volume_texel(const Nv2aGpuTexture *t, uint32_t face,
+                        uint32_t x, uint32_t y, uint32_t z, uint32_t *argb)
+{
+    if (!t || !argb || face || t->offset < VOLUME || t->dimensionality != 3 ||
+        x >= t->width || y >= t->height || z >= t->depth)
+        return 0;
+    ++volume_texel_calls;
+    volume_level_depths |= 1u << t->depth;
+    *argb = 0xff000000u | ((z * 64u) << 16) | ((x * 64u) << 8) | (y * 64u);
+    return 1;
+}
+
+static bool expect_volume_draw(Ma2MetalRenderer *renderer, Nv2aGpuState &s,
+                               Nv2aVshOutput (&v)[3], float w, uint32_t expected,
+                               int tolerance = 0)
+{
+    for (auto &vertex : v) vertex.tex[0][2] = w;
+    uint64_t before = submitted(renderer);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, volume_texel));
+    CHECK(submitted(renderer) == before + 1);
+    uint32_t actual = read32(COLOR, 80, 4, 3);
+    bool close = true;
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        close = close && std::abs((int)((actual >> shift) & 255) -
+                                  (int)((expected >> shift) & 255)) <= tolerance;
+    if (!close) std::fprintf(stderr, "volume pixel: got %08x, expected %08x\n", actual, expected);
+    CHECK(close);
+    return true;
+}
+
+static bool volume_texture_tests(Ma2MetalRenderer *renderer)
+{
+    Nv2aGpuState s = fixture_state();
+    Nv2aVshOutput v[3];
+    fixture_vertices(v);
+    // Stage 0 PROJECT3D; the final combiner outputs t0's colour and alpha.
+    s.rc = {};
+    s.rc.stage_program = 2;
+    s.rc.final0 = 0x08;
+    s.rc.final1 = 0x1800;
+    s.textures[0] = fixture_texture(VOLUME);
+    s.textures[0].dimensionality = 3;
+    s.textures[0].depth = 4;
+    std::memset(memory(VOLUME, 4 * 4 * 4 * 4 + 4 * 4), 0x31, 4 * 4 * 4 * 4 + 4 * 4);
+    // Texel (1, 2) at its centre; q = 2 divides every coordinate.
+    for (auto &vertex : v) {
+        vertex.tex[0][0] = 0.375f * 2; vertex.tex[0][1] = 0.625f * 2;
+        vertex.tex[0][3] = 2;
+    }
+    volume_texel_calls = 0;
+    CHECK(expect_volume_draw(renderer, s, v, 0.875f * 2, 0xffc04080u));
+    CHECK(volume_texel_calls == 64);
+    // Same bytes and descriptor: the decoded volume is reused.
+    CHECK(expect_volume_draw(renderer, s, v, 0.125f * 2, 0xff004080u));
+    CHECK(volume_texel_calls == 64);
+
+    // W addressing: 1.125 is slice 0 wrapped, 3 mirrored, 3 clamped.
+    s.textures[0].addr_w = 1;
+    CHECK(expect_volume_draw(renderer, s, v, 1.125f * 2, 0xff004080u));
+    s.textures[0].addr_w = 2;
+    CHECK(expect_volume_draw(renderer, s, v, 1.125f * 2, 0xffc04080u));
+    s.textures[0].addr_w = 3;
+    CHECK(expect_volume_draw(renderer, s, v, 1.125f * 2, 0xffc04080u));
+    // Black and white borders come from the sampler.
+    s.textures[0].addr_w = 4; s.textures[0].border_color = 0xff000000u;
+    CHECK(expect_volume_draw(renderer, s, v, 1.125f * 2, 0xff000000u));
+    s.textures[0].border_color = 0xffffffffu;
+    CHECK(expect_volume_draw(renderer, s, v, 1.125f * 2, 0xffffffffu));
+    s.textures[0].addr_w = 3; s.textures[0].border_color = 0;
+
+    // Linear filtering blends neighbouring slices, as the CPU's eight taps do.
+    s.textures[0].filter = 0x02020000;
+    CHECK(expect_volume_draw(renderer, s, v, 0.5f * 2, 0xff604080u, 1));
+    s.textures[0].filter = 0x01010000;
+
+    // Mipmapped: every level keeps its own depth (4, 2, 1).
+    s.textures[0].offset = VOLUME + 0x400;
+    s.textures[0].levels = 3;
+    s.textures[0].filter = 0x01030000;
+    std::memset(memory(VOLUME + 0x400, 0x200), 0x42, 0x200);
+    volume_texel_calls = 0; volume_level_depths = 0;
+    CHECK(expect_volume_draw(renderer, s, v, 0.875f * 2, 0xffc04080u));
+    CHECK(volume_texel_calls == 64 + 8 + 1);
+    CHECK(volume_level_depths == ((1u << 4) | (1u << 2) | (1u << 1)));
+    return true;
+}
+
 static unsigned failing_texel_calls;
 
 static int failing_texel(const Nv2aGpuTexture *t, uint32_t face,
@@ -1029,7 +1122,17 @@ static bool texture_decline_tests(Ma2MetalRenderer *renderer)
     DECLINE_TEXTURE(bad.textures[0].width = 0);
     DECLINE_TEXTURE(bad.textures[0].width = 4097);
     DECLINE_TEXTURE(bad.textures[0].cube = 1);
-    DECLINE_TEXTURE(bad.textures[0].dimensionality = 3);
+    // Volumes: only PROJECT3D, swizzled or compressed, with a sampler border.
+    DECLINE_TEXTURE(bad.textures[0].dimensionality = 3; bad.textures[0].depth = 4);
+    DECLINE_TEXTURE(bad.rc.stage_program = 0x02622; bad.textures[0].dimensionality = 3);
+    DECLINE_TEXTURE(bad.rc.stage_program = 0x02622; bad.textures[0].dimensionality = 3;
+                    bad.textures[0].depth = 4; bad.textures[0].color = 0x12;
+                    bad.textures[0].pitch = 16);
+    DECLINE_TEXTURE(bad.rc.stage_program = 0x02622; bad.textures[0].dimensionality = 3;
+                    bad.textures[0].depth = 4; bad.textures[0].addr_w = 4;
+                    bad.textures[0].border_color = 0xff123456);
+    DECLINE_TEXTURE(bad.rc.stage_program = 0x02622; bad.textures[0].dimensionality = 3;
+                    bad.textures[0].depth = 4096);
     DECLINE_TEXTURE(bad.textures[0].color = 0x12; bad.textures[0].pitch = 15);
     DECLINE_TEXTURE(bad.textures[0].addr_u = 4; bad.textures[0].border_color = 0xff123456;
                     bad.textures[0].filter = 0x01030000);
@@ -2111,7 +2214,8 @@ int main(int argc, char **argv)
         ok = texture_tests(renderer) && texture_stage_tests(renderer) &&
              texture_combiner_tests(renderer) && texture_sampler_tests(renderer) &&
              texture_decoder_tests(renderer) && textured_alpha_depth_tests(renderer) &&
-             texture_decline_tests(renderer) && render_to_texture_tests(renderer) &&
+             texture_decline_tests(renderer) && volume_texture_tests(renderer) &&
+             render_to_texture_tests(renderer) &&
              swizzled_target_tests(renderer) &&
              !nv2a_dispatch_failed();
     }
