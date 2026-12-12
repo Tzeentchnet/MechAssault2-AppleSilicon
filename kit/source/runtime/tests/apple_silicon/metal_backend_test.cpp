@@ -791,6 +791,18 @@ static bool texture_sampler_tests(Ma2MetalRenderer *renderer)
     s.textures[0].filter = 0x02010000;
     for (auto &vertex : v) vertex.tex[0][0] = vertex.tex[0][1] = 2;
     CHECK(expect_texture_draw(renderer, s, v, fixture_texel, 0xef1c3854u));
+    // Anisotropy (CONTROL0 bits 4-5) with linear min and mag stays on the GPU,
+    // as in the D3D11 backend; this footprint is isotropic, so it matches bilinear.
+    s.textures[0].filter = 0x02020000;
+    uint64_t submissions = submitted(renderer);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, fixture_texel));
+    CHECK(submitted(renderer) == submissions + 1);
+    uint32_t bilinear = read32(COLOR, 80, 4, 3);
+    for (uint32_t control0 : {0x10u, 0x20u, 0x30u}) {
+        s.textures[0].control0 = control0;
+        CHECK(expect_texture_draw(renderer, s, v, fixture_texel, bilinear));
+    }
+    s.textures[0].control0 = 0;
 
     s.textures[0] = fixture_texture(3);
     s.textures[0].color = 0x12; s.textures[0].pitch = 16;
@@ -1021,7 +1033,9 @@ static bool texture_decline_tests(Ma2MetalRenderer *renderer)
     DECLINE_TEXTURE(bad.textures[0].color = 0x12; bad.textures[0].pitch = 15);
     DECLINE_TEXTURE(bad.textures[0].addr_u = 4; bad.textures[0].border_color = 0xff123456;
                     bad.textures[0].filter = 0x01030000);
-    DECLINE_TEXTURE(bad.textures[0].filter = 0x02020000; bad.textures[0].control0 = 0x10);
+    // Anisotropy with a custom border: the shader's border blend assumes bilinear.
+    DECLINE_TEXTURE(bad.textures[0].addr_u = 4; bad.textures[0].border_color = 0xff123456;
+                    bad.textures[0].filter = 0x02020000; bad.textures[0].control0 = 0x10);
     DECLINE_TEXTURE(bad.textures[0].filter = 0x01030000; bad.textures[0].levels = 4);
     DECLINE_TEXTURE(bad.textures[2].offset = 0xfffffff0);
     DECLINE_TEXTURE(bad.alpha_test = 1; bad.alpha_func = 0x208);

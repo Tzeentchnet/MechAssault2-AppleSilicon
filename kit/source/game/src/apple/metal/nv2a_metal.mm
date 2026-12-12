@@ -136,6 +136,7 @@ struct TextureLevel {
 struct TextureUpload {
     bool sampled = false, mipmapped = false, min_linear = false, mag_linear = false;
     bool cube = false;
+    uint32_t anisotropy = 1;   // NV2A CONTROL0 log2 max anisotropy, as D3D11 applies it
     float min_lod = 0, max_lod = 0;
     uint64_t span = 0;         // guest bytes behind every level (and face)
     uint64_t face_stride = 0;  // cube: one face with its levels, 128-byte aligned
@@ -1564,7 +1565,12 @@ static bool prepare_textures(const Nv2aGpuState *s, Nv2aGpuTexel texel,
         upload.mipmapped = packed && min_filter >= 3 && min_filter <= 6;
         upload.min_linear = min_filter == 2 || min_filter == 4 || min_filter == 6 || min_filter == 7;
         upload.mag_linear = mag_filter == 2 || mag_filter == 4;
-        if (((t.control0 >> 4) & 3) && upload.min_linear && upload.mag_linear) return false;
+        // Anisotropy applies only to linear/linear filtering, as in the D3D11
+        // backend. The custom-border blend assumes plain bilinear coverage.
+        if (((t.control0 >> 4) & 3) && upload.min_linear && upload.mag_linear) {
+            if (custom_border) return false;
+            upload.anisotropy = 1u << ((t.control0 >> 4) & 3);
+        }
         if (custom_border) {
             if (upload.mipmapped || upload.min_linear != upload.mag_linear) return false;
             unpack_color(t.border_color, g.border_color[stage]);
@@ -1645,6 +1651,7 @@ static id<MTLSamplerState> sampler(Ma2MetalRenderer *m, const Nv2aGpuTexture &t,
     uint64_t key = (uint64_t)(t.addr_u & 7) | (uint64_t)(t.addr_v & 7) << 3 |
                    (uint64_t)upload.min_linear << 6 | (uint64_t)upload.mag_linear << 7 |
                    (uint64_t)mip << 8 | (uint64_t)border << 10 |
+                   (uint64_t)__builtin_ctz(upload.anisotropy) << 12 |
                    (uint64_t)(uint32_t)(upload.min_lod * 16) << 16 |
                    (uint64_t)(uint32_t)(upload.max_lod * 16) << 32;
     id<MTLSamplerState> cached = m->samplers[@(key)];
@@ -1657,6 +1664,7 @@ static id<MTLSamplerState> sampler(Ma2MetalRenderer *m, const Nv2aGpuTexture &t,
     desc.magFilter = upload.mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     desc.mipFilter = mip == 0 ? MTLSamplerMipFilterNotMipmapped :
                      mip == 2 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+    desc.maxAnisotropy = upload.anisotropy;
     desc.lodMinClamp = upload.min_lod;
     desc.lodMaxClamp = upload.max_lod;
     desc.borderColor = border == 1 ? MTLSamplerBorderColorOpaqueBlack :
