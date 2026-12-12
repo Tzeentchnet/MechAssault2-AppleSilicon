@@ -82,8 +82,10 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     find_library(MA2_TEST_FOUNDATION_FRAMEWORK Foundation REQUIRED)
     set(MA2_TEST_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../game/src/apple/metal")
     add_executable(metal_backend_test metal_backend_test.cpp generated_stubs.c
-        "${MA2_TEST_METAL_DIR}/nv2a_metal.mm" "${MA2_TEST_METAL_DIR}/nv2a_metal_memory.c")
-    set_target_properties(metal_backend_test PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+        "${MA2_TEST_METAL_DIR}/nv2a_metal.mm" "${MA2_TEST_METAL_DIR}/nv2a_metal_memory.c"
+        "${MA2_TEST_METAL_DIR}/nv2a_metal_vsh.cpp")
+    set_target_properties(metal_backend_test PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_compile_definitions(metal_backend_test PRIVATE MA2_METAL_TESTING=1)
     target_compile_options(metal_backend_test PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
     target_include_directories(metal_backend_test PRIVATE "${MA2_TEST_METAL_DIR}" ../../src)
@@ -95,6 +97,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     add_test(NAME metal_backend_depth_readback_failure COMMAND metal_backend_test depth-readback-failure)
     add_test(NAME metal_backend_clean_shutdown COMMAND metal_backend_test clean-shutdown)
     add_test(NAME metal_backend_textures COMMAND metal_backend_test textures)
+    add_test(NAME metal_backend_vertex_programs COMMAND metal_backend_test vertex-programs)
     add_test(NAME metal_backend_textured_failure COMMAND metal_backend_test textured-failure)
     add_test(NAME metal_backend_alias_clear COMMAND metal_backend_test alias-clear)
     add_test(NAME metal_backend_alias_draw COMMAND metal_backend_test alias-draw)
@@ -102,7 +105,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     add_test(NAME metal_backend_swizzled_then_linear COMMAND metal_backend_test swizzled-then-linear)
     set_tests_properties(metal_backend metal_backend_interop_failure
         metal_backend_color_failure metal_backend_depth_readback_failure metal_backend_clean_shutdown
-        metal_backend_textures metal_backend_textured_failure
+        metal_backend_textures metal_backend_vertex_programs metal_backend_textured_failure
         metal_backend_alias_clear metal_backend_alias_draw
         metal_backend_linear_then_swizzled metal_backend_swizzled_then_linear PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 90)

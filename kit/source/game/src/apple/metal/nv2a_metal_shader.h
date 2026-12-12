@@ -1,17 +1,12 @@
 #ifndef MA2_NV2A_METAL_SHADER_H
 #define MA2_NV2A_METAL_SHADER_H
 
-static const char ma2_metal_shader_source[] = R"metal(
+/* Shared by the fixed library and every generated vertex-program library:
+ * a program's vertex function must produce exactly this Varying. */
+static const char ma2_metal_prelude_source[] = R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
-struct Vertex {
-    float4 position;
-    float4 color;
-    float4 secondary;
-    float4 fog;
-    float4 tex0, tex1, tex2, tex3;
-};
 struct Viewport {
     float width, height, depth_max, unused;
 };
@@ -23,24 +18,44 @@ struct Varying {
     float4 tex0, tex1, tex2, tex3;
 };
 
+// Screen-space NV2A output (x, y in pixels, z in depth units, clip w) to
+// clip space, snapping x and y to the rasterizer's four fractional bits.
+static Varying ma2_varying(float4 position, float4 color, float4 secondary, float fog,
+                           float4 tex0, float4 tex1, float4 tex2, float4 tex3,
+                           constant Viewport &viewport)
+{
+    float2 screen = trunc(position.xy * 16.0) / 16.0;
+    float2 ndc = screen / float2(viewport.width, viewport.height);
+    ndc = ndc * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    Varying out;
+    out.position = float4(ndc * position.w, position.z / viewport.depth_max * position.w,
+                          position.w);
+    out.color = clamp(color, 0.0, 1.0);
+    out.secondary = clamp(secondary, 0.0, 1.0);
+    out.fog = fog;
+    out.tex0 = tex0; out.tex1 = tex1;
+    out.tex2 = tex2; out.tex3 = tex3;
+    return out;
+}
+)metal";
+
+/* The fixed library: prelude + this. */
+static const char ma2_metal_shader_source[] = R"metal(
+struct Vertex {
+    float4 position;
+    float4 color;
+    float4 secondary;
+    float4 fog;
+    float4 tex0, tex1, tex2, tex3;
+};
+
 vertex Varying ma2_vertex(uint id [[vertex_id]],
                           const device Vertex *vertices [[buffer(0)]],
                           constant Viewport &viewport [[buffer(1)]])
 {
     Vertex v = vertices[id];
-    float2 screen = trunc(v.position.xy * 16.0) / 16.0;
-    float2 ndc = screen / float2(viewport.width, viewport.height);
-    ndc = ndc * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    Varying out;
-    out.position = float4(ndc * v.position.w,
-                          v.position.z / viewport.depth_max * v.position.w,
-                          v.position.w);
-    out.color = clamp(v.color, 0.0, 1.0);
-    out.secondary = clamp(v.secondary, 0.0, 1.0);
-    out.fog = v.fog.x;
-    out.tex0 = v.tex0; out.tex1 = v.tex1;
-    out.tex2 = v.tex2; out.tex3 = v.tex3;
-    return out;
+    return ma2_varying(v.position, v.color, v.secondary, v.fog.x,
+                       v.tex0, v.tex1, v.tex2, v.tex3, viewport);
 }
 
 fragment float4 ma2_color(Varying in [[stage_in]])

@@ -11,7 +11,11 @@ typedef struct Ma2MetalRenderer Ma2MetalRenderer;
 
 /* Clears pitched A8R8G8B8/RGB565 and draws transformed triangles, including
  * supported 2D textures and register combiners, into pitched A8R8G8B8 with
- * linear Z16/Z24S8. Unsupported states decline
+ * linear Z16/Z24S8. Vertex-program batches run their program on the GPU
+ * once its MSL translation has compiled (asynchronously, unless
+ * RECOMP_METAL_VERTEX_PROGRAMS=sync; =0 disables it); until then, and for
+ * programs the GPU cannot run, the CPU interpreter transforms them and
+ * they arrive as transformed triangles. Unsupported states decline
  * before submission; the existing software fallback retains its own limits.
  * Work and guest-RAM readback are synchronous, and SDL owns the window. The
  * contract does not expose a full pitched allocation height, so optional
@@ -31,6 +35,9 @@ void ma2_metal_test_fail_next_submission(Ma2MetalRenderer *);
 void ma2_metal_test_fail_next_depth_readback(Ma2MetalRenderer *);
 uint64_t ma2_metal_test_submission_count(const Ma2MetalRenderer *);
 uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *);
+/* Vertex-program batches drawn by the GPU; compile mode for new programs. */
+uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *);
+void ma2_metal_test_sync_programs(Ma2MetalRenderer *, int sync);
 #endif
 
 #ifdef __cplusplus

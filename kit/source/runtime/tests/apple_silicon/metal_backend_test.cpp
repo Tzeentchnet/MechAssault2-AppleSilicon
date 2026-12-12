@@ -10,6 +10,7 @@ extern "C" {
 #include "video/framebuffer_host.h"
 #include <SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1367,6 +1368,261 @@ static bool executor_tests(Ma2MetalRenderer *renderer)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// GPU vertex programs: the generated MSL must match the CPU interpreter.
+
+struct Src { uint32_t mux, reg, swz, neg; };
+static Src TR(uint32_t r, uint32_t swz = 0x1b, uint32_t neg = 0) { return {1, r, swz, neg}; }
+static Src TV(uint32_t i, uint32_t swz = 0x1b, uint32_t neg = 0) { return {2, i, swz, neg}; }
+static Src TC(uint32_t i, uint32_t swz = 0x1b, uint32_t neg = 0) { return {3, i, swz, neg}; }
+
+/* One NV2A vertex instruction. out is an output register (0 oPos, 3 oD0),
+ * written from the ILU result when out_ilu is set. */
+struct Ins {
+    uint32_t mac = 0, ilu = 0;
+    Src a = TR(0), b = TR(0), c = TR(0);
+    uint32_t temp = 0, mac_mask = 0, ilu_mask = 0;
+    uint32_t out = 0, out_mask = 0, out_ilu = 0, rel = 0;
+};
+
+static void encode(const Ins &x, uint32_t w[4], bool final)
+{
+    uint32_t input = 0, constant = 0;
+    for (const Src *src : {&x.a, &x.b, &x.c}) {
+        if (src->mux == 2) input = src->reg;
+        if (src->mux == 3) constant = src->reg;
+    }
+    uint32_t areg = x.a.mux == 1 ? x.a.reg : 0, breg = x.b.mux == 1 ? x.b.reg : 0;
+    uint32_t creg = x.c.mux == 1 ? x.c.reg : 0;
+    w[0] = 0;
+    w[1] = x.a.swz | (x.a.neg << 8) | (input << 9) | (constant << 13) | (x.mac << 21) | (x.ilu << 25);
+    w[2] = ((creg >> 2) & 3) | (x.c.swz << 2) | (x.c.neg << 10) | (x.b.mux << 11) | (breg << 13) |
+           (x.b.swz << 17) | (x.b.neg << 25) | (x.a.mux << 26) | (areg << 28);
+    w[3] = (final ? 1u : 0u) | (x.rel << 1) | (x.out_ilu << 2) | (x.out << 3) |
+           (x.out_mask ? 1u << 11 : 0u) | (x.out_mask << 12) | (x.ilu_mask << 16) |
+           (x.temp << 20) | (x.mac_mask << 24) | (x.c.mux << 28) | ((creg & 3) << 30);
+}
+
+static Ins mac_op(uint32_t mac, Src a, Src b, Src c, uint32_t temp = 2)
+{
+    Ins x; x.mac = mac; x.a = a; x.b = b; x.c = c; x.temp = temp; x.mac_mask = 15;
+    return x;
+}
+
+static Ins ilu_op(uint32_t ilu, Src c, uint32_t temp = 2)
+{
+    Ins x; x.ilu = ilu; x.c = c; x.temp = temp; x.ilu_mask = 15;
+    return x;
+}
+
+/* MOV oPos, v0; body; MOV R3, c31; MAD oD0, R2, c30, R3. */
+static Nv2aVshProgram make_program(std::initializer_list<Ins> body)
+{
+    Nv2aVshProgram p{};
+    Ins position = mac_op(1, TV(0), TR(0), TR(0), 0);
+    position.mac_mask = 0; position.out = 0; position.out_mask = 15;
+    encode(position, p.words[p.count++], false);
+    for (const Ins &x : body) encode(x, p.words[p.count++], false);
+    encode(mac_op(1, TC(31), TR(0), TR(0), 3), p.words[p.count++], false);
+    Ins color = mac_op(4, TR(2), TC(30), TR(3), 0);
+    color.mac_mask = 0; color.out = 3; color.out_mask = 15;
+    encode(color, p.words[p.count++], true);
+    return p;
+}
+
+constexpr uint32_t kProgramPitch = 256, kProgramWidth = 64, kProgramHeight = 48;
+
+static Nv2aGpuState program_state()
+{
+    Nv2aGpuState s{};
+    s.color_va = OTHER; s.pitch = kProgramPitch; s.bpp = 4; s.format = 0x128;
+    s.clip_w = kProgramWidth; s.clip_h = kProgramHeight;
+    s.color_mask = 0x01010101; s.depth_func = 0x201;
+    s.front_face = 0x900; s.cull_face = 0x405;
+    return s;
+}
+
+static std::vector<uint32_t> program_pixels()
+{
+    std::vector<uint32_t> pixels(kProgramWidth * kProgramHeight);
+    const uint8_t *base = memory(OTHER, kProgramPitch * kProgramHeight);
+    for (uint32_t y = 0; y < kProgramHeight; ++y)
+        std::memcpy(&pixels[y * kProgramWidth], base + y * kProgramPitch, kProgramWidth * 4);
+    return pixels;
+}
+
+static void program_inputs(Nv2aGpuRawVertex (&raw)[4])
+{
+    const float inf = std::numeric_limits<float>::infinity();
+    const float pos[4][2] = {{2, 2}, {60, 2}, {2, 45}, {60, 45}};
+    const float v3[4][4] = {{0.8f, 0.2f, -0.5f, 2.0f}, {0.0f, 1.5f, 0.25f, -1.0f},
+                            {-0.6f, 0.0f, 3.0f, 0.5f}, {2.5f, -0.3f, 0.0f, 0.0f}};
+    const float v9[4][4] = {{1.0f, 0.5f, -2.0f, 2.0f}, {-1.5f, 0.75f, 0.5f, -3.0f},
+                            {0.3f, -0.25f, 1.0f, 0.5f}, {4.0f, 0.0f, -1.0f, 130.0f}};
+    std::memset(raw, 0, sizeof(raw));
+    for (unsigned i = 0; i < 4; ++i) {
+        raw[i].attributes[0][0] = pos[i][0]; raw[i].attributes[0][1] = pos[i][1];
+        raw[i].attributes[0][2] = 0; raw[i].attributes[0][3] = 1;
+        std::memcpy(raw[i].attributes[3], v3[i], 16);
+        std::memcpy(raw[i].attributes[9], v9[i], 16);
+        // Only multiplied by zero: the NV2A multiplier gives 0, not NaN.
+        const float v10[4] = {1.0f, inf, -1.0f, 0.5f};
+        std::memcpy(raw[i].attributes[10], v10, 16);
+    }
+}
+
+static void program_constants(float (&c)[NV2A_VSH_CONSTANTS][4])
+{
+    std::memset(c, 0, sizeof(c));
+    auto set = [&](unsigned i, float x, float y, float z, float w) {
+        c[i][0] = x; c[i][1] = y; c[i][2] = z; c[i][3] = w;
+    };
+    set(10, 0.5f, 0.0f, -2.0f, 3.0f);
+    set(11, 0.25f, 0.5f, -0.75f, 1.0f);
+    for (unsigned i = 17; i < 26; ++i) set(i, 0.1f * (i - 16), 0.9f - 0.1f * (i - 16), 0.05f * i, 1);
+    set(30, 0.2f, 0.2f, 0.2f, 0.1f);
+    set(31, 0.5f, 0.5f, 0.5f, 0.6f);
+}
+
+/* Draw one program through the GPU path and through the CPU interpreter
+ * (nv2a_vsh_evaluate, then the transformed-vertex path); every pixel must
+ * agree to within one unit of rounding. */
+static bool program_parity(Ma2MetalRenderer *renderer, const char *name, const Nv2aVshProgram &p,
+                           bool expect_gpu = true, const Nv2aGpuState *state = nullptr)
+{
+    Nv2aGpuState s = state ? *state : program_state();
+    Nv2aGpuRawVertex raw[4];
+    program_inputs(raw);
+    float constants[NV2A_VSH_CONSTANTS][4];
+    program_constants(constants);
+    const uint32_t indices[4] = {0, 1, 2, 3};
+
+    std::memset(memory(OTHER, kProgramPitch * kProgramHeight), 0, kProgramPitch * kProgramHeight);
+    uint64_t before = ma2_metal_test_program_draws(renderer);
+    int gpu = nv2a_dispatch_draw_program_indexed(&s, raw, 4, indices, 4, 6, nullptr, &p,
+                                                 constants, s.fog_enable, s.fog_mode, s.fog_params);
+    if (!expect_gpu) {
+        if (gpu || ma2_metal_test_program_draws(renderer) != before) {
+            std::fprintf(stderr, "FAIL %s: expected the CPU to keep this program\n", name);
+            return false;
+        }
+        return true;
+    }
+    if (!gpu || ma2_metal_test_program_draws(renderer) != before + 1) {
+        std::fprintf(stderr, "FAIL %s: GPU program draw declined\n", name);
+        return false;
+    }
+    std::vector<uint32_t> on_gpu = program_pixels();
+
+    std::memset(memory(OTHER, kProgramPitch * kProgramHeight), 0, kProgramPitch * kProgramHeight);
+    Nv2aVshOutput out[4];
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(nv2a_vsh_evaluate(&p, constants, raw[i].attributes, &out[i]));
+    CHECK(nv2a_dispatch_draw(&s, out, 4, 6, nullptr));
+    std::vector<uint32_t> on_cpu = program_pixels();
+
+    unsigned covered = 0, worst = 0;
+    for (size_t i = 0; i < on_gpu.size(); ++i) {
+        covered += on_cpu[i] != 0;
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            int a = (int)((on_gpu[i] >> shift) & 255), b = (int)((on_cpu[i] >> shift) & 255);
+            worst = std::max(worst, (unsigned)std::abs(a - b));
+        }
+    }
+    if (covered < 1000 || worst > 1) {
+        std::fprintf(stderr, "FAIL %s: covered=%u worst channel difference=%u\n", name, covered, worst);
+        return false;
+    }
+    return true;
+}
+
+static bool vertex_program_tests(Ma2MetalRenderer *renderer)
+{
+    ma2_metal_test_sync_programs(renderer, 1);
+    struct Case { const char *name; Nv2aVshProgram program; };
+    Ins paired = mac_op(2, TV(3), TC(10), TR(0));
+    paired.ilu = 2; paired.c = TC(10, 0x00); paired.ilu_mask = 8;  // rcp c10.x -> R1.x
+    Ins relative = mac_op(1, TC(20), TR(0), TR(0));
+    relative.rel = 1;
+    Ins arl = mac_op(13, TV(9), TR(0), TR(0), 0);
+    arl.mac_mask = 0;
+    const Case cases[] = {
+        {"mov swizzle negate", make_program({mac_op(1, TV(3, 0xe4, 1), TR(0), TR(0))})},
+        {"mul", make_program({mac_op(2, TV(3), TC(10), TR(0))})},
+        {"mul zero guard", make_program({mac_op(2, TV(10), TC(10), TR(0))})},
+        {"add", make_program({mac_op(3, TV(3), TR(0), TC(11))})},
+        {"mad", make_program({mac_op(1, TV(9), TR(0), TR(0), 1), mac_op(4, TV(3), TC(10), TR(1))})},
+        {"dp3", make_program({mac_op(5, TV(3), TC(11), TR(0))})},
+        {"dph", make_program({mac_op(6, TV(3), TC(11), TR(0))})},
+        {"dp4", make_program({mac_op(7, TV(3), TC(11), TR(0))})},
+        {"dst", make_program({mac_op(1, TV(9), TR(0), TR(0), 1), mac_op(8, TV(3), TR(1), TR(0))})},
+        {"min", make_program({mac_op(9, TV(3), TC(11), TR(0))})},
+        {"max", make_program({mac_op(10, TV(3), TC(11), TR(0))})},
+        {"slt", make_program({mac_op(11, TV(3), TC(11), TR(0))})},
+        {"sge", make_program({mac_op(12, TV(3), TC(11), TR(0))})},
+        {"arl relative", make_program({arl, relative})},
+        {"rcp", make_program({ilu_op(2, TV(9))})},
+        {"rcc", make_program({ilu_op(3, TV(9))})},
+        {"rsq", make_program({ilu_op(4, TV(9))})},
+        {"exp", make_program({ilu_op(5, TV(9))})},
+        {"log", make_program({ilu_op(6, TV(9))})},
+        {"lit", make_program({ilu_op(7, TV(9))})},
+        {"paired mac/ilu", make_program({paired, mac_op(3, TR(2), TR(0), TR(1, 0x00))})},
+    };
+    for (const Case &c : cases)
+        if (!program_parity(renderer, c.name, c.program)) return false;
+
+    /* Register combiners see oD1 and the fog factor the GPU computes from
+     * oFog: final = fog * oD0 + (1 - fog) * oD1, alpha from oD0. */
+    Ins specular = mac_op(1, TV(9), TR(0), TR(0), 0);
+    specular.mac_mask = 0; specular.out = 4; specular.out_mask = 15;
+    Ins fog_out = mac_op(2, TV(9), TC(11), TR(0), 0);
+    fog_out.mac_mask = 0; fog_out.out = 5; fog_out.out_mask = 4;   // oFog from the y lane
+    Nv2aVshProgram fogged = make_program({mac_op(1, TV(3), TR(0), TR(0)), specular, fog_out});
+    Nv2aGpuState rc = program_state();
+    rc.use_rc = 1;
+    rc.rc.control = 1;
+    rc.rc.final0 = 0x13040500u;
+    rc.rc.final1 = 0x00001400u;
+    rc.fog_enable = 1;
+    rc.fog_params[0] = 0.9f; rc.fog_params[1] = 0.3f;
+    for (uint32_t mode : {0x2601u, 0x800u, 0x803u}) {
+        rc.fog_mode = mode;
+        if (!program_parity(renderer, "combiner fog", fogged, true, &rc)) return false;
+    }
+
+    // A program that writes constants with CXT_WRITE stays on the CPU.
+    Nv2aVshProgram writer = make_program({mac_op(1, TV(3), TR(0), TR(0))});
+    Ins store = mac_op(1, TV(3), TR(0), TR(0), 0);
+    store.mac_mask = 0; store.out = 40; store.out_mask = 15;
+    encode(store, writer.words[1], false);
+    writer.words[1][3] &= ~(1u << 11);
+    writer.context_write = 1;
+    if (!program_parity(renderer, "constant writes", writer, false)) return false;
+
+    // Asynchronous compiles decline until the program is ready.
+    ma2_metal_test_sync_programs(renderer, 0);
+    Nv2aVshProgram fresh = make_program({mac_op(2, TV(3), TC(11), TR(0))});
+    Nv2aGpuState s = program_state();
+    Nv2aGpuRawVertex raw[4];
+    program_inputs(raw);
+    float constants[NV2A_VSH_CONSTANTS][4];
+    program_constants(constants);
+    const uint32_t indices[4] = {0, 1, 2, 3};
+    const float fog[2] = {0, 0};
+    int accepted = 0;
+    for (int tries = 0; tries < 1000 && !accepted; ++tries) {
+        accepted = nv2a_dispatch_draw_program_indexed(&s, raw, 4, indices, 4, 6, nullptr, &fresh,
+                                                      constants, 0, 0, fog);
+        if (!accepted) usleep(10000);
+    }
+    CHECK(accepted);
+    ma2_metal_test_sync_programs(renderer, 1);
+    CHECK(program_parity(renderer, "async", fresh));
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
 static bool interop_failure_test(Ma2MetalRenderer *renderer, int error_fd)
 {
     pb(0x0200, (12u << 16) | 2); pb(0x0204, (10u << 16) | 1);
@@ -1567,6 +1823,8 @@ int main(int argc, char **argv)
     int errors[2];
     if (pipe(errors) != 0) return 1;
     if (fcntl(errors[0], F_SETFL, O_NONBLOCK) != 0) return 1;
+    // Deterministic: each vertex program compiles before its first draw.
+    setenv("RECOMP_METAL_VERTEX_PROGRAMS", "sync", 0);
     Ma2MetalRenderer *renderer = ma2_metal_create(-1, errors[1]);
     close(errors[1]);
     if (!renderer) { close(errors[0]); return 1; }
@@ -1598,6 +1856,10 @@ int main(int argc, char **argv)
              texture_decoder_tests(renderer) && textured_alpha_depth_tests(renderer) &&
              texture_decline_tests(renderer) && render_to_texture_tests(renderer) &&
              !nv2a_dispatch_failed();
+    }
+    else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
+        expect_failure = false;
+        ok = vertex_program_tests(renderer);
     }
     else if (argc == 2 && std::strcmp(argv[1], "alias-clear") == 0)
         ok = alias_failure_test(renderer, errors[0], false);

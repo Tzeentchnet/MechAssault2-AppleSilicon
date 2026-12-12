@@ -283,9 +283,11 @@ else()
     target_link_libraries(ma2_apple_host INTERFACE SDL2::SDL2
         "${MA2_APPKIT_FRAMEWORK}" "${MA2_FOUNDATION_FRAMEWORK}" "${MA2_QUARTZCORE_FRAMEWORK}")
     add_library(ma2_apple_metal STATIC
-        src/apple/metal/nv2a_metal.mm src/apple/metal/nv2a_metal_memory.c)
+        src/apple/metal/nv2a_metal.mm src/apple/metal/nv2a_metal_memory.c
+        src/apple/metal/nv2a_metal_vsh.cpp)
     set_target_properties(ma2_apple_metal PROPERTIES
-        OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+        OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(ma2_apple_metal PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src/apple/metal"
         "${XBOXRECOMP_DIR}/src")

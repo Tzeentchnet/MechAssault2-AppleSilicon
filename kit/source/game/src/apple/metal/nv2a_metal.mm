@@ -4,6 +4,7 @@
 #include "nv2a_metal.h"
 #include "nv2a_metal_memory.h"
 #include "nv2a_metal_shader.h"
+#include "nv2a_metal_vsh.h"
 #include "kernel/nv2a_backend_dispatch.h"
 #include "d3d/d3d8_swizzle.h"
 
@@ -17,8 +18,12 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -35,7 +40,9 @@ extern "C" {
  * written (render to texture). invalidate() marks a surface stale after the
  * CPU path writes guest RAM, and the next use reloads it. Textures are cached
  * by descriptor and content hash, and visibility tests use Metal's exact
- * sample counting.
+ * sample counting. Vertex programs run on the GPU: each is translated to MSL
+ * (nv2a_metal_vsh.cpp) and compiled in the background, and the CPU
+ * interpreter transforms a batch only until its program is ready.
  */
 
 namespace {
@@ -138,12 +145,15 @@ enum Decline : unsigned {
     DeclineSurface, DeclineState, DeclineStencil, DeclinePolygonOffset, DeclineAlias,
     DeclinePrimitive, DeclineVertexCount, DeclineNonFinite, DeclineBehindEye,
     DeclineTexture, DeclineTextureStage, DeclineTextureFormat, DeclineTextureDecode,
+    // Vertex-program draws only: the CPU transforms the batch instead.
+    DeclineProgramPending, DeclineProgramUnsupported, DeclineProgramFlat,
     DeclineCount
 };
 const char *const kDeclineNames[DeclineCount] = {
     "surface", "state", "stencil", "polygon_offset", "alias",
     "primitive", "vertex_count", "non_finite", "clip_overflow",
-    "texture", "texture_stage", "texture_format", "texture_decode"
+    "texture", "texture_stage", "texture_format", "texture_decode",
+    "program_pending", "program_unsupported", "program_flat"
 };
 
 /* Half-open pixel rectangle; empty when nothing is pending. */
@@ -196,6 +206,30 @@ struct SurfaceCopy {
 struct ContentMemo {
     uint64_t content = 0, epoch = 0;
 };
+
+/* One guest vertex program translated to MSL. Compiles finish on Metal's
+ * threads: they fill function, then publish state with release ordering. */
+struct VertexProgram {
+    enum State : int { Pending, Ready, Failed };
+    std::atomic<int> state{Pending};
+    __strong id<MTLFunction> function = nil;
+    uint32_t inputs = 0;
+};
+
+struct ProgramCache {
+    std::mutex lock;
+    std::unordered_map<uint64_t, std::shared_ptr<VertexProgram>> entries;
+    std::atomic<uint64_t> compiled{0}, failed{0};
+    std::atomic<uint64_t> compile_us{0};
+};
+
+/* Uniforms of a generated vertex function (ProgramConstants in MSL). */
+struct ProgramConstants {
+    Float4 c[NV2A_VSH_CONSTANTS];
+    Float4 fog;
+    Uint4 flags;
+};
+static_assert(sizeof(ProgramConstants) == (NV2A_VSH_CONSTANTS + 2) * 16, "Metal program constants");
 
 static inline uint64_t rotl(uint64_t v, unsigned r) { return (v << r) | (v >> (64 - r)); }
 
@@ -286,6 +320,16 @@ struct Ma2MetalRenderer {
     uint64_t declines[DeclineCount] = {};
     uint64_t color_loads = 0, depth_loads = 0, color_writebacks = 0, depth_writebacks = 0;
     uint64_t texture_hits = 0, texture_misses = 0;
+
+    // GPU vertex programs (draw_program_indexed).
+    __strong MTLCompileOptions *compile_options = nil;
+    std::shared_ptr<ProgramCache> programs;
+    uint64_t last_program_hash = 0;
+    std::shared_ptr<VertexProgram> last_program;
+    bool gpu_programs = true, sync_programs = false;
+    bool program_attempt = false;  // declines count as program declines
+    uint64_t program_accepted = 0, program_declined = 0;
+    uint64_t program_declines[DeclineCount] = {};
     int console_fd = -1, log_fd = -1;
     bool perf = false;
     bool failed = false;
@@ -1022,7 +1066,7 @@ static id<MTLRenderPipelineState> make_pipeline(Ma2MetalRenderer *m, NSString *k
         fail(m, Failure::Pipeline, "render pipeline", error);
         return nil;
     }
-    if (m->pipelines.count >= 1024) [m->pipelines removeAllObjects];
+    if (m->pipelines.count >= 4096) [m->pipelines removeAllObjects];
     m->pipelines[key] = result;
     return result;
 }
@@ -1042,18 +1086,22 @@ static MTLColorWriteMask surface_write_mask(uint32_t format, MTLColorWriteMask m
     return mask;
 }
 
+/* program is a generated vertex function (with its hash), or nil for the
+ * fixed function that takes CPU-transformed vertices. */
 static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuState *s,
-                                           MTLPixelFormat depth)
+                                           MTLPixelFormat depth,
+                                           id<MTLFunction> program = nil, uint64_t program_hash = 0)
 {
     bool shaded = s->use_rc || s->textured;
     uint32_t cformat = s->format & 15u;
-    NSString *key = [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u",
+    NSString *key = [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u:%c%llx",
         s->depth_test != 0, s->blend_enable != 0, s->blend_src, s->blend_dst,
-        s->blend_equation, s->color_mask, shaded, (unsigned long)depth, cformat];
+        s->blend_equation, s->color_mask, shaded, (unsigned long)depth, cformat,
+        program ? 'p' : 'f', program ? (unsigned long long)program_hash : 0ull];
     id<MTLRenderPipelineState> cached = m->pipelines[key];
     if (cached) return cached;
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-    desc.vertexFunction = m->vertex;
+    desc.vertexFunction = program ? program : m->vertex;
     desc.fragmentFunction = shaded ? (s->depth_test ? m->shaded_depth : m->shaded)
                                    : (s->depth_test ? m->color_depth : m->color);
     attachment_formats(desc, depth);
@@ -1213,6 +1261,20 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             m->texture_bytes / 1048576.0,
             (unsigned long long)m->surface_copy_blits, (unsigned long long)m->surface_copy_hits,
             m->surfaces.size(), used ? declines : " none");
+    if (!m->programs) return;
+    used = 0;
+    declines[0] = 0;
+    for (unsigned i = 0; i < DeclineCount; ++i)
+        if (m->program_declines[i])
+            used += (size_t)snprintf(declines + used, sizeof(declines) - used, " %s=%llu",
+                                     kDeclineNames[i], (unsigned long long)m->program_declines[i]);
+    fprintf(stderr,
+            "[NV2A-METAL] vertex programs: draws=%llu gpu/%llu cpu compiled=%llu failed=%llu "
+            "compile=%.1fms cpu-transform reasons:%s\n",
+            (unsigned long long)m->program_accepted, (unsigned long long)m->program_declined,
+            (unsigned long long)m->programs->compiled.load(),
+            (unsigned long long)m->programs->failed.load(),
+            m->programs->compile_us.load() / 1000.0, used ? declines : " none");
 }
 
 // ---------------------------------------------------------------------------
@@ -1927,6 +1989,38 @@ static void add_triangle(std::vector<Vertex> &out, const Nv2aVshOutput *vertices
     }
 }
 
+/* NV2A primitives 5..10 as triangles (a, b, c) with the vertex that supplies
+ * flat colour. Odd strip triangles swap their first two vertices, as the
+ * hardware does, so every triangle keeps the strip's winding. */
+template <typename F>
+static void decompose(uint32_t primitive, uint32_t count, F &&tri)
+{
+    switch (primitive) {
+    case 5:
+        for (uint32_t i = 0; i + 2 < count; i += 3) tri(i, i + 1, i + 2, i);
+        break;
+    case 6:
+        for (uint32_t i = 0; i + 2 < count; ++i) {
+            if (i & 1) tri(i + 1, i, i + 2, i);
+            else tri(i, i + 1, i + 2, i);
+        }
+        break;
+    case 7: case 10:
+        for (uint32_t i = 1; i + 1 < count; ++i) tri(0, i, i + 1, 0);
+        break;
+    case 8:
+        for (uint32_t i = 0; i + 3 < count; i += 4) {
+            tri(i, i + 1, i + 2, i); tri(i, i + 2, i + 3, i);
+        }
+        break;
+    case 9:
+        for (uint32_t i = 0; i + 3 < count; i += 2) {
+            tri(i, i + 1, i + 3, i); tri(i, i + 3, i + 2, i);
+        }
+        break;
+    }
+}
+
 static bool triangles(std::vector<Vertex> &out, const Nv2aVshOutput *v,
                       uint32_t count, uint32_t primitive, const Nv2aGpuState *s,
                       Decline &reason)
@@ -1980,41 +2074,16 @@ static bool triangles(std::vector<Vertex> &out, const Nv2aVshOutput *v,
     }
     out.reserve((size_t)count * 3);
     // Keep the old legacy color path flat; register combiners interpolate it.
-#define TRI(a, b, c, flat) do { \
-    if (!culled[a] && !culled[b] && !culled[c]) \
-        add_triangle(out, v, a, b, c, flat, s, tex_coords); \
-} while (0)
-    switch (primitive) {
-    case 5:
-        for (uint32_t i = 0; i + 2 < count; i += 3) TRI(i, i + 1, i + 2, i);
-        break;
-    case 6:
-        for (uint32_t i = 0; i + 2 < count; ++i) {
-            if (i & 1) TRI(i + 1, i, i + 2, i);
-            else TRI(i, i + 1, i + 2, i);
-        }
-        break;
-    case 7: case 10:
-        for (uint32_t i = 1; i + 1 < count; ++i) TRI(0, i, i + 1, 0);
-        break;
-    case 8:
-        for (uint32_t i = 0; i + 3 < count; i += 4) {
-            TRI(i, i + 1, i + 2, i); TRI(i, i + 2, i + 3, i);
-        }
-        break;
-    case 9:
-        for (uint32_t i = 0; i + 3 < count; i += 2) {
-            TRI(i, i + 1, i + 3, i); TRI(i, i + 3, i + 2, i);
-        }
-        break;
-    }
-#undef TRI
+    decompose(primitive, count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t flat) {
+        if (!culled[a] && !culled[b] && !culled[c])
+            add_triangle(out, v, a, b, c, flat, s, tex_coords);
+    });
     return true;
 }
 
 static int decline(Ma2MetalRenderer *m, Decline reason)
 {
-    ++m->declines[reason];
+    ++(m->program_attempt ? m->program_declines : m->declines)[reason];
     return 0;
 }
 
@@ -2023,7 +2092,7 @@ static int decline_draw(Ma2MetalRenderer *m, Decline reason, const Nv2aGpuState 
                         const Nv2aVshOutput *v, uint32_t count, uint32_t primitive)
 {
     static unsigned samples[DeclineCount];
-    if (m->perf && samples[reason] < 6) {
+    if (m->perf && !m->program_attempt && samples[reason] < 6) {
         ++samples[reason];
         fprintf(stderr, "[NV2A-METAL] decline %s prim=%u n=%u fmt=%08x pitch=%u clip=%u,%u+%ux%u "
                 "color=%08x zeta=%08x/%u mask=%08x z=%u/%x/%u stencil=%u/%x/%x/%x/%x/%x/%x/%x "
@@ -2065,8 +2134,97 @@ static void sample_texture_decline(Ma2MetalRenderer *m, const Nv2aGpuState *s, D
     fputc('\n', stderr);
 }
 
+// ---------------------------------------------------------------------------
+// GPU vertex programs
+
+/* A batch whose vertex program runs on the GPU. raw holds the attributes
+ * the program reads for each unique vertex; indices select them. */
+struct ProgramDraw {
+    const Nv2aGpuRawVertex *raw;
+    uint32_t vertex_count;
+    const uint32_t *indices;
+    uint32_t index_count;
+    const Nv2aVshProgram *program;
+    const float (*constants)[4];
+    uint32_t fog_enable, fog_mode;
+    const float *fog_params;
+};
+
+static void compile_program(Ma2MetalRenderer *m, const Nv2aVshProgram *program,
+                            const std::shared_ptr<VertexProgram> &entry)
+{
+    std::string source;
+    if (!ma2_metal_vsh_source(program, source)) {
+        entry->state.store(VertexProgram::Failed, std::memory_order_release);
+        return;
+    }
+    entry->inputs = ma2_metal_vsh_inputs(program);
+    NSString *text = [[NSString alloc] initWithBytes:source.data() length:source.size()
+                                            encoding:NSUTF8StringEncoding];
+    std::shared_ptr<ProgramCache> cache = m->programs;
+    std::shared_ptr<VertexProgram> target = entry;
+    auto start = std::chrono::steady_clock::now();
+    void (^done)(id<MTLLibrary>, NSError *) = ^(id<MTLLibrary> library, NSError *error) {
+        id<MTLFunction> function = library ? [library newFunctionWithName:@"ma2_program_vertex"] : nil;
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        cache->compile_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+        if (function) {
+            target->function = function;
+            ++cache->compiled;
+            target->state.store(VertexProgram::Ready, std::memory_order_release);
+            return;
+        }
+        // A generator bug, not a renderer failure: the CPU keeps this program.
+        if (cache->failed++ < 4)
+            fprintf(stderr, "[NV2A-METAL] vertex program compile failed: %s\n",
+                    error ? error.localizedDescription.UTF8String : "no entry point");
+        target->state.store(VertexProgram::Failed, std::memory_order_release);
+    };
+    if (!text) {
+        done(nil, nil);
+    } else if (m->sync_programs) {
+        NSError *error = nil;
+        id<MTLLibrary> library = [m->device newLibraryWithSource:text options:m->compile_options
+                                                           error:&error];
+        done(library, error);
+    } else {
+        [m->device newLibraryWithSource:text options:m->compile_options completionHandler:done];
+    }
+}
+
+/* The cached translation of a program, starting its compile on first use. */
+static std::shared_ptr<VertexProgram> vertex_program(Ma2MetalRenderer *m,
+                                                     const Nv2aVshProgram *program,
+                                                     uint64_t &hash)
+{
+    hash = hash_bytes(program->words, (size_t)program->count * sizeof(program->words[0]),
+                      program->count | (program->context_write ? 1ull << 32 : 0));
+    if (m->last_program && hash == m->last_program_hash) return m->last_program;
+    std::shared_ptr<VertexProgram> entry;
+    bool created = false;
+    {
+        std::lock_guard<std::mutex> guard(m->programs->lock);
+        auto found = m->programs->entries.find(hash);
+        if (found != m->programs->entries.end()) {
+            entry = found->second;
+        } else {
+            if (m->programs->entries.size() >= 4096) m->programs->entries.clear();
+            entry = std::make_shared<VertexProgram>();
+            m->programs->entries.emplace(hash, entry);
+            created = true;
+        }
+    }
+    if (created) compile_program(m, program, entry);
+    m->last_program_hash = hash;
+    m->last_program = entry;
+    return entry;
+}
+
+/* Draw CPU-transformed vertices v, or with program set, run the batch's
+ * vertex program on the GPU (v is then null and count unused). */
 static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOutput *v,
-                     uint32_t count, uint32_t primitive, Nv2aGpuTexel texel)
+                     uint32_t count, uint32_t primitive, Nv2aGpuTexel texel,
+                     const ProgramDraw *program = nullptr)
 {
     Geometry g;
     uint32_t cformat = s->format & 15u;
@@ -2105,8 +2263,53 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     if (needs_depth && !depth_surface(s, g, z_surface)) return decline(m, DeclineSurface);
     if (needs_depth && overlap(color_surface, z_surface)) return decline(m, DeclineAlias);
     std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<Float4> attributes;
+    std::shared_ptr<VertexProgram> code;
+    uint64_t program_hash = 0;
+    ProgramConstants uniforms;
     Decline reason = DeclineState;
-    if (!triangles(vertices, v, count, primitive, s, reason))
+    if (program) {
+        // The flat legacy colour comes from a provoking vertex the GPU
+        // cannot select per NV2A primitive.
+        if (s->legacy && !s->use_rc) return decline(m, DeclineProgramFlat);
+        if (primitive < 5 || primitive > 10) return decline(m, DeclinePrimitive);
+        code = vertex_program(m, program->program, program_hash);
+        int state = code->state.load(std::memory_order_acquire);
+        if (state == VertexProgram::Pending) return decline(m, DeclineProgramPending);
+        if (state == VertexProgram::Failed) return decline(m, DeclineProgramUnsupported);
+        unsigned stride = (unsigned)__builtin_popcount(code->inputs);
+        if ((uint64_t)program->vertex_count * stride * sizeof(Float4) > kUploadBlock / 2 ||
+            (uint64_t)program->index_count * 3 * sizeof(uint32_t) > kUploadBlock / 2)
+            return decline(m, DeclineVertexCount);
+        indices.reserve((size_t)program->index_count * 3);
+        const uint32_t *source = program->indices;
+        uint32_t limit = program->vertex_count;
+        bool in_range = true;
+        decompose(primitive, program->index_count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t) {
+            uint32_t ia = source ? source[a] : a, ib = source ? source[b] : b, ic = source ? source[c] : c;
+            in_range = in_range && ia < limit && ib < limit && ic < limit;
+            indices.push_back(ia); indices.push_back(ib); indices.push_back(ic);
+        });
+        if (!in_range) return decline(m, DeclineVertexCount);
+        attributes.resize(std::max<size_t>(1, (size_t)program->vertex_count * stride));
+        Float4 *out = attributes.data();
+        for (uint32_t i = 0; i < program->vertex_count; ++i)
+            for (uint32_t a = 0; a < NV2A_VSH_INPUTS; ++a)
+                if (code->inputs & (1u << a)) memcpy((out++)->value, program->raw[i].attributes[a], 16);
+        memcpy(uniforms.c, program->constants, sizeof(uniforms.c));
+        uniforms.fog = {{program->fog_params[0], program->fog_params[1], 0, 0}};
+        uint32_t tex_coords = 0;
+        if (s->use_rc) {
+            for (unsigned stage = 0; stage < 4; ++stage) {
+                uint32_t mode = (s->rc.stage_program >> (stage * 5)) & 31u;
+                if (mode && mode != 15 && mode != 16) tex_coords |= 1u << stage;
+                if (mode == 11) tex_coords |= 1u << 3;
+                if (mode == 12) tex_coords |= 0xeu;
+            }
+        } else if (s->textured) tex_coords = 1;
+        uniforms.flags = {{program->fog_enable, program->fog_mode, s->use_rc ? 1u : 0u, tex_coords}};
+    } else if (!triangles(vertices, v, count, primitive, s, reason))
         return decline_draw(m, reason, s, v, count, primitive);
     Guest guest = {};
     TextureUpload uploads[4];
@@ -2117,7 +2320,8 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             return decline(m, reason);
         }
     }
-    if (vertices.empty() || (s->cull_enable && s->cull_face == 0x408)) return 1;
+    if ((program ? indices.empty() : vertices.empty()) ||
+        (s->cull_enable && s->cull_face == 0x408)) return 1;
 
     // Texture resolution can write resident surfaces back, so do it first.
     TextureResources resources;
@@ -2140,9 +2344,13 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         depth = resident(m, true, s->depth_va, pitch, bpp, zformat, g.height, target, declined);
         if (!depth) return declined && !m->failed ? decline(m, DeclineAlias) : 1;
     }
-    __strong id<MTLBuffer> vertex_buffer = nil;
-    NSUInteger vertex_offset = 0;
-    if (!upload(m, vertices.data(), vertices.size() * sizeof(Vertex), vertex_buffer, vertex_offset))
+    __strong id<MTLBuffer> vertex_buffer = nil, index_buffer = nil;
+    NSUInteger vertex_offset = 0, index_offset = 0;
+    if (program) {
+        if (!upload(m, attributes.data(), attributes.size() * sizeof(Float4), vertex_buffer, vertex_offset) ||
+            !upload(m, indices.data(), indices.size() * sizeof(uint32_t), index_buffer, index_offset))
+            return 1;
+    } else if (!upload(m, vertices.data(), vertices.size() * sizeof(Vertex), vertex_buffer, vertex_offset))
         return 1;
     if (s->zpass_enable && m->visibility_next >= kVisibilitySlots && !finish(m)) return 1;
     // finish() may have released the pass but never a resident surface.
@@ -2150,7 +2358,8 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     bool pass_depth = m->pass_depth != nullptr;
     MTLPixelFormat depth_format = pass_depth ? m->pass_depth->texture.pixelFormat
                                              : MTLPixelFormatInvalid;
-    id<MTLRenderPipelineState> state = pipeline(m, s, depth_format);
+    id<MTLRenderPipelineState> state = pipeline(m, s, depth_format,
+                                                program ? code->function : nil, program_hash);
     id<MTLDepthStencilState> z_state = pass_depth ? depth_state(m, test) : nil;
     if (!state || (pass_depth && !z_state)) {
         if (!m->failed) fail(m, Failure::Pipeline, "triangle pipeline");
@@ -2165,6 +2374,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     if (test.stencil) [encoder setStencilReferenceValue:s->stencil_ref & 255u];
     [encoder setVertexBuffer:vertex_buffer offset:vertex_offset atIndex:0];
     [encoder setVertexBytes:&viewport length:sizeof(viewport) atIndex:1];
+    if (program) [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:2];
     if (shaded) {
         [encoder setFragmentBytes:&guest length:sizeof(guest) atIndex:1];
         for (unsigned stage = 0; stage < 4; ++stage) {
@@ -2189,7 +2399,12 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
                              blue:(c & 255) / 255.0f
                             alpha:(c >> 24) / 255.0f];
     }
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices.size()];
+    if (program)
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.size()
+                             indexType:MTLIndexTypeUInt32 indexBuffer:index_buffer
+                     indexBufferOffset:index_offset];
+    else
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices.size()];
     if (s->color_mask & (cformat == kColorG8B8 ? 0x00000101u : 0x01010101u)) {
         target->dirty.add(g.x, g.y, g.w, g.h);
         ++target->version;
@@ -2246,6 +2461,48 @@ static int draw_callback(void *context, const Nv2aGpuState *s, const Nv2aVshOutp
             }
         } catch (const std::bad_alloc &) {
             fail(m, Failure::Memory, "triangle batch");
+            return 1;
+        }
+    }
+}
+
+static int draw_program_callback(void *context, const Nv2aGpuState *s,
+                                 const Nv2aGpuRawVertex *raw, uint32_t vertex_count,
+                                 const uint32_t *indices, uint32_t index_count,
+                                 uint32_t primitive, Nv2aGpuTexel texel,
+                                 const Nv2aVshProgram *program,
+                                 const float constants[NV2A_VSH_CONSTANTS][4],
+                                 uint32_t fog_enable, uint32_t fog_mode, const float fog_params[2])
+{
+    Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
+    @autoreleasepool {
+        if (m->failed) return 1;
+        if (!m->gpu_programs || !program || (vertex_count && !raw)) return 0;
+        ProgramDraw draw = {raw, vertex_count, indices, indices ? index_count : vertex_count,
+                            program, constants, fog_enable, fog_mode, fog_params};
+        m->program_attempt = true;
+        try {
+            @try {
+                int accepted = draw_impl(m, s, nullptr, 0, primitive, texel, &draw);
+                m->program_attempt = false;
+                // A declined batch comes back through draw() once the CPU has
+                // transformed it; count it there.
+                if (accepted) {
+                    ++m->program_accepted;
+                    report_operation(m, true, accepted);
+                } else {
+                    ++m->program_declined;
+                }
+                return accepted;
+            }
+            @catch (NSException *exception) {
+                m->program_attempt = false;
+                fail(m, Failure::Command, exception.reason.UTF8String);
+                return 1;
+            }
+        } catch (const std::bad_alloc &) {
+            m->program_attempt = false;
+            fail(m, Failure::Memory, "vertex program batch");
             return 1;
         }
     }
@@ -2366,6 +2623,12 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
         Ma2MetalRenderer *m = new (std::nothrow) Ma2MetalRenderer;
         if (!m) return nullptr;
         m->perf = getenv("RECOMP_PERF") != nullptr;
+        // RECOMP_METAL_VERTEX_PROGRAMS=0 keeps vertex programs on the CPU
+        // interpreter; =sync compiles each one before its first draw.
+        if (const char *mode = getenv("RECOMP_METAL_VERTEX_PROGRAMS")) {
+            m->gpu_programs = strcmp(mode, "0") != 0;
+            m->sync_programs = strcmp(mode, "sync") == 0;
+        }
         if ((console_fd >= 0 && (m->console_fd = dup(console_fd)) < 0) ||
             (log_fd >= 0 && (m->log_fd = dup(log_fd)) < 0)) {
             fail(m, Failure::Resource, "duplicate error log descriptors", nil, false);
@@ -2390,8 +2653,11 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
                 options.fastMathEnabled = NO;
 #pragma clang diagnostic pop
             }
-            NSString *source = [NSString stringWithUTF8String:ma2_metal_shader_source];
+            NSString *source = [NSString stringWithFormat:@"%s%s", ma2_metal_prelude_source,
+                                                          ma2_metal_shader_source];
             m->library = [m->device newLibraryWithSource:source options:options error:&error];
+            m->compile_options = options;
+            if (m->gpu_programs) m->programs = std::make_shared<ProgramCache>();
             if (!m->library) {
                 fail(m, Failure::Shader, "compile", error, false);
                 ma2_metal_destroy(m);
@@ -2461,6 +2727,7 @@ extern "C" void ma2_metal_backend(Ma2MetalRenderer *m, Nv2aBackend *backend)
     backend->context = m;
     backend->clear = clear_callback;
     backend->draw = draw_callback;
+    if (m->programs) backend->draw_program_indexed = draw_program_callback;
     backend->sync = sync_callback;
     backend->readback = readback_callback;
     backend->invalidate = invalidate_callback;
@@ -2514,5 +2781,15 @@ extern "C" uint64_t ma2_metal_test_submission_count(const Ma2MetalRenderer *m)
 extern "C" uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *m)
 {
     return m ? m->command_buffers : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *m)
+{
+    return m ? m->program_accepted : 0;
+}
+
+extern "C" void ma2_metal_test_sync_programs(Ma2MetalRenderer *m, int sync)
+{
+    if (m) m->sync_programs = sync != 0;
 }
 #endif
