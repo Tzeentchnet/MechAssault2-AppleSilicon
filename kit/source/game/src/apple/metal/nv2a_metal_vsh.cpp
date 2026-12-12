@@ -13,7 +13,16 @@
  *       uint id [[vertex_id]],
  *       const device float4 *in [[buffer(0)]],      // used attributes, packed
  *       constant Viewport &viewport [[buffer(1)]],
- *       constant ProgramConstants &k [[buffer(2)]])
+ *       constant ProgramConstants &k [[buffer(2)]],
+ *       const device uint *guest [[buffer(3)]],     // raw guest vertex bytes
+ *       constant Fetch &fetch [[buffer(4)]])
+ *
+ * With fetch.mode.x == 0 the CPU has already decoded the used attributes
+ * into `in`, ma2_metal_vsh_inputs() float4s per vertex, and id selects one.
+ * Otherwise id is the guest's own index and each attribute is decoded from
+ * guest bytes the way the executor's fetch_attr() does: fetch.stream[a] is
+ * {byte offset of vertex fetch.mode.y, stride, NV2A type, component count},
+ * and a count of 0 means the attribute is the constant fetch.value[a].
  */
 #include "nv2a_metal_vsh.h"
 #include "nv2a_metal_shader.h"
@@ -88,6 +97,68 @@ struct ProgramConstants {
     uint4 flags;    // x: fog enable, y: fog mode, z: register combiners, w: texcoord mask
 };
 
+struct Fetch {
+    uint4 mode;         // x: decode guest bytes, y: first index (byte offsets are from it)
+    uint4 stream[16];   // offset, stride, type, count (0: use value)
+    float4 value[16];
+};
+
+// Guest attributes need not be 4-byte aligned, so read bytes out of words.
+static uint nv_byte(const device uint *g, uint at)
+{
+    return (g[at >> 2] >> ((at & 3u) * 8u)) & 255u;
+}
+
+static uint nv_word(const device uint *g, uint at)
+{
+    if ((at & 3u) == 0) return g[at >> 2];
+    return nv_byte(g, at) | (nv_byte(g, at + 1) << 8) | (nv_byte(g, at + 2) << 16) |
+           (nv_byte(g, at + 3) << 24);
+}
+
+static float nv_short(const device uint *g, uint at)
+{
+    return float(int((nv_byte(g, at) | (nv_byte(g, at + 1) << 8)) << 16) >> 16);
+}
+
+// The executor's fetch_attr(): unused components default to (0, 0, 0, 1).
+static float4 nv_pull(const device uint *g, constant Fetch &f, uint id, uint a)
+{
+    uint4 s = f.stream[a];
+    if (s.w == 0) return f.value[a];
+    uint at = s.x + (id - f.mode.y) * s.y;
+    uint n = min(s.w, 4u);
+    float4 r = float4(0.0, 0.0, 0.0, 1.0);
+    switch (s.z) {
+    case 0: {                       // D3DCOLOR: bytes B, G, R, A
+        uint v = nv_word(g, at);
+        return float4(float((v >> 16) & 255u) / 255.0f, float((v >> 8) & 255u) / 255.0f,
+                      float(v & 255u) / 255.0f, float(v >> 24) / 255.0f);
+    }
+    case 1:                         // signed short, normalised
+        for (uint i = 0; i < n; ++i) r[i] = nv_short(g, at + i * 2) / 32767.0f;
+        return r;
+    case 2:                         // float
+        for (uint i = 0; i < n; ++i) r[i] = as_type<float>(nv_word(g, at + i * 4));
+        return r;
+    case 4:                         // unsigned byte, normalised
+        for (uint i = 0; i < n; ++i) r[i] = float(nv_byte(g, at + i)) / 255.0f;
+        return r;
+    case 5:                         // signed short
+        for (uint i = 0; i < n; ++i) r[i] = nv_short(g, at + i * 2);
+        return r;
+    case 6: {                       // packed 11:11:10 normal
+        uint v = nv_word(g, at);
+        r.x = float(int(v << 21) >> 21) / 1023.0f;
+        r.y = float(int(v << 10) >> 21) / 1023.0f;
+        r.z = float(int(v) >> 22) / 511.0f;
+        return r;
+    }
+    default:
+        return r;
+    }
+}
+
 // a * b with 0 * anything = 0, as the NV2A multiplier (and the interpreter).
 static float4 nv_mul(float4 a, float4 b)
 {
@@ -117,7 +188,9 @@ static float nv_fog(float d, constant ProgramConstants &k)
 vertex Varying ma2_program_vertex(uint id [[vertex_id]],
                                   const device float4 *in [[buffer(0)]],
                                   constant Viewport &viewport [[buffer(1)]],
-                                  constant ProgramConstants &k [[buffer(2)]])
+                                  constant ProgramConstants &k [[buffer(2)]],
+                                  const device uint *guest [[buffer(3)]],
+                                  constant Fetch &fetch [[buffer(4)]])
 {
     const float INF = as_type<float>(0x7f800000u);
     float4 R[12];
@@ -165,8 +238,18 @@ bool ma2_metal_vsh_source(const Nv2aVshProgram *program, std::string &out)
     s.reserve(64 * 1024);
     s += ma2_metal_prelude_source;
     s += kProgramHeader;
-    emit(s, "    const device float4 *v = in + id * %d;\n    (void)v;\n",
-         __builtin_popcount(inputs));
+    int count = __builtin_popcount(inputs);
+    emit(s, "    float4 v[%d];\n    (void)v;\n", count ? count : 1);
+    if (count) {
+        std::string pull, packed;
+        for (int a = 0, j = 0; a < NV2A_VSH_INPUTS; ++a) {
+            if (!(inputs & (1u << a))) continue;
+            emit(pull, "        v[%d] = nv_pull(guest, fetch, id, %d);\n", j, a);
+            emit(packed, "        v[%d] = in[id * %d + %d];\n", j, count, j);
+            ++j;
+        }
+        s += "    if (fetch.mode.x != 0) {\n" + pull + "    } else {\n" + packed + "    }\n";
+    }
     for (uint32_t slot = 0; slot < program->count; ++slot) {
         const uint32_t *i = program->words[slot];
         uint32_t mac = field(i, 1, 21, 4), ilu = field(i, 1, 25, 3), td = field(i, 3, 20, 4);

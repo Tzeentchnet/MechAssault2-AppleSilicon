@@ -10,6 +10,7 @@
 
 extern "C" {
 #include "kernel/nv2a_texture.h"
+#include "kernel/nv2a_vertex_layout.h"
 }
 
 #include <algorithm>
@@ -42,7 +43,10 @@ extern "C" {
  * by descriptor and content hash, and visibility tests use Metal's exact
  * sample counting. Vertex programs run on the GPU: each is translated to MSL
  * (nv2a_metal_vsh.cpp) and compiled in the background, and the CPU
- * interpreter transforms a batch only until its program is ready.
+ * interpreter transforms a batch only until its program is ready. Batches
+ * from guest vertex arrays (draw_buffers) copy the byte ranges their indices
+ * reach and the program decodes the NV2A attribute formats itself, so the
+ * CPU no longer fetches vertices one by one.
  */
 
 namespace {
@@ -147,13 +151,16 @@ enum Decline : unsigned {
     DeclineTexture, DeclineTextureStage, DeclineTextureFormat, DeclineTextureDecode,
     // Vertex-program draws only: the CPU transforms the batch instead.
     DeclineProgramPending, DeclineProgramUnsupported, DeclineProgramFlat,
+    // Guest-buffer batches only: the CPU fetches the attributes instead.
+    DeclineFetchRange, DeclineFetchSparse,
     DeclineCount
 };
 const char *const kDeclineNames[DeclineCount] = {
     "surface", "state", "stencil", "polygon_offset", "alias",
     "primitive", "vertex_count", "non_finite", "clip_overflow",
     "texture", "texture_stage", "texture_format", "texture_decode",
-    "program_pending", "program_unsupported", "program_flat"
+    "program_pending", "program_unsupported", "program_flat",
+    "fetch_range", "fetch_sparse"
 };
 
 /* Half-open pixel rectangle; empty when nothing is pending. */
@@ -230,6 +237,14 @@ struct ProgramConstants {
     Uint4 flags;
 };
 static_assert(sizeof(ProgramConstants) == (NV2A_VSH_CONSTANTS + 2) * 16, "Metal program constants");
+
+/* How a generated vertex function finds its attributes (Fetch in MSL). */
+struct Fetch {
+    Uint4 mode;         // x: decode guest bytes, y: first index
+    Uint4 stream[16];   // byte offset of the first index, stride, type, count
+    Float4 value[16];   // attributes with count 0
+};
+static_assert(sizeof(Fetch) == 33 * 16, "Metal fetch layout");
 
 static inline uint64_t rotl(uint64_t v, unsigned r) { return (v << r) | (v >> (64 - r)); }
 
@@ -330,6 +345,11 @@ struct Ma2MetalRenderer {
     bool program_attempt = false;  // declines count as program declines
     uint64_t program_accepted = 0, program_declined = 0;
     uint64_t program_declines[DeclineCount] = {};
+    // Guest-buffer batches (draw_buffers): the GPU decodes the attributes.
+    uint64_t fetch_accepted = 0, fetch_bytes = 0;
+    // A declined guest-buffer batch comes straight back as CPU-fetched
+    // vertices; its declines are already counted.
+    bool fetch_declined = false, fetch_retry = false;
     int console_fd = -1, log_fd = -1;
     bool perf = false;
     bool failed = false;
@@ -546,8 +566,9 @@ static bool finish(Ma2MetalRenderer *m)
     return !m->failed;
 }
 
-static bool upload(Ma2MetalRenderer *m, const void *data, size_t bytes,
-                   __strong id<MTLBuffer> &buffer, NSUInteger &offset)
+/* bytes of upload space for this command buffer; null after a failure. */
+static uint8_t *reserve(Ma2MetalRenderer *m, size_t bytes, __strong id<MTLBuffer> &buffer,
+                        NSUInteger &offset)
 {
     size_t aligned = (bytes + 255) & ~size_t(255);
     while (m->upload_index < m->uploads.size() &&
@@ -555,14 +576,14 @@ static bool upload(Ma2MetalRenderer *m, const void *data, size_t bytes,
         ++m->upload_index;
     if (m->upload_index == m->uploads.size()) {
         if (m->uploads.size() >= kUploadBlocksBeforeSync) {
-            if (!finish(m)) return false;
+            if (!finish(m)) return nullptr;
         } else {
             id<MTLBuffer> block = [m->device newBufferWithLength:std::max(kUploadBlock, aligned)
                                                          options:MTLResourceStorageModeShared |
                                                                  MTLResourceCPUCacheModeWriteCombined];
             if (!block) {
                 fail(m, Failure::Resource, "vertex upload buffer");
-                return false;
+                return nullptr;
             }
             m->uploads.push_back({block, 0});
         }
@@ -571,15 +592,22 @@ static bool upload(Ma2MetalRenderer *m, const void *data, size_t bytes,
             ++m->upload_index;
         if (m->upload_index == m->uploads.size()) {
             fail(m, Failure::Resource, "vertex upload capacity");
-            return false;
+            return nullptr;
         }
     }
     Upload &target = m->uploads[m->upload_index];
-    memcpy(static_cast<uint8_t *>(target.buffer.contents) + target.used, data, bytes);
     buffer = target.buffer;
     offset = target.used;
     target.used += aligned;
-    return true;
+    return static_cast<uint8_t *>(target.buffer.contents) + offset;
+}
+
+static bool upload(Ma2MetalRenderer *m, const void *data, size_t bytes,
+                   __strong id<MTLBuffer> &buffer, NSUInteger &offset)
+{
+    uint8_t *out = reserve(m, bytes, buffer, offset);
+    if (out) memcpy(out, data, bytes);
+    return out != nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,9 +1297,10 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             used += (size_t)snprintf(declines + used, sizeof(declines) - used, " %s=%llu",
                                      kDeclineNames[i], (unsigned long long)m->program_declines[i]);
     fprintf(stderr,
-            "[NV2A-METAL] vertex programs: draws=%llu gpu/%llu cpu compiled=%llu failed=%llu "
-            "compile=%.1fms cpu-transform reasons:%s\n",
+            "[NV2A-METAL] vertex programs: draws=%llu gpu/%llu cpu gpu-fetch=%llu %.1fMB "
+            "compiled=%llu failed=%llu compile=%.1fms cpu-transform reasons:%s\n",
             (unsigned long long)m->program_accepted, (unsigned long long)m->program_declined,
+            (unsigned long long)m->fetch_accepted, m->fetch_bytes / 1048576.0,
             (unsigned long long)m->programs->compiled.load(),
             (unsigned long long)m->programs->failed.load(),
             m->programs->compile_us.load() / 1000.0, used ? declines : " none");
@@ -2083,7 +2112,7 @@ static bool triangles(std::vector<Vertex> &out, const Nv2aVshOutput *v,
 
 static int decline(Ma2MetalRenderer *m, Decline reason)
 {
-    ++(m->program_attempt ? m->program_declines : m->declines)[reason];
+    if (!m->fetch_retry) ++(m->program_attempt ? m->program_declines : m->declines)[reason];
     return 0;
 }
 
@@ -2137,8 +2166,10 @@ static void sample_texture_decline(Ma2MetalRenderer *m, const Nv2aGpuState *s, D
 // ---------------------------------------------------------------------------
 // GPU vertex programs
 
-/* A batch whose vertex program runs on the GPU. raw holds the attributes
- * the program reads for each unique vertex; indices select them. */
+/* A batch whose vertex program runs on the GPU. Either raw holds the
+ * attributes the program reads for each unique vertex and indices select
+ * them, or attrs describes the guest's vertex arrays and indices are the
+ * guest's own (draw_buffers). */
 struct ProgramDraw {
     const Nv2aGpuRawVertex *raw;
     uint32_t vertex_count;
@@ -2148,7 +2179,105 @@ struct ProgramDraw {
     const float (*constants)[4];
     uint32_t fog_enable, fog_mode;
     const float *fog_params;
+    const Nv2aGpuVertexAttr *attrs = nullptr;
+    const float (*immediate)[4] = nullptr;
 };
+
+/* Guest bytes [lo, hi) copied to byte `at` of the batch's upload. */
+struct FetchSpan {
+    uint64_t lo, hi;
+    const uint8_t *source;
+    uint32_t at;
+};
+
+struct FetchPlan {
+    Fetch uniforms = {};
+    FetchSpan spans[16];
+    unsigned count = 0;
+    uint32_t bytes = 0;
+};
+
+/* Where each attribute the program reads comes from, decoded on the GPU as
+ * the executor's fetch_attr() would. Every range the indices can reach is
+ * copied when the batch is encoded: the guest may rewrite its arrays as soon
+ * as the executor moves on, long before the GPU runs. */
+static bool plan_fetch(const ProgramDraw &d, uint32_t inputs,
+                       const std::vector<uint32_t> &indices, FetchPlan &plan, Decline &reason)
+{
+    uint32_t first = UINT32_MAX, last = 0;
+    for (uint32_t i : indices) {
+        first = std::min(first, i);
+        last = std::max(last, i);
+    }
+    plan.uniforms.mode = {{1, first, 0, 0}};
+    struct Want { uint64_t lo, hi; unsigned attribute; } wants[16];
+    unsigned count = 0;
+    uint64_t vertex_bytes = 0;
+    for (unsigned a = 0; a < NV2A_VSH_INPUTS; ++a) {
+        if (!(inputs & (1u << a))) continue;
+        const Nv2aGpuVertexAttr &attr = d.attrs[a];
+        if (!attr.size) {   // a disabled array keeps its immediate value
+            memcpy(plan.uniforms.value[a].value, d.immediate[a], 16);
+            continue;
+        }
+        uint32_t bytes = nv2a_vertex_value_bytes(attr.type, attr.size);
+        if (!attr.offset || !bytes) {   // fetch_attr's degenerate vertex
+            plan.uniforms.value[a] = {{0, 0, 0, 1}};
+            continue;
+        }
+        uint64_t lo = attr.offset + (uint64_t)first * attr.stride;
+        uint64_t hi = attr.offset + (uint64_t)last * attr.stride + bytes;
+        if (hi > UINT64_C(0x100000000)) {
+            reason = DeclineFetchRange;
+            return false;
+        }
+        plan.uniforms.stream[a] = {{(uint32_t)lo, attr.stride, attr.type, attr.size}};
+        wants[count++] = {lo & ~UINT64_C(3), (hi + 3) & ~UINT64_C(3), a};
+        vertex_bytes += bytes;
+    }
+    std::sort(wants, wants + count, [](const Want &x, const Want &y) { return x.lo < y.lo; });
+    for (unsigned w = 0; w < count; ++w) {
+        // Interleaved arrays, and arrays a page apart, share one copy.
+        if (!plan.count || wants[w].lo > plan.spans[plan.count - 1].hi + 4096) {
+            plan.spans[plan.count++] = {wants[w].lo, wants[w].hi, nullptr, 0};
+        } else {
+            FetchSpan &span = plan.spans[plan.count - 1];
+            span.hi = std::max(span.hi, wants[w].hi);
+        }
+    }
+    uint64_t total = 0;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        FetchSpan &span = plan.spans[i];
+        span.at = (uint32_t)total;
+        total += span.hi - span.lo;
+        if (total > kUploadBlock / 2) {
+            reason = DeclineFetchRange;
+            return false;
+        }
+        span.source = static_cast<const uint8_t *>(
+            ma2_metal_translate((uint32_t)span.lo, (size_t)(span.hi - span.lo)));
+        if (!span.source) {
+            reason = DeclineFetchRange;
+            return false;
+        }
+    }
+    // A few indices far apart: fetching just those vertices on the CPU is cheaper.
+    if (total > 65536 && total > 16 * vertex_bytes * indices.size()) {
+        reason = DeclineFetchSparse;
+        return false;
+    }
+    for (unsigned a = 0; a < NV2A_VSH_INPUTS; ++a) {
+        Uint4 &stream = plan.uniforms.stream[a];
+        if (!stream.value[3]) continue;
+        for (unsigned i = 0; i < plan.count; ++i)
+            if (stream.value[0] >= plan.spans[i].lo && stream.value[0] < plan.spans[i].hi) {
+                stream.value[0] = plan.spans[i].at + (uint32_t)(stream.value[0] - plan.spans[i].lo);
+                break;
+            }
+    }
+    plan.bytes = std::max<uint32_t>(4, (uint32_t)total);
+    return true;
+}
 
 static void compile_program(Ma2MetalRenderer *m, const Nv2aVshProgram *program,
                             const std::shared_ptr<VertexProgram> &entry)
@@ -2268,6 +2397,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     std::shared_ptr<VertexProgram> code;
     uint64_t program_hash = 0;
     ProgramConstants uniforms;
+    FetchPlan fetch;
     Decline reason = DeclineState;
     if (program) {
         // The flat legacy colour comes from a provoking vertex the GPU
@@ -2279,12 +2409,13 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         if (state == VertexProgram::Pending) return decline(m, DeclineProgramPending);
         if (state == VertexProgram::Failed) return decline(m, DeclineProgramUnsupported);
         unsigned stride = (unsigned)__builtin_popcount(code->inputs);
-        if ((uint64_t)program->vertex_count * stride * sizeof(Float4) > kUploadBlock / 2 ||
+        if ((!program->attrs &&
+             (uint64_t)program->vertex_count * stride * sizeof(Float4) > kUploadBlock / 2) ||
             (uint64_t)program->index_count * 3 * sizeof(uint32_t) > kUploadBlock / 2)
             return decline(m, DeclineVertexCount);
         indices.reserve((size_t)program->index_count * 3);
         const uint32_t *source = program->indices;
-        uint32_t limit = program->vertex_count;
+        uint32_t limit = program->attrs ? UINT32_MAX : program->vertex_count;
         bool in_range = true;
         decompose(primitive, program->index_count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t) {
             uint32_t ia = source ? source[a] : a, ib = source ? source[b] : b, ic = source ? source[c] : c;
@@ -2292,11 +2423,16 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             indices.push_back(ia); indices.push_back(ib); indices.push_back(ic);
         });
         if (!in_range) return decline(m, DeclineVertexCount);
-        attributes.resize(std::max<size_t>(1, (size_t)program->vertex_count * stride));
-        Float4 *out = attributes.data();
-        for (uint32_t i = 0; i < program->vertex_count; ++i)
-            for (uint32_t a = 0; a < NV2A_VSH_INPUTS; ++a)
-                if (code->inputs & (1u << a)) memcpy((out++)->value, program->raw[i].attributes[a], 16);
+        if (program->attrs) {
+            if (!indices.empty() && !plan_fetch(*program, code->inputs, indices, fetch, reason))
+                return decline(m, reason);
+        } else {
+            attributes.resize(std::max<size_t>(1, (size_t)program->vertex_count * stride));
+            Float4 *out = attributes.data();
+            for (uint32_t i = 0; i < program->vertex_count; ++i)
+                for (uint32_t a = 0; a < NV2A_VSH_INPUTS; ++a)
+                    if (code->inputs & (1u << a)) memcpy((out++)->value, program->raw[i].attributes[a], 16);
+        }
         memcpy(uniforms.c, program->constants, sizeof(uniforms.c));
         uniforms.fog = {{program->fog_params[0], program->fog_params[1], 0, 0}};
         uint32_t tex_coords = 0;
@@ -2346,7 +2482,16 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     }
     __strong id<MTLBuffer> vertex_buffer = nil, index_buffer = nil;
     NSUInteger vertex_offset = 0, index_offset = 0;
-    if (program) {
+    if (program && program->attrs) {
+        uint8_t *out = reserve(m, fetch.bytes, vertex_buffer, vertex_offset);
+        if (!out) return 1;
+        for (unsigned i = 0; i < fetch.count; ++i)
+            memcpy(out + fetch.spans[i].at, fetch.spans[i].source,
+                   (size_t)(fetch.spans[i].hi - fetch.spans[i].lo));
+        m->fetch_bytes += fetch.bytes;
+        if (!upload(m, indices.data(), indices.size() * sizeof(uint32_t), index_buffer, index_offset))
+            return 1;
+    } else if (program) {
         if (!upload(m, attributes.data(), attributes.size() * sizeof(Float4), vertex_buffer, vertex_offset) ||
             !upload(m, indices.data(), indices.size() * sizeof(uint32_t), index_buffer, index_offset))
             return 1;
@@ -2374,7 +2519,11 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     if (test.stencil) [encoder setStencilReferenceValue:s->stencil_ref & 255u];
     [encoder setVertexBuffer:vertex_buffer offset:vertex_offset atIndex:0];
     [encoder setVertexBytes:&viewport length:sizeof(viewport) atIndex:1];
-    if (program) [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:2];
+    if (program) {
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:2];
+        [encoder setVertexBuffer:vertex_buffer offset:vertex_offset atIndex:3];
+        [encoder setVertexBytes:&fetch.uniforms length:sizeof(fetch.uniforms) atIndex:4];
+    }
     if (shaded) {
         [encoder setFragmentBytes:&guest length:sizeof(guest) atIndex:1];
         for (unsigned stage = 0; stage < 4; ++stage) {
@@ -2466,6 +2615,43 @@ static int draw_callback(void *context, const Nv2aGpuState *s, const Nv2aVshOutp
     }
 }
 
+static int program_callback(Ma2MetalRenderer *m, const Nv2aGpuState *s, const ProgramDraw &draw,
+                            uint32_t primitive, Nv2aGpuTexel texel)
+{
+    bool fetch = draw.attrs != nullptr;
+    // A batch declined with guest buffers returns at once with CPU-fetched
+    // attributes: count its declines once.
+    m->fetch_retry = !fetch && m->fetch_declined;
+    m->fetch_declined = false;
+    m->program_attempt = true;
+    int accepted = 1;
+    try {
+        @try {
+            accepted = draw_impl(m, s, nullptr, 0, primitive, texel, &draw);
+        }
+        @catch (NSException *exception) {
+            fail(m, Failure::Command, exception.reason.UTF8String);
+        }
+    } catch (const std::bad_alloc &) {
+        fail(m, Failure::Memory, "vertex program batch");
+    }
+    m->program_attempt = false;
+    m->fetch_retry = false;
+    if (m->failed) return 1;
+    // A declined batch comes back through draw() once the CPU has
+    // transformed it; count it there.
+    if (accepted) {
+        ++m->program_accepted;
+        if (fetch) ++m->fetch_accepted;
+        report_operation(m, true, accepted);
+    } else if (fetch) {
+        m->fetch_declined = true;
+    } else {
+        ++m->program_declined;
+    }
+    return accepted;
+}
+
 static int draw_program_callback(void *context, const Nv2aGpuState *s,
                                  const Nv2aGpuRawVertex *raw, uint32_t vertex_count,
                                  const uint32_t *indices, uint32_t index_count,
@@ -2480,31 +2666,26 @@ static int draw_program_callback(void *context, const Nv2aGpuState *s,
         if (!m->gpu_programs || !program || (vertex_count && !raw)) return 0;
         ProgramDraw draw = {raw, vertex_count, indices, indices ? index_count : vertex_count,
                             program, constants, fog_enable, fog_mode, fog_params};
-        m->program_attempt = true;
-        try {
-            @try {
-                int accepted = draw_impl(m, s, nullptr, 0, primitive, texel, &draw);
-                m->program_attempt = false;
-                // A declined batch comes back through draw() once the CPU has
-                // transformed it; count it there.
-                if (accepted) {
-                    ++m->program_accepted;
-                    report_operation(m, true, accepted);
-                } else {
-                    ++m->program_declined;
-                }
-                return accepted;
-            }
-            @catch (NSException *exception) {
-                m->program_attempt = false;
-                fail(m, Failure::Command, exception.reason.UTF8String);
-                return 1;
-            }
-        } catch (const std::bad_alloc &) {
-            m->program_attempt = false;
-            fail(m, Failure::Memory, "vertex program batch");
-            return 1;
-        }
+        return program_callback(m, s, draw, primitive, texel);
+    }
+}
+
+/* draw_buffers: the guest's index list and vertex arrays, decoded on the GPU. */
+static int draw_buffers_callback(void *context, const Nv2aGpuState *s,
+                                 const Nv2aGpuVertexAttr attrs[16], const float immediate[16][4],
+                                 const uint32_t *indices, uint32_t count,
+                                 uint32_t primitive, Nv2aGpuTexel texel,
+                                 const Nv2aVshProgram *program,
+                                 const float constants[NV2A_VSH_CONSTANTS][4],
+                                 uint32_t fog_enable, uint32_t fog_mode, const float fog_params[2])
+{
+    Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
+    @autoreleasepool {
+        if (m->failed) return 1;
+        if (!m->gpu_programs || !program || !attrs || !immediate || (count && !indices)) return 0;
+        ProgramDraw draw = {nullptr, 0, indices, count, program, constants,
+                            fog_enable, fog_mode, fog_params, attrs, immediate};
+        return program_callback(m, s, draw, primitive, texel);
     }
 }
 
@@ -2727,7 +2908,10 @@ extern "C" void ma2_metal_backend(Ma2MetalRenderer *m, Nv2aBackend *backend)
     backend->context = m;
     backend->clear = clear_callback;
     backend->draw = draw_callback;
-    if (m->programs) backend->draw_program_indexed = draw_program_callback;
+    if (m->programs) {
+        backend->draw_program_indexed = draw_program_callback;
+        backend->draw_buffers = draw_buffers_callback;
+    }
     backend->sync = sync_callback;
     backend->readback = readback_callback;
     backend->invalidate = invalidate_callback;
@@ -2786,6 +2970,11 @@ extern "C" uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *m)
 extern "C" uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *m)
 {
     return m ? m->program_accepted : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_fetch_draws(const Ma2MetalRenderer *m)
+{
+    return m ? m->fetch_accepted : 0;
 }
 
 extern "C" void ma2_metal_test_sync_programs(Ma2MetalRenderer *m, int sync)

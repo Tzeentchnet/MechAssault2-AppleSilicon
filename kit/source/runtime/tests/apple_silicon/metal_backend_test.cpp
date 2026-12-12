@@ -1623,6 +1623,162 @@ static bool vertex_program_tests(Ma2MetalRenderer *renderer)
     return true;
 }
 
+/* The executor's fetch_attr(), the reference for guest-buffer batches. */
+static void reference_attribute(const Nv2aGpuVertexAttr &a, const float immediate[4],
+                                uint32_t index, float out[4])
+{
+    out[0] = out[1] = out[2] = 0; out[3] = 1;
+    if (!a.size) { std::memcpy(out, immediate, 16); return; }
+    if (!a.offset) return;
+    const uint8_t *p = static_cast<const uint8_t *>(
+        xbox_TranslateMappedRam(a.offset + index * a.stride, 16));
+    auto s16 = [&](unsigned i) { int16_t v; std::memcpy(&v, p + 2 * i, 2); return (float)v; };
+    uint32_t word; std::memcpy(&word, p, 4);
+    switch (a.type) {
+    case 0:
+        out[0] = p[2] / 255.0f; out[1] = p[1] / 255.0f; out[2] = p[0] / 255.0f; out[3] = p[3] / 255.0f;
+        break;
+    case 1: for (unsigned i = 0; i < a.size && i < 4; ++i) out[i] = s16(i) / 32767.0f; break;
+    case 2: for (unsigned i = 0; i < a.size && i < 4; ++i) std::memcpy(&out[i], p + 4 * i, 4); break;
+    case 4: for (unsigned i = 0; i < a.size && i < 4; ++i) out[i] = p[i] / 255.0f; break;
+    case 5: for (unsigned i = 0; i < a.size && i < 4; ++i) out[i] = s16(i); break;
+    case 6:
+        out[0] = (float)((int32_t)(word << 21) >> 21) / 1023.0f;
+        out[1] = (float)((int32_t)(word << 10) >> 21) / 1023.0f;
+        out[2] = (float)((int32_t)word >> 22) / 511.0f;
+        break;
+    default: break;
+    }
+}
+
+/* Store vertex `index` of attribute a: position x, y for attribute 0, else
+ * a value derived from (index, attribute) in a's format. */
+static void store_attribute(const Nv2aGpuVertexAttr &a, unsigned attribute, uint32_t index,
+                            const float position[2])
+{
+    if (!a.size || !a.offset) return;
+    uint8_t *p = static_cast<uint8_t *>(xbox_TranslateMappedRam(a.offset + index * a.stride, 16));
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned seed = index * 7 + attribute * 13 + i * 29;
+        float f = attribute == 0 ? (i < 2 ? position[i] : i == 2 ? 0.0f : 1.0f)
+                                 : (float)(seed % 17) / 8.0f - 1.0f;
+        int16_t h = (int16_t)((int)(seed * 2654435761u >> 16) - 32768);
+        if (a.type == 5) h = (int16_t)((int)(seed % 5) - 2);
+        switch (a.type) {
+        case 0: case 4: p[i] = (uint8_t)(seed * 37 + 11); break;
+        case 1: case 5: if (i < a.size) std::memcpy(p + 2 * i, &h, 2); break;
+        case 2: if (i < a.size) std::memcpy(p + 4 * i, &f, 4); break;
+        case 6: if (!i) { uint32_t w = seed * 2246822519u; std::memcpy(p, &w, 4); } break;
+        }
+    }
+}
+
+/* A guest-buffer batch (draw_buffers) must draw what the same vertices
+ * fetched by the CPU draw through draw_program_indexed. */
+static bool fetch_parity(Ma2MetalRenderer *renderer, const char *name,
+                         const Nv2aGpuVertexAttr (&attrs)[16], uint32_t first)
+{
+    // MOV R1, v9; MOV R4, v11; MAD R2, v3, R1, R4: one input per instruction.
+    Nv2aVshProgram p = make_program({mac_op(1, TV(9), TR(0), TR(0), 1),
+                                     mac_op(1, TV(11), TR(0), TR(0), 4),
+                                     mac_op(4, TV(3), TR(1), TR(4))});
+    float immediate[16][4];
+    for (unsigned a = 0; a < 16; ++a)
+        for (unsigned i = 0; i < 4; ++i) immediate[a][i] = 0.125f * (float)((a + i) % 7) - 0.25f;
+    const float pos[4][2] = {{2, 2}, {60, 2}, {2, 45}, {60, 45}};
+    std::memset(memory(VERTICES, 0x20000), 0, 0x20000);
+    const uint32_t indices[4] = {first, first + 1, first + 2, first + 3};
+    for (unsigned v = 0; v < 4; ++v)
+        for (unsigned a : {0u, 3u, 9u, 11u}) store_attribute(attrs[a], a, indices[v], pos[v]);
+    Nv2aGpuRawVertex raw[4];
+    std::memset(raw, 0, sizeof(raw));
+    for (unsigned v = 0; v < 4; ++v)
+        for (unsigned a = 0; a < 16; ++a)
+            reference_attribute(attrs[a], immediate[a], indices[v], raw[v].attributes[a]);
+    float constants[NV2A_VSH_CONSTANTS][4];
+    program_constants(constants);
+    Nv2aGpuState s = program_state();
+    const uint32_t local[4] = {0, 1, 2, 3};
+
+    std::memset(memory(OTHER, kProgramPitch * kProgramHeight), 0, kProgramPitch * kProgramHeight);
+    uint64_t before = ma2_metal_test_fetch_draws(renderer);
+    int gpu = nv2a_dispatch_draw_buffers(&s, attrs, immediate, indices, 4, 6, nullptr, &p,
+                                         constants, 0, 0, s.fog_params);
+    if (!gpu || ma2_metal_test_fetch_draws(renderer) != before + 1) {
+        std::fprintf(stderr, "FAIL %s: guest-buffer draw declined\n", name);
+        return false;
+    }
+    std::vector<uint32_t> pulled = program_pixels();
+    std::memset(memory(OTHER, kProgramPitch * kProgramHeight), 0, kProgramPitch * kProgramHeight);
+    CHECK(nv2a_dispatch_draw_program_indexed(&s, raw, 4, local, 4, 6, nullptr, &p, constants,
+                                             0, 0, s.fog_params));
+    std::vector<uint32_t> fetched = program_pixels();
+    unsigned covered = 0, worst = 0;
+    for (size_t i = 0; i < pulled.size(); ++i) {
+        covered += fetched[i] != 0;
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            int a = (int)((pulled[i] >> shift) & 255), b = (int)((fetched[i] >> shift) & 255);
+            worst = std::max(worst, (unsigned)std::abs(a - b));
+        }
+    }
+    if (covered < 1000 || worst > 0) {
+        std::fprintf(stderr, "FAIL %s: covered=%u worst channel difference=%u\n", name, covered, worst);
+        return false;
+    }
+    return true;
+}
+
+static bool vertex_fetch_tests(Ma2MetalRenderer *renderer)
+{
+    ma2_metal_test_sync_programs(renderer, 1);
+    auto attr = [](uint32_t offset, uint32_t type, uint32_t size, uint32_t stride) {
+        return Nv2aGpuVertexAttr{offset, type, size, stride};
+    };
+    {
+        // Interleaved, 26-byte stride: floats and shorts at odd alignments.
+        Nv2aGpuVertexAttr a[16] = {};
+        a[0] = attr(VERTICES, 2, 3, 26);
+        a[3] = attr(VERTICES + 12, 0, 4, 26);    // D3DCOLOR
+        a[9] = attr(VERTICES + 16, 1, 3, 26);    // signed short, normalised
+        a[11] = attr(VERTICES + 22, 4, 4, 26);   // unsigned byte, normalised
+        CHECK(fetch_parity(renderer, "interleaved", a, 0));
+        CHECK(fetch_parity(renderer, "interleaved, later vertices", a, 37));
+    }
+    {
+        // Separate arrays pages apart; a disabled array uses its immediate value.
+        Nv2aGpuVertexAttr a[16] = {};
+        a[0] = attr(VERTICES + 0x100, 2, 2, 8);
+        a[3] = attr(VERTICES + 0x9000, 6, 1, 4);    // packed 11:11:10 normal
+        a[9] = attr(VERTICES + 0x13002, 5, 2, 6);   // signed short, as is
+        CHECK(fetch_parity(renderer, "separate arrays", a, 5));
+    }
+    {
+        // Unused components default; an array without an address reads (0, 0, 0, 1).
+        Nv2aGpuVertexAttr a[16] = {};
+        a[0] = attr(VERTICES, 2, 2, 16);
+        a[3] = attr(VERTICES + 8, 4, 1, 16);
+        a[9] = attr(0, 2, 4, 16);
+        a[11] = attr(VERTICES + 9, 1, 2, 16);
+        CHECK(fetch_parity(renderer, "defaults", a, 2));
+    }
+    {
+        // Indices far apart decline; the CPU fetches the few vertices instead.
+        Nv2aGpuVertexAttr a[16] = {};
+        a[0] = attr(VERTICES, 2, 2, 8);
+        a[3] = attr(VERTICES + 8, 0, 1, 8);
+        float constants[NV2A_VSH_CONSTANTS][4];
+        program_constants(constants);
+        float immediate[16][4] = {};
+        Nv2aGpuState s = program_state();
+        Nv2aVshProgram p = make_program({mac_op(1, TV(3), TR(0), TR(0))});
+        const uint32_t far[4] = {0, 1, 2, 60000};
+        CHECK(!nv2a_dispatch_draw_buffers(&s, a, immediate, far, 4, 6, nullptr, &p, constants,
+                                          0, 0, s.fog_params));
+    }
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
 static bool interop_failure_test(Ma2MetalRenderer *renderer, int error_fd)
 {
     pb(0x0200, (12u << 16) | 2); pb(0x0204, (10u << 16) | 1);
@@ -1859,7 +2015,7 @@ int main(int argc, char **argv)
     }
     else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
         expect_failure = false;
-        ok = vertex_program_tests(renderer);
+        ok = vertex_program_tests(renderer) && vertex_fetch_tests(renderer);
     }
     else if (argc == 2 && std::strcmp(argv[1], "alias-clear") == 0)
         ok = alias_failure_test(renderer, errors[0], false);
