@@ -97,6 +97,19 @@ You can run the installer again later to update, repair or uninstall.
 
 The full list is in [Known issues.txt](kit/defaults/Docs/Known%20issues.txt). If the game crashes, run the installer and press "Collect diagnostics" on its first page, then attach the zip it makes to an [issue](https://github.com/Mazillion/MechAssault2-PC-Recomp/issues). Don't attach game files.
 
+## Apple Silicon Macs (work in progress)
+
+There is an early native port for Apple Silicon Macs (arm64 macOS) on the `apple-silicon/bringup` branch. It isn't playable yet, and there is no Mac installer or release. It's for developers who can build it themselves from their own disc dump.
+
+Where it stands:
+
+- The game boots from your own disc, reaches the menus and loads into the first mission. Scripted movement, camera and firing work there.
+- Graphics go through Metal, with the original CPU renderer kept as a reference and fallback. The title menu now draws entirely on the GPU at about 13 FPS. The goal is 30 FPS in menus and missions.
+- Sound runs through SDL, but nobody has checked yet that it actually plays properly. Physical controllers, cutscene video quality and quitting cleanly also still need work.
+- The installer and scenario editor are still Windows only.
+
+[ROADMAP.md](ROADMAP.md) has the plan to reach 30 FPS. [docs/apple-silicon/](docs/apple-silicon/README.md) covers how to build it and what's known to be broken.
+
 ## Building and modding
 
 Everything in the release is built from this repo. [docs/building.md](docs/building.md) explains how to build it yourself. The rest of [docs/](docs/README.md) has notes on how the port works, the bots, the editor, and a big pile of research notes on the game's code.
