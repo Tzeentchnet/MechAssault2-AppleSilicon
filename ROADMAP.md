@@ -17,7 +17,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + any texture border colour | 10.0 | 11,852 | 0 |
   | + GPU render-to-texture (colour) | 12.0 | 1,600 | 0 |
   | + GPU depth-as-texture | 12.9 | 833 (≈1/frame) | 0 |
-  | + GPU vertex programs | **52.4** | 3,534 (≈1/frame) | **0** |
+  | + GPU vertex programs | 52.4 | 3,534 (≈1/frame) | **0** |
+  | + GPU attribute fetch | **54.9** | 3,715 (≈1/frame) | **0** |
 
   \*Different screen from the earlier ~9.4: keypresses were not delivered.
 - The menu has no fallbacks, no mid-frame GPU waits and no CPU vertex
@@ -25,8 +26,9 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   and only the ~100 draws issued during those compiles use the CPU
   interpreter. Vertex programs alone took it from 12.7 to 52.4 FPS (A/B with
   `RECOMP_METAL_VERTEX_PROGRAMS=0`, same build). The pushbuffer thread now
-  mostly waits. The busiest remaining CPU work is the audio DSP emulator
-  (`dsp56k_*`) and attribute fetching (`fetch_attr`).
+  mostly waits. GPU attribute fetch then cut its draw time from 3.7 to
+  2.0 ms per frame (A/B with `RECOMP_VERTEX_PULL=0`: 51.3 → 54.9 FPS). The
+  busiest remaining CPU work is the audio DSP emulator (`dsp56k_*`).
 - `RECOMP_PERF=1` logs `[PERF]`, `[PERF-VISIBILITY]` and `[NV2A-METAL]` lines:
   accepted and declined draws, declines grouped by reason, render-to-texture
   blits and reuses, sampled declines, and textures that force a write-back.
@@ -131,12 +133,19 @@ per-frame sync, uploads and vertex work (Phase 3).
   against the interpreter.
   - [ ] Fixed-function transform and lighting (`xf_mode` without a program)
     still runs on the CPU, if MA2 uses it at all. Check in missions.
-- [ ] **Pass vertex attributes straight through** (the `draw_buffers` hook).
-  The CPU still fetches and converts each unique vertex's attributes
-  (`fetch_attr`), now the largest pushbuffer cost. Bind guest vertex memory
-  (unified memory) as `MTLBuffer` ranges, or copy it into a ring, instead of
-  decoding vertices on the CPU. Handle the NV2A attribute formats
-  (`CMP`/packed normals, `S32K`, `UB_OGL` vs `UB_D3D`) in the vertex fetch.
+- [x] **Pass vertex attributes straight through** (the `draw_buffers` hook).
+  Each batch copies the guest byte ranges its indices reach into the upload
+  ring (nearby arrays share one copy) and the generated function decodes
+  every type `fetch_attr` knows (D3DCOLOR, S1, F, UB, S32K, CMP) from them.
+  Copies, not zero-copy views of guest RAM: the guest may rewrite an array
+  once the executor moves on, before the GPU runs. Indices far apart
+  (`fetch_sparse`) or ranges too large (`fetch_range`) fall back to the CPU
+  fetch. `metal_backend_vertex_programs` checks every format, unaligned
+  strides, defaults and immediate values pixel for pixel against the CPU
+  fetch.
+  - [ ] Triangle decomposition in `draw_impl` is the next pushbuffer cost
+    (write indices straight into the upload ring; strips could draw as
+    Metal strips).
 - [ ] **Pipeline-state cache keyed by a compact state hash.** Keep it in
   memory, and also on disk with `MTLBinaryArchive`, so a second launch does
   not compile shaders mid-frame. recompose ships persistent SPIR-V and
