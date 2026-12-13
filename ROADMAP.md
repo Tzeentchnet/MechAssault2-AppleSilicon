@@ -19,7 +19,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + GPU depth-as-texture | 12.9 | 833 (≈1/frame) | 0 |
   | + GPU vertex programs | 52.4 | 3,534 (≈1/frame) | **0** |
   | + GPU attribute fetch | 54.9 | 3,715 (≈1/frame) | **0** |
-  | + async reports, GPU presentation | **132.9** | 16 (dumps); frame cap 9,212 | **0** |
+  | + async reports, GPU presentation | 132.9 | 16 (dumps); frame cap 9,212 | **0** |
+  | + hardware depth (no shader depth write) | **166.5** | frame cap only | **0** |
 
   \*Different screen from the earlier ~9.4: keypresses were not delivered.
 - The menu has no fallbacks, no mid-frame GPU waits and no CPU vertex
@@ -44,7 +45,11 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + 3D (volume) textures on the GPU | 39.7 | ~5.2 | ~1.4 (line strip) |
   | + lines on the GPU | 46.5 | ~3.0 | **0** |
   | + aliased write-backs deferred on the GPU | 96.9 | ~1 (visibility) | **0** |
-  | + async reports, GPU presentation | **125.6** | 0 (+ frame cap ~0.7) | **0** |
+  | + async reports, GPU presentation | 125.6 | 0 (+ frame cap ~0.7) | **0** |
+  | + hardware depth (no shader depth write) | **129.4**† | 0 (+ frame cap ~0.25) | **0** |
+
+  †A busier stretch than the rows above: 707 draws a frame against 408 in
+  the 121 FPS run before it. GPU time 8.1-8.3 -> 6.0 ms a frame.
 
   `RECOMP_PERF` now logs waits by reason (`waits: visibility=… alias=…`).
   Before the deferral, the mission's waits were 63% visibility (one
@@ -73,8 +78,30 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
     texture) whenever it was not one of the draw's attachments halved the
     copies (18 -> 9), left 25 render passes and moved GPU time not at all
     (7.51 vs 7.52 ms a frame). Not kept: clamp addressing at the padded edge
-    would also have needed shader work. Next: a Metal System Trace
-    (`xctrace`) of the menu for per-encoder GPU time.
+    would also have needed shader work.
+  - A Metal System Trace (`xcrun xctrace record --template 'Metal System
+    Trace' --attach <pid> --time-limit 3s`, then `xctrace export` of the
+    `metal-gpu-intervals` table) of the title menu on an M5: almost all GPU
+    time is fragment work, one render pass alone ~2.1 ms a frame, and the
+    compiler reports 272-byte register spills.
+  - [x] **Hardware depth** (2026-12-13). Every depth-tested draw used a
+    fragment function that rounded depth to the guest's integer step, which
+    turns off early depth testing and hidden-surface removal on Apple GPUs.
+    The hardware now writes the interpolated float depth (as xemu does).
+    Title menu 7.54 -> 5.98 ms GPU a frame, 132 -> 166.5 FPS; first mission
+    6.0 ms a frame, 129.4 FPS on a busier stretch, coplanar road markings
+    still clean. `RECOMP_METAL_DEPTH=exact` restores the rounding (8.16 ms):
+    the guest-exact tests run that way. What changes: a fragment compared
+    with depth cleared or loaded from guest RAM can differ by under one
+    integer step, so `EQUAL` against such a value, or `LEQUAL` within one
+    step of it, may go the other way. Redrawn geometry still passes `EQUAL`.
+  - [ ] **Specialise the combiner fragment shader.** `pixel_color` indexes
+    its 16-register file with runtime values, so it lives in memory (the
+    spills above), and branches on stage modes for every pixel. Compile
+    variants keyed by the combiner words (function constants or generated
+    MSL, async like vertex programs, falling back to the generic shader
+    while compiling). This cost grows with resolution, so it matters most
+    for 1920x1080.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
