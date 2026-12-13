@@ -275,6 +275,8 @@ struct Completions {
     bool failed = false;
     __strong NSError *error = nil;
     __strong id<MTLBuffer> visibility = nil;
+    // GPU busy time of completed buffers, overlaps counted once (RECOMP_PERF).
+    double gpu_busy = 0, gpu_end = 0;
 };
 
 /* A frame on its way to the window: written by the GPU, then shown. */
@@ -474,7 +476,7 @@ struct Ma2MetalRenderer {
     uint64_t texture_bytes = 0, epoch = 1, texture_clock = 0;
 
     std::vector<PendingWrite> pending_writes;
-    uint64_t submissions = 0, waits = 0, deferred_writebacks = 0;
+    uint64_t submissions = 0, waits = 0, deferred_writebacks = 0, flips = 0;
     uint64_t wait_reasons[WaitCount] = {};
     uint64_t clear_accepted = 0, clear_declined = 0;
     uint64_t draw_accepted = 0, draw_declined = 0;
@@ -723,9 +725,14 @@ static void write_report(const Report &r, const uint64_t *values)
 }
 
 /* Completion handler of command buffer serial, on a Metal thread. */
-static void complete(Completions &c, uint64_t serial, bool ok, NSError *error)
+static void complete(Completions &c, uint64_t serial, bool ok, NSError *error,
+                     double gpu_start = 0, double gpu_end = 0)
 {
     std::lock_guard<std::mutex> hold(c.lock);
+    if (gpu_end > gpu_start && gpu_end > c.gpu_end) {
+        c.gpu_busy += gpu_end - std::max(gpu_start, c.gpu_end);
+        c.gpu_end = gpu_end;
+    }
     if (!ok && !c.failed) {
         c.failed = true;
         c.error = error;
@@ -761,7 +768,8 @@ static void commit(Ma2MetalRenderer *m)
     std::shared_ptr<Completions> completions = m->completions;
     [m->command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         bool ok = buffer.status == MTLCommandBufferStatusCompleted;
-        complete(*completions, serial, ok, ok ? nil : buffer.error);
+        complete(*completions, serial, ok, ok ? nil : buffer.error,
+                 buffer.GPUStartTime, buffer.GPUEndTime);
     }];
     {
         std::lock_guard<std::mutex> hold(completions->lock);
@@ -1728,6 +1736,11 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             used += (size_t)snprintf(waits + used, sizeof(waits) - used, " %s=%llu",
                                      kWaitNames[i], (unsigned long long)m->wait_reasons[i]);
     if (!used) snprintf(waits, sizeof(waits), " none");
+    double gpu_busy;
+    {
+        std::lock_guard<std::mutex> hold(m->completions->lock);
+        gpu_busy = m->completions->gpu_busy;
+    }
     char declines[256];
     used = 0;
     declines[0] = 0;
@@ -1740,7 +1753,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             "clear=%llu accepted/%llu declined draw=%llu accepted/%llu declined "
             "loads=%llu/%llu writebacks=%llu/%llu textures=%llu hit/%llu miss %.1fMB "
             "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu reports=%llu async "
-            "present=%llu gpu/%llu cpu/%llu shown waits:%s declines:%s\n",
+            "present=%llu gpu/%llu cpu/%llu shown flips=%llu gpu-busy=%.1fms "
+            "waits:%s declines:%s\n",
             (unsigned long long)total, (unsigned long long)m->submissions,
             (unsigned long long)m->waits,
             (unsigned long long)m->clear_accepted, (unsigned long long)m->clear_declined,
@@ -1753,7 +1767,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             m->surfaces.size(), (unsigned long long)m->deferred_writebacks,
             (unsigned long long)m->reports_async, (unsigned long long)m->gpu_presents,
             (unsigned long long)m->present_fallbacks,
-            (unsigned long long)(m->presenter ? m->presenter->drawn.load() : 0), waits,
+            (unsigned long long)(m->presenter ? m->presenter->drawn.load() : 0),
+            (unsigned long long)m->flips, gpu_busy * 1000.0, waits,
             used ? declines : " none");
     if (!m->programs) return;
     used = 0;
@@ -3306,6 +3321,7 @@ static void flip_callback(void *context, uint32_t, uint32_t)
 {
     Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
     ++m->epoch;
+    ++m->flips;
     if (m->memo.size() > 16384) m->memo.clear();
     guarded(m, "frame", [&] {
         commit(m);
