@@ -20,7 +20,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + GPU vertex programs | 52.4 | 3,534 (≈1/frame) | **0** |
   | + GPU attribute fetch | 54.9 | 3,715 (≈1/frame) | **0** |
   | + async reports, GPU presentation | 132.9 | 16 (dumps); frame cap 9,212 | **0** |
-  | + hardware depth (no shader depth write) | **166.5** | frame cap only | **0** |
+  | + hardware depth (no shader depth write) | 166.5 | frame cap only | **0** |
+  | + specialised combiner shaders | **462** | frame cap only | **0** |
 
   \*Different screen from the earlier ~9.4: keypresses were not delivered.
 - The menu has no fallbacks, no mid-frame GPU waits and no CPU vertex
@@ -46,7 +47,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + lines on the GPU | 46.5 | ~3.0 | **0** |
   | + aliased write-backs deferred on the GPU | 96.9 | ~1 (visibility) | **0** |
   | + async reports, GPU presentation | 125.6 | 0 (+ frame cap ~0.7) | **0** |
-  | + hardware depth (no shader depth write) | **129.4**† | 0 (+ frame cap ~0.25) | **0** |
+  | + hardware depth (no shader depth write) | 129.4† | 0 (+ frame cap ~0.25) | **0** |
+  | + specialised combiner shaders | **192.5** | 0 (+ frame cap ~0.05) | **0** |
 
   †A busier stretch than the rows above: 707 draws a frame against 408 in
   the 121 FPS run before it. GPU time 8.1-8.3 -> 6.0 ms a frame.
@@ -95,13 +97,28 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
     with depth cleared or loaded from guest RAM can differ by under one
     integer step, so `EQUAL` against such a value, or `LEQUAL` within one
     step of it, may go the other way. Redrawn geometry still passes `EQUAL`.
-  - [ ] **Specialise the combiner fragment shader.** `pixel_color` indexes
-    its 16-register file with runtime values, so it lives in memory (the
-    spills above), and branches on stage modes for every pixel. Compile
-    variants keyed by the combiner words (function constants or generated
-    MSL, async like vertex programs, falling back to the generic shader
-    while compiling). This cost grows with resolution, so it matters most
-    for 1920x1080.
+  - [x] **Specialise the combiner fragment shader** (2026-12-13).
+    `pixel_color` indexed its 16-register file with runtime values, so it
+    lived in memory (the spills above), and branched on stage modes for
+    every pixel. The words that steer it (combiner programs, stage modes,
+    final combiner, texture kinds, border modes, alpha test, depth clip) are
+    now function constants (`kControl`… in the shader, `FragmentSpec` here),
+    with words a state cannot read zeroed so equivalent states share a
+    variant. Each variant compiles in the background (function, then
+    pipeline); until it is ready the draw uses the generic shader, which
+    reads the same words from the Guest buffer. Every constant needs its own
+    `is_function_constant_defined` test, and the generic function must also
+    come from `newFunctionWithName:constantValues:` (with none set), or Metal
+    rejects it. `RECOMP_METAL_SPECIALISE=0` turns it off, `=sync` compiles
+    before the first draw (the tests run that way;
+    `metal_backend_textures_generic` reruns the texture suite on the
+    generic shader). Title menu: 5.88 -> 1.81 ms GPU a frame, 169.5 -> 462
+    FPS, 51 variants. First mission: 192.5 FPS, 4.0 ms GPU a frame at 652
+    draws, 605 variants compiled (36 s of background compile in total, none
+    failed), 0.04% of draws on the generic shader. The pushbuffer thread
+    (~4.2 ms of draw work a frame) is now the mission's limit.
+  - [ ] Keep compiled variants across launches (`MTLBinaryArchive`), so a
+    new state does not draw with the slower generic shader first.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
