@@ -41,12 +41,17 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + anisotropic textures on the GPU | 12.3 | ~9 | ~51 (surface 44, 3D texture 6) |
   | + swizzled render targets resident | 23.5 | ~7.6 | ~6.7 (3D texture 5.9, line strip 0.8) |
   | + 3D (volume) textures on the GPU | 39.7 | ~5.2 | ~1.4 (line strip) |
-  | + lines on the GPU | **46.5** | ~3.0 | **0** |
+  | + lines on the GPU | 46.5 | ~3.0 | **0** |
+  | + aliased write-backs deferred on the GPU | **96.9** | ~1 (visibility) | **0** |
 
-  The remaining declines still cost a sync, write-back and reload each:
-  `nv2a_dispatch_sync_all` waits are about a quarter of the pushbuffer
-  thread, and `registered_depth_transfer` (the CPU path's depth copy) and
-  resident reloads most of the rest.
+  `RECOMP_PERF` now logs waits by reason (`waits: visibility=… alias=…`).
+  Before the deferral, the mission's waits were 63% visibility (one
+  `GET_REPORT` a frame, with ~700 counted batches: nearly the whole scene
+  is one test) and 37% alias evictions. The game renders a 320x240
+  (pitch 1280) and a 160x120 (pitch 640) surface over the same memory at
+  `0x80053000` every frame, and each switch cost a wait, a CPU write-back and a
+  reload. The one wait left per frame is `GET_REPORT`; present
+  piggybacks on it (its write-back finds the GPU idle).
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
@@ -63,6 +68,11 @@ decline per frame can cost more than the rest of the frame.
   - Use AC power and turn Low Power Mode off.
   - Record the start time. Abort and investigate if startup is far over the
     usual time; a slow start is a symptom in its own right, not noise.
+  - Some launches stop at boot after one clear with
+    `[DISC-ERROR] archive=D:\Templates.mgf` (2 of 5 on 2026-12-12; also in
+    earlier sessions' logs). The probe then waits out `--startup-limit`
+    (default 1200 s): pass `--startup-limit 120` and rerun. Not yet
+    diagnosed.
 - [x] **Startup time.** Solved: the game draws **~7 s** after launch. The
   "17-minute startup" was the probe waiting for `runtime-private.log`, which is
   only written with `MA2_PRIVATE_DIAGNOSTICS=1`.
@@ -204,8 +214,17 @@ per-frame sync, uploads and vertex work (Phase 3).
 
 ## Phase 5: CPU and GPU overlap (frames in flight)
 
-- [ ] **Stop waiting on the GPU every frame.** (The menu is down to about one
-  wait per frame, for presentation.) `finish()` waits on every
+- [x] **Aliased surfaces without a wait.** An evicted 32-bit linear colour
+  surface is written back on the GPU into an image of its guest bytes;
+  guest RAM gets its dirty rows at the next `finish()`. A surface loaded
+  over pending write-backs is assembled on the GPU from guest RAM plus
+  those images. Texture decode, readback and present still wait. First
+  mission 45.6 -> 96.9 FPS median (alias waits 10,766 -> 1 a run).
+- [ ] **Stop waiting on the GPU every frame.** (Menu and mission are both
+  down to one wait per frame, at `GET_REPORT`.) Making the report
+  asynchronous alone gains little: present writes the scanout back to guest
+  RAM for the CPU presenter, which needs the frame complete anyway. Do
+  it together with host-owned presentation (below). `finish()` waits on every
   in-flight command buffer. Keep it only for real guest synchronization:
   - CPU reads of a GPU surface,
   - `GET_REPORT` / visibility results the guest actually polls,
