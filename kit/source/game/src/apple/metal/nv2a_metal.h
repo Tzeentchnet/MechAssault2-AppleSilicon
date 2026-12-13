@@ -37,6 +37,8 @@ void ma2_metal_test_fail_next_submission(Ma2MetalRenderer *);
 void ma2_metal_test_fail_next_depth_readback(Ma2MetalRenderer *);
 uint64_t ma2_metal_test_submission_count(const Ma2MetalRenderer *);
 uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *);
+/* Times the CPU waited for the GPU. */
+uint64_t ma2_metal_test_wait_count(const Ma2MetalRenderer *);
 /* Vertex-program batches drawn by the GPU; compile mode for new programs. */
 uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *);
 /* Of those, batches whose attributes the GPU decoded from guest arrays. */

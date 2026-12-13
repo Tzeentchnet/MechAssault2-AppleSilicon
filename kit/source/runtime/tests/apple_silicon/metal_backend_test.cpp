@@ -1341,6 +1341,96 @@ static bool render_to_texture_tests(Ma2MetalRenderer *renderer)
     return true;
 }
 
+/* A linear A8R8G8B8 texel straight from guest RAM, without publishing
+ * anything first. */
+static int raw_guest_texel(const Nv2aGpuTexture *t, uint32_t, uint32_t x, uint32_t y,
+                           uint32_t, uint32_t *argb)
+{
+    const void *texel = xbox_TranslateMappedRam(t->offset + y * t->pitch + x * 4, 4);
+    if (!texel || t->color != 0x12) return 0;
+    std::memcpy(argb, texel, 4);
+    return 1;
+}
+
+/* Surfaces of different pitch over the same memory, as MA2's downsample
+ * chain uses it: each replaces the last with no GPU wait, carries the bytes
+ * the last one wrote, and guest RAM ends up as the CPU would have left it. */
+static bool alias_tests(Ma2MetalRenderer *renderer)
+{
+    const uint32_t red = 0xffff0000u, green = 0xff00ff00u, blue = 0xff0000ffu;
+    Nv2aGpuState wide = state(), narrow = state();
+    wide.color_va = narrow.color_va = OTHER;
+    wide.pitch = 64; narrow.pitch = 32;  // 16 and 8 pixels a row
+    wide.clip_x = wide.clip_y = 0; wide.clip_w = 16; wide.clip_h = 8;
+    narrow.clip_x = 2; narrow.clip_y = 1; narrow.clip_w = 3; narrow.clip_h = 2;
+    std::memset(memory(OTHER, 64 * 9), 0x5a, 64 * 9);
+    nv2a_dispatch_sync_all();
+
+    uint64_t waits = ma2_metal_test_wait_count(renderer);
+    CHECK(nv2a_dispatch_clear(&wide, 0xf0, red, 0));
+    CHECK(nv2a_dispatch_clear(&narrow, 0xf0, green, 0));
+    // Back to the wide surface: it must see the narrow one's pixels.
+    wide.clip_y = 7; wide.clip_h = 1;
+    CHECK(nv2a_dispatch_clear(&wide, 0xf0, blue, 0));
+    narrow.clip_x = 0; narrow.clip_y = 0; narrow.clip_w = 1; narrow.clip_h = 1;
+    CHECK(nv2a_dispatch_clear(&narrow, 0xf0, blue, 0));
+    CHECK(ma2_metal_test_wait_count(renderer) == waits);
+
+    uint32_t expected[16 * 9];
+    std::memset(expected, 0x5a, sizeof(expected));
+    for (unsigned i = 0; i < 16 * 8; ++i) expected[i] = red;
+    for (unsigned y = 1; y < 3; ++y)
+        for (unsigned x = 2; x < 5; ++x) expected[y * 8 + x] = green;  // narrow rows
+    for (unsigned x = 0; x < 16; ++x) expected[7 * 16 + x] = blue;
+    expected[0] = blue;
+    const uint8_t *guest = memory(OTHER, sizeof(expected));
+    for (unsigned i = 0; i < 16 * 9; ++i) {
+        uint32_t value;
+        std::memcpy(&value, guest + i * 4, 4);
+        if (value != expected[i])
+            std::fprintf(stderr, "alias byte %u: %08x, expected %08x\n", i * 4, value, expected[i]);
+        CHECK(value == expected[i]);
+    }
+
+    // A texture over deferred bytes reads them, not stale guest RAM: the
+    // texel reader takes guest RAM as it is, without syncing.
+    std::memset(memory(OTHER, 64 * 9), 0x5a, 64 * 9);
+    nv2a_dispatch_sync_all();
+    wide.clip_x = 0; wide.clip_y = 0; wide.clip_w = 16; wide.clip_h = 8;
+    CHECK(nv2a_dispatch_clear(&wide, 0xf0, red, 0));
+    narrow.clip_x = 0; narrow.clip_y = 0; narrow.clip_w = 8; narrow.clip_h = 1;
+    CHECK(nv2a_dispatch_clear(&narrow, 0xf0, green, 0));  // wide's write-back deferred
+    Nv2aGpuState s = fixture_state();
+    Nv2aVshOutput v[3];
+    fixture_vertices(v);
+    s.use_rc = 0; s.textured = 1; s.legacy = 1;
+    s.textures[0] = fixture_texture(1);
+    s.textures[0].offset = OTHER + 4 * 64;  // wide's row 4, clear of narrow
+    s.textures[0].pitch = 64; s.textures[0].color = 0x12;
+    s.textures[0].width = 4; s.textures[0].height = 1;
+    for (auto &vertex : v) {
+        vertex.tex[0][0] = vertex.tex[0][1] = 0;
+        vertex.tex[0][3] = 1;
+    }
+    // No sync before the draw: that would publish the write-back itself.
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, raw_guest_texel));
+    CHECK(read32(COLOR, 80, 4, 3) == red);
+
+    // A surface loaded over a deferred write-back starts with its bytes:
+    // sample narrow's untouched texel (0, 0) through the GPU surface copy.
+    std::memset(memory(OTHER, 64 * 9), 0x5a, 64 * 9);
+    nv2a_dispatch_sync_all();
+    CHECK(nv2a_dispatch_clear(&wide, 0xf0, red, 0));
+    narrow.clip_x = 7; narrow.clip_y = 2; narrow.clip_w = 1; narrow.clip_h = 1;
+    CHECK(nv2a_dispatch_clear(&narrow, 0xf0, green, 0));
+    s.textures[0].offset = OTHER; s.textures[0].pitch = 32;
+    s.textures[0].width = 4; s.textures[0].height = 3;
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, failing_texel));
+    CHECK(read32(COLOR, 80, 4, 3) == red);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
 /* Byte offset of texel (x, y) in a swizzled (Morton order) surface,
  * computed independently of the runtime's swizzle helpers: x and y bits
  * interleave from bit 0, x first, while each axis still has bits. */
@@ -2313,7 +2403,7 @@ int main(int argc, char **argv)
              texture_combiner_tests(renderer) && texture_sampler_tests(renderer) &&
              texture_decoder_tests(renderer) && textured_alpha_depth_tests(renderer) &&
              texture_decline_tests(renderer) && volume_texture_tests(renderer) &&
-             render_to_texture_tests(renderer) &&
+             render_to_texture_tests(renderer) && alias_tests(renderer) &&
              swizzled_target_tests(renderer) &&
              !nv2a_dispatch_failed();
     }

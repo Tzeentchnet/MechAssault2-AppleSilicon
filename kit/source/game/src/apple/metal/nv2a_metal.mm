@@ -61,6 +61,7 @@ constexpr uint32_t kVisibilitySlots = 4096;
 constexpr uint32_t kDrawsPerCommit = 256;
 constexpr uint64_t kTextureCacheBytes = UINT64_C(512) << 20;
 constexpr size_t kMaxTargets = 64;
+constexpr size_t kMaxPendingWrites = 32;
 constexpr uint32_t kMinTargetExtent = 1024;
 
 /* NV2A colour surface formats (NV097_SET_SURFACE_FORMAT_COLOR). G8B8 is
@@ -167,6 +168,19 @@ const char *const kDeclineNames[DeclineCount] = {
     "fetch_range", "fetch_sparse"
 };
 
+/* Why the CPU waited for the GPU; reported with RECOMP_PERF. */
+enum Wait : unsigned {
+    WaitSync, WaitPresent, WaitReadback, WaitInvalidate, WaitVisibility,
+    WaitVisibilitySlots, WaitUpload, WaitAlias, WaitTargets, WaitResize,
+    WaitClear, WaitTexture,
+    WaitCount
+};
+const char *const kWaitNames[WaitCount] = {
+    "sync", "present", "readback", "invalidate", "visibility",
+    "visibility_slots", "upload", "alias", "targets", "resize",
+    "clear", "texture"
+};
+
 /* Half-open pixel rectangle; empty when nothing is pending. */
 struct Rect {
     uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
@@ -194,6 +208,18 @@ struct Resident {
     uint64_t serial = 0;  // unique per resident surface
     uint64_t version = 0; // bumped whenever the texture's contents change
     __strong id<MTLTexture> texture = nil;
+};
+
+/* A write-back still on the GPU: image holds the guest bytes of
+ * [offset, offset + bytes) as they will be once the command buffers already
+ * encoded complete. finish() copies [lo, hi), the evicted surface's dirty
+ * rows, into guest RAM, oldest first. */
+struct PendingWrite {
+    unsigned domain = 0;
+    uint64_t offset = 0;
+    size_t bytes = 0, lo = 0, hi = 0;
+    uint8_t *guest = nullptr;
+    __strong id<MTLBuffer> image = nil;
 };
 
 struct Upload {
@@ -335,7 +361,9 @@ struct Ma2MetalRenderer {
     std::unordered_map<uint64_t, ContentMemo> memo;
     uint64_t texture_bytes = 0, epoch = 1, texture_clock = 0;
 
-    uint64_t submissions = 0, waits = 0;
+    std::vector<PendingWrite> pending_writes;
+    uint64_t submissions = 0, waits = 0, deferred_writebacks = 0;
+    uint64_t wait_reasons[WaitCount] = {};
     uint64_t clear_accepted = 0, clear_declined = 0;
     uint64_t draw_accepted = 0, draw_declined = 0;
     uint64_t declines[DeclineCount] = {};
@@ -572,11 +600,12 @@ static void commit(Ma2MetalRenderer *m)
 }
 
 /* Submit and complete all work, then resolve visibility and recycle uploads. */
-static bool finish(Ma2MetalRenderer *m)
+static bool finish(Ma2MetalRenderer *m, Wait reason)
 {
     commit(m);
     if (!m->inflight.count) return !m->failed;
     ++m->waits;
+    ++m->wait_reasons[reason];
     for (id<MTLCommandBuffer> command in m->inflight) {
         [command waitUntilCompleted];
         if (command.status != MTLCommandBufferStatusCompleted)
@@ -589,6 +618,13 @@ static bool finish(Ma2MetalRenderer *m)
         fail(m, Failure::Command, "injected submission failure");
     }
 #endif
+    // A failed frame publishes none of its deferred write-backs.
+    if (!m->failed)
+        for (const PendingWrite &p : m->pending_writes)
+            memcpy(p.guest + p.lo, static_cast<const uint8_t *>(p.image.contents) + p.lo,
+                   p.hi - p.lo);
+    if (!m->pending_writes.empty()) ++m->epoch;
+    m->pending_writes.clear();
     const uint64_t *values = static_cast<const uint64_t *>(m->visibility.contents);
     for (uint32_t slot : m->visibility_pending) m->visibility_resolved += values[slot];
     m->visibility_pending.clear();
@@ -608,7 +644,7 @@ static uint8_t *reserve(Ma2MetalRenderer *m, size_t bytes, __strong id<MTLBuffer
         ++m->upload_index;
     if (m->upload_index == m->uploads.size()) {
         if (m->uploads.size() >= kUploadBlocksBeforeSync) {
-            if (!finish(m)) return nullptr;
+            if (!finish(m, WaitUpload)) return nullptr;
         } else {
             id<MTLBuffer> block = [m->device newBufferWithLength:std::max(kUploadBlock, aligned)
                                                          options:MTLResourceStorageModeShared |
@@ -801,13 +837,89 @@ static bool write_back_color(Ma2MetalRenderer *m, Resident &r)
     return true;
 }
 
-static bool write_back(Ma2MetalRenderer *m, Resident &r)
+static bool write_back(Ma2MetalRenderer *m, Resident &r, Wait reason)
 {
     if (r.dirty.empty()) return true;
-    if (!r.depth) return finish(m) && write_back_color(m, r);
+    if (!r.depth) return finish(m, reason) && write_back_color(m, r);
     DepthReadback readback;
-    return encode_depth_readback(m, r, readback) && finish(m) &&
+    return encode_depth_readback(m, r, readback) && finish(m, reason) &&
            complete_depth_readback(m, readback);
+}
+
+static bool pending_overlap(const Ma2MetalRenderer *m, unsigned domain, uint64_t offset, size_t bytes)
+{
+    for (const PendingWrite &p : m->pending_writes)
+        if (p.domain == domain && p.offset + p.lo < offset + bytes && offset < p.offset + p.hi)
+            return true;
+    return false;
+}
+
+/* A colour surface whose guest bytes the GPU can copy as they lie. */
+static bool deferrable(const Resident &r)
+{
+    return !r.depth && !r.swizzled && r.bpp == 4 && r.offset % 4 == 0;
+}
+
+/* A shared buffer of at least capacity bytes holding the guest bytes of
+ * [offset, offset + bytes) once the work already encoded completes: guest RAM
+ * now, then every pending write-back over it in order, copied on the GPU. */
+static id<MTLBuffer> guest_image(Ma2MetalRenderer *m, unsigned domain, uint64_t offset,
+                                 size_t bytes, const uint8_t *guest, size_t capacity)
+{
+    id<MTLBuffer> image = staging(m, std::max(bytes, capacity));
+    if (!image) return nil;
+    memcpy(image.contents, guest, bytes);
+    id<MTLBlitCommandEncoder> blit = nil;
+    for (const PendingWrite &p : m->pending_writes) {
+        if (p.domain != domain) continue;
+        uint64_t lo = std::max(p.offset + p.lo, offset);
+        uint64_t hi = std::min(p.offset + p.hi, offset + bytes);
+        if (lo >= hi) continue;
+        if (!blit && !(blit = blit_encoder(m))) return nil;
+        [blit copyFromBuffer:p.image sourceOffset:(NSUInteger)(lo - p.offset) toBuffer:image
+           destinationOffset:(NSUInteger)(lo - offset) size:(NSUInteger)(hi - lo)];
+    }
+    [blit endEncoding];
+    return image;
+}
+
+/* Write a dirty colour surface back on the GPU, without waiting: guest RAM
+ * receives it at the next finish(). The caller then drops the surface. */
+static bool defer_write_back(Ma2MetalRenderer *m, Resident &r)
+{
+    Rect d = dirty_extent(r);
+    if (d.empty()) {
+        r.dirty.clear();
+        return true;
+    }
+    if (m->pending_writes.size() >= kMaxPendingWrites && !finish(m, WaitAlias)) return false;
+    uint8_t *guest = static_cast<uint8_t *>(ma2_metal_translate(r.va, r.bytes));
+    if (!guest) {
+        fail(m, Failure::Interop, "resident surface writeback mapping");
+        return false;
+    }
+    // A spare row: the blit's image extent starts at lo, not at row 0.
+    id<MTLBuffer> image = guest_image(m, r.domain, r.offset, r.bytes, guest,
+                                      (size_t)r.pitch * (r.height + 1));
+    if (!image) return false;
+    id<MTLBlitCommandEncoder> blit = blit_encoder(m);
+    if (!blit) return false;
+    uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0;
+    size_t lo = (size_t)d.y0 * r.pitch + (size_t)d.x0 * 4;
+    [blit copyFromTexture:r.texture sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(d.x0, d.y0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                 toBuffer:image destinationOffset:lo destinationBytesPerRow:r.pitch
+  destinationBytesPerImage:(NSUInteger)r.pitch * h];
+    [blit endEncoding];
+    PendingWrite p;
+    p.domain = r.domain; p.offset = r.offset; p.bytes = r.bytes;
+    p.lo = lo; p.hi = (size_t)(d.y1 - 1) * r.pitch + (size_t)d.x1 * 4;
+    p.guest = guest;
+    p.image = image;
+    m->pending_writes.push_back(p);
+    ++m->deferred_writebacks;
+    r.dirty.clear();
+    return true;
 }
 
 /* Copy guest RAM into the texture. Colour textures have no pending GPU work;
@@ -818,6 +930,26 @@ static bool load(Ma2MetalRenderer *m, Resident &r)
     if (!base) {
         fail(m, Failure::Interop, "resident surface load mapping");
         return false;
+    }
+    if (pending_overlap(m, r.domain, r.offset, r.bytes)) {
+        if (deferrable(r)) {
+            // Guest RAM is not current yet: load from its image, in command order.
+            id<MTLBuffer> image = guest_image(m, r.domain, r.offset, r.bytes, base,
+                                              (size_t)r.pitch * r.height);
+            if (!image) return false;
+            id<MTLBlitCommandEncoder> blit = blit_encoder(m);
+            if (!blit) return false;
+            [blit copyFromBuffer:image sourceOffset:0 sourceBytesPerRow:r.pitch
+               sourceBytesPerImage:(NSUInteger)r.pitch * r.height
+                        sourceSize:MTLSizeMake(r.width, r.height, 1) toTexture:r.texture
+                  destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            ++m->color_loads;
+            ++r.version;
+            r.stale = false;
+            return true;
+        }
+        if (!finish(m, WaitAlias)) return false;
     }
     if (!r.depth) {
         ++m->color_loads;
@@ -902,7 +1034,7 @@ static bool sync_surfaces(Ma2MetalRenderer *m)
             readbacks.emplace_back();
             if (!encode_depth_readback(m, *surface, readbacks.back())) return false;
         }
-    if (!finish(m)) return false;
+    if (!finish(m, WaitSync)) return false;
     for (const DepthReadback &readback : readbacks)
         if (!complete_depth_readback(m, readback)) return false;
     for (auto &surface : m->surfaces)
@@ -923,7 +1055,7 @@ static bool aliases(const Resident &r, unsigned domain, uint64_t offset, size_t 
 /* Write back and forget every resident surface sharing guest memory with the
  * range, except keep. Fails without side effects on keep if keep aliases. */
 static bool evict_aliases(Ma2MetalRenderer *m, unsigned domain, uint64_t offset, size_t bytes,
-                          const Resident *keep, bool &keep_aliased)
+                          const Resident *keep, bool &keep_aliased, const char *what = "clear")
 {
     keep_aliased = keep && aliases(*keep, domain, offset, bytes);
     if (keep_aliased) return true;
@@ -931,11 +1063,25 @@ static bool evict_aliases(Ma2MetalRenderer *m, unsigned domain, uint64_t offset,
     for (auto &surface : m->surfaces)
         if (aliases(*surface, domain, offset, bytes)) any = true;
     if (!any) return true;
-    if (!finish(m)) return false;
+    static unsigned events;
+    if (m->perf && (++events <= 12 || events % 500 == 0)) {
+        for (auto &surface : m->surfaces)
+            if (aliases(*surface, domain, offset, bytes))
+                fprintf(stderr, "[NV2A-METAL] alias evict for %s range=%u:%llx+%zx keep=%08x/%u/%x/%c%c "
+                        "old=%08x pitch%u fmt%x %ux%u %c%c dirty=%d\n", what, domain,
+                        (unsigned long long)offset, bytes, keep ? keep->va : 0,
+                        keep ? keep->pitch : 0, keep ? keep->format : 0,
+                        keep && keep->depth ? 'z' : 'c', keep && keep->swizzled ? 's' : 'l',
+                        surface->va, surface->pitch, surface->format, surface->width,
+                        surface->height, surface->depth ? 'z' : 'c',
+                        surface->swizzled ? 's' : 'l', !surface->dirty.empty());
+    }
     for (size_t i = 0; i < m->surfaces.size();) {
         Resident &r = *m->surfaces[i];
         if (!aliases(r, domain, offset, bytes)) { ++i; continue; }
-        if (!write_back(m, r)) return false;
+        if (!(deferrable(r) ? defer_write_back(m, r) : write_back(m, r, WaitAlias))) return false;
+        // Encoded commands keep the texture alive; the open pass must not.
+        if (m->pass_color == &r || m->pass_depth == &r) end_encoder(m);
         m->surfaces.erase(m->surfaces.begin() + (ptrdiff_t)i);
     }
     return true;
@@ -994,16 +1140,20 @@ static Resident *resident(Ma2MetalRenderer *m, bool depth, uint32_t va, uint32_t
         return nullptr;
     }
     bool keep_aliased = false;
-    if (!evict_aliases(m, domain, offset, mapped.bytes, keep, keep_aliased)) return nullptr;
+    char what[96] = "";
+    if (m->perf)
+        snprintf(what, sizeof(what), "%08x pitch%u fmt%x %ux%u %c%c", va, pitch, format,
+                 width, height, depth ? 'z' : 'c', swizzled ? 's' : 'l');
+    if (!evict_aliases(m, domain, offset, mapped.bytes, keep, keep_aliased, what)) return nullptr;
     if (keep_aliased) {
         declined = true;
         return nullptr;
     }
     if (m->surfaces.size() >= kMaxTargets) {
-        if (!finish(m)) return nullptr;
+        if (!finish(m, WaitTargets)) return nullptr;
         for (size_t i = 0; i < m->surfaces.size() && m->surfaces.size() >= kMaxTargets;) {
             if (m->surfaces[i].get() == keep) { ++i; continue; }
-            if (!write_back(m, *m->surfaces[i])) return nullptr;
+            if (!write_back(m, *m->surfaces[i], WaitTargets)) return nullptr;
             m->surfaces.erase(m->surfaces.begin() + (ptrdiff_t)i);
         }
     }
@@ -1028,7 +1178,7 @@ static bool match_attachments(Ma2MetalRenderer *m, Resident *color, Resident *de
     NSUInteger h = std::max(color->texture.height, depth->texture.height);
     for (Resident *r : {color, depth}) {
         if (r->texture.width == w && r->texture.height == h) continue;
-        if (!finish(m) || !write_back(m, *r)) return false;
+        if (!finish(m, WaitResize) || !write_back(m, *r, WaitResize)) return false;
         r->texture = surface_texture(m, r->depth, r->format, (uint32_t)w, (uint32_t)h);
         if (!r->texture || !load(m, *r)) return false;
     }
@@ -1326,8 +1476,16 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
     uint64_t total = m->clear_accepted + m->clear_declined
                    + m->draw_accepted + m->draw_declined;
     if (!m->perf || (total != 1 && (total & 4095u) != 0)) return;
-    char declines[256];
+    char waits[512];
     size_t used = 0;
+    waits[0] = 0;
+    for (unsigned i = 0; i < WaitCount; ++i)
+        if (m->wait_reasons[i])
+            used += (size_t)snprintf(waits + used, sizeof(waits) - used, " %s=%llu",
+                                     kWaitNames[i], (unsigned long long)m->wait_reasons[i]);
+    if (!used) snprintf(waits, sizeof(waits), " none");
+    char declines[256];
+    used = 0;
     declines[0] = 0;
     for (unsigned i = 0; i < DeclineCount; ++i)
         if (m->declines[i])
@@ -1337,7 +1495,7 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             "[NV2A-METAL] operations=%llu submissions=%llu waits=%llu "
             "clear=%llu accepted/%llu declined draw=%llu accepted/%llu declined "
             "loads=%llu/%llu writebacks=%llu/%llu textures=%llu hit/%llu miss %.1fMB "
-            "rtt=%llu blit/%llu reuse surfaces=%zu declines:%s\n",
+            "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu waits:%s declines:%s\n",
             (unsigned long long)total, (unsigned long long)m->submissions,
             (unsigned long long)m->waits,
             (unsigned long long)m->clear_accepted, (unsigned long long)m->clear_declined,
@@ -1347,7 +1505,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)m->texture_hits, (unsigned long long)m->texture_misses,
             m->texture_bytes / 1048576.0,
             (unsigned long long)m->surface_copy_blits, (unsigned long long)m->surface_copy_hits,
-            m->surfaces.size(), used ? declines : " none");
+            m->surfaces.size(), (unsigned long long)m->deferred_writebacks, waits,
+            used ? declines : " none");
     if (!m->programs) return;
     used = 0;
     declines[0] = 0;
@@ -1387,7 +1546,7 @@ static int clear_unresident(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Ge
             !evict_aliases(m, domain, offset, surface->bytes, nullptr, keep_aliased))
             return 1;
     }
-    if (!finish(m)) return 1;
+    if (!finish(m, WaitClear)) return 1;
 
     size_t pixels = (size_t)g.w * g.h;
     size_t color_bytes = color_write ? pixels * s->bpp : 4;
@@ -1414,7 +1573,7 @@ static int clear_unresident(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Ge
     [encoder dispatchThreads:MTLSizeMake(g.w, g.h, 1)
        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [encoder endEncoding];
-    if (!finish(m)) return 1;
+    if (!finish(m, WaitClear)) return 1;
     if (color_write) copy_to_guest(color_surface, g, colors.contents);
     if (depth_write || stencil_write) copy_to_guest(z_surface, g, depths.contents);
     return 1;
@@ -1762,9 +1921,9 @@ static bool flush_writes(Ma2MetalRenderer *m, uint32_t va, uint64_t bytes)
         return true;
     for (auto &surface : m->surfaces)
         if (!surface->dirty.empty() && aliases(*surface, domain, offset, (size_t)bytes) &&
-            !write_back(m, *surface))
+            !write_back(m, *surface, WaitTexture))
             return false;
-    return true;
+    return !pending_overlap(m, domain, offset, (size_t)bytes) || finish(m, WaitTexture);
 }
 
 static void evict_textures(Ma2MetalRenderer *m)
@@ -2632,7 +2791,8 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             return 1;
     } else if (!upload(m, vertices.data(), vertices.size() * sizeof(Vertex), vertex_buffer, vertex_offset))
         return 1;
-    if (s->zpass_enable && m->visibility_next >= kVisibilitySlots && !finish(m)) return 1;
+    if (s->zpass_enable && m->visibility_next >= kVisibilitySlots &&
+        !finish(m, WaitVisibilitySlots)) return 1;
     // finish() may have released the pass but never a resident surface.
     if (!begin_pass(m, target, depth)) return 1;
     bool pass_depth = m->pass_depth != nullptr;
@@ -2852,11 +3012,13 @@ static int sync_callback(void *context)
     return guarded(m, "synchronization", [&] { return sync_surfaces(m); });
 }
 
-static bool write_back_address(Ma2MetalRenderer *m, uint32_t va)
+static bool write_back_address(Ma2MetalRenderer *m, uint32_t va, Wait reason)
 {
     for (auto &surface : m->surfaces)
-        if (contains(*surface, va) && !write_back(m, *surface)) return false;
-    return true;
+        if (contains(*surface, va) && !write_back(m, *surface, reason)) return false;
+    // The surface at va may extend over a deferred write-back; its extent is
+    // unknown unless resident, so publish them all.
+    return m->pending_writes.empty() || finish(m, reason);
 }
 
 static int readback_callback(void *context, uint32_t va)
@@ -2867,7 +3029,7 @@ static int readback_callback(void *context, uint32_t va)
             fail(m, Failure::Resource, "unmapped readback");
             return false;
         }
-        return write_back_address(m, va);
+        return write_back_address(m, va, WaitReadback);
     });
 }
 
@@ -2878,10 +3040,10 @@ static void invalidate_callback(void *context, uint32_t va)
 {
     Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
     guarded(m, "invalidate", [&] {
-        if (!finish(m)) return false;
+        if (!finish(m, WaitInvalidate)) return false;
         for (auto &surface : m->surfaces) {
             if (!surface->depth && !contains(*surface, va)) continue;
-            if (!write_back(m, *surface)) return false;
+            if (!write_back(m, *surface, WaitInvalidate)) return false;
             surface->stale = true;
         }
         ++m->epoch;
@@ -2910,7 +3072,7 @@ static int present_callback(void *context, uint32_t va, uint32_t pitch)
             fail(m, Failure::Resource, "unmapped scanout");
             return false;
         }
-        return write_back_address(m, va);
+        return write_back_address(m, va, WaitPresent);
     });
 }
 
@@ -2927,7 +3089,7 @@ static int visibility_count_callback(void *context, uint32_t *count)
 {
     Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
     return guarded(m, "visibility", [&] {
-        if (!finish(m)) return false;
+        if (!finish(m, WaitVisibility)) return false;
         *count = (uint32_t)std::min<uint64_t>(m->visibility_resolved, UINT32_MAX);
         return true;
     });
@@ -3105,6 +3267,11 @@ extern "C" void ma2_metal_test_fail_next_depth_readback(Ma2MetalRenderer *m)
 extern "C" uint64_t ma2_metal_test_submission_count(const Ma2MetalRenderer *m)
 {
     return m ? m->submissions : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_wait_count(const Ma2MetalRenderer *m)
+{
+    return m ? m->waits : 0;
 }
 
 extern "C" uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *m)
