@@ -40,7 +40,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | GPU attribute fetch (menu state of the art) | 9.5 | ~11 | ~73 (surface 47, texture_format 24, primitive 2) |
   | + anisotropic textures on the GPU | 12.3 | ~9 | ~51 (surface 44, 3D texture 6) |
   | + swizzled render targets resident | 23.5 | ~7.6 | ~6.7 (3D texture 5.9, line strip 0.8) |
-  | + 3D (volume) textures on the GPU | **39.7** | ~5.2 | **~1.4** (line strip) |
+  | + 3D (volume) textures on the GPU | 39.7 | ~5.2 | ~1.4 (line strip) |
+  | + lines on the GPU | **46.5** | ~3.0 | **0** |
 
   The remaining declines still cost a sync, write-back and reload each:
   `nv2a_dispatch_sync_all` waits are about a quarter of the pushbuffer
@@ -130,8 +131,13 @@ per-frame sync, uploads and vertex work (Phase 3).
   addressing. Volumes in other stage modes (the CPU samples them at w = 0),
   linear volumes and custom W borders still decline. First mission
   23.5 -> 39.7 FPS median.
-- [ ] Line strips (`prim=4`, about 1.4 a frame): now the only mission
-  decline (`n=6`, untextured, alpha-blended).
+- [x] **Lines** (prims 2-4): drawn as Metal line lists, as the D3D11
+  backend draws them (a loop closes on its first vertex; culling never
+  removes a line), from transformed vertices and from GPU vertex programs.
+  The CPU rasterizer draws no lines, so each declined strip (`n=6`,
+  alpha-blended, about 1.4 a frame) cost a sync for nothing. The first
+  mission now has no declines: 39.7 -> 46.5 FPS median. Points still
+  decline.
 - [ ] Close declines in order of cost. Likely candidates:
   - more texture formats (palettized P8, YUY2/UYVY, compressed formats on
     linear surfaces),
