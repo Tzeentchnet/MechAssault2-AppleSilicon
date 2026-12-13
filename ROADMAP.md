@@ -66,6 +66,15 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   surface-copy blits a frame. CPU-side savings (triangle decomposition) no
   longer raise FPS; GPU cost per frame does, and it scales with resolution
   for 1920x1080.
+  - Pass splits are not the cost. `passes=` counts encoders: the title menu
+    has 25 render passes, 19 blit passes and 18 render-to-texture copies a
+    frame (a busy mission stretch: 46, 48 and 37). An experiment that sampled
+    the resident surface directly (coordinates rescaled to the padded
+    texture) whenever it was not one of the draw's attachments halved the
+    copies (18 -> 9), left 25 render passes and moved GPU time not at all
+    (7.51 vs 7.52 ms a frame). Not kept: clamp addressing at the padded edge
+    would also have needed shader work. Next: a Metal System Trace
+    (`xctrace`) of the menu for per-encoder GPU time.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
