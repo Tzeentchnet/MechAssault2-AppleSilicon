@@ -36,8 +36,11 @@ int nv2a_backend_register(const Nv2aBackend *backend)
     COPY_OPTIONAL(report_failure);
     COPY_OPTIONAL(visibility_reset);
     COPY_OPTIONAL(visibility_count);
+    COPY_OPTIONAL(visibility_report);
+    COPY_OPTIONAL(present);
     if (!s_backend.visibility_reset || !s_backend.visibility_count)
-        s_backend.visibility_reset = NULL, s_backend.visibility_count = NULL;
+        s_backend.visibility_reset = NULL, s_backend.visibility_count = NULL,
+        s_backend.visibility_report = NULL;
 #undef COPY_OPTIONAL
     s_registered = 1;
     s_failed = 0;
@@ -84,6 +87,15 @@ uint32_t nv2a_dispatch_visibility_count(void)
         return 0;
     }
     return count;
+}
+int nv2a_dispatch_visibility_report(void *report, uint32_t cpu_count, uint64_t timestamp)
+{
+    if (!s_registered || s_failed || !s_backend.visibility_report) return 0;
+    if (!s_backend.visibility_report(s_backend.context, report, cpu_count, timestamp)) {
+        backend_error("visibility report");
+        return 0;
+    }
+    return 1;
 }
 int nv2a_dispatch_discard_frame(void) { return s_registered ? s_failed : nv2a_gpu_discard_frame(); }
 int nv2a_dispatch_program_pending(void) { return s_registered ? 0 : nv2a_gpu_program_pending(); }
@@ -140,6 +152,8 @@ void nv2a_dispatch_invalidate(uint32_t va)
 int nv2a_dispatch_present(uint32_t va, uint32_t pitch, void *window)
 {
     if (!s_registered) return nv2a_gpu_present(va, window);
+    if (!s_failed && s_backend.present && s_backend.present(s_backend.context, va, pitch))
+        return 1;
     if (!s_failed && s_backend.present_sync &&
         !s_backend.present_sync(s_backend.context, va, pitch))
         backend_error("present synchronization");

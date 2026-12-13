@@ -8,6 +8,7 @@
 #include "posix_mmio.h"
 #include "platform/win32_compat.h"
 #include "nv2a_metal.h"
+#include "video/framebuffer_host.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +40,7 @@ struct Ma2Guest {
     int broker_started;
     int memory_initialized;
     int backend_registered;
+    int gpu_presenter;
     int kernel_initialized;
     int ohci_initialized;
     int thread_registered;
@@ -283,6 +285,8 @@ static int guest_shutdown(Ma2Guest *guest)
         xbox_kernel_shutdown();
         guest->kernel_initialized = 0;
     }
+    /* Completion handlers write visibility reports into guest RAM. */
+    if (guest->metal && safe) ma2_metal_drain(guest->metal);
     if (guest->memory_initialized && safe) {
         if (!xbox_MemoryLayoutShutdownChecked()) {
             safe = 0;
@@ -292,6 +296,10 @@ static int guest_shutdown(Ma2Guest *guest)
         }
     }
     if (guest->metal && !guest->memory_initialized && safe) {
+        if (guest->gpu_presenter) {
+            xbox_FramebufferSetGpuPresenter(NULL, NULL);
+            guest->gpu_presenter = 0;
+        }
         if (guest->backend_registered) {
             if (!nv2a_backend_register(NULL)) ok = 0;
             else guest->backend_registered = 0;
@@ -365,6 +373,13 @@ int ma2_guest_initialize(Ma2HostWorker *worker, void *argument)
                 goto failed;
             }
             guest->backend_registered = 1;
+            /* Frames go from the GPU to the window's Metal layer, when the
+             * window presents through Metal on the same device. */
+            void *layer = xbox_FramebufferMetalLayer();
+            if (layer && ma2_metal_attach_presenter(guest->metal, layer, xbox_FramebufferGpuFrame)) {
+                xbox_FramebufferSetGpuPresenter(ma2_metal_draw_layer, guest->metal);
+                guest->gpu_presenter = 1;
+            }
             if (!guest_log(guest, MA2_LOG_GUEST_METAL_READY)) goto failed;
         } else if (strcmp(selection, "cpu") == 0) {
             if (!guest_log(guest, MA2_LOG_GUEST_METAL_CPU)) goto failed;

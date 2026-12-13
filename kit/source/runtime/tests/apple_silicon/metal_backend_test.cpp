@@ -11,6 +11,7 @@ extern "C" {
 #include <SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1735,6 +1736,128 @@ static bool executor_tests(Ma2MetalRenderer *renderer)
 }
 
 // ---------------------------------------------------------------------------
+// Nothing waits once a frame: reports and presentation complete on the GPU.
+
+/* Poll the report's status word without synchronizing: only a completion
+ * handler can write it. */
+static bool await_report(const uint8_t *report)
+{
+    for (unsigned i = 0; i < 2000; ++i) {
+        uint32_t status = __atomic_load_n(reinterpret_cast<const uint32_t *>(report + 12),
+                                          __ATOMIC_ACQUIRE);
+        if (status == 0) return true;
+        usleep(1000);
+    }
+    return false;
+}
+
+static bool async_report_tests(Ma2MetalRenderer *renderer)
+{
+    pb(0x0200, (12u << 16) | 2); pb(0x0204, (10u << 16) | 1);
+    pb(0x0208, 0x128); pb(0x020c, (96u << 16) | 80u);
+    pb(0x0210, COLOR); pb(0x0214, DEPTH);
+    pb(0x1d90, 0xff000000); pb(0x1d8c, 0xffffff5a); pb(0x1d94, 0xf3);
+    setup_program();
+    constexpr uint32_t offset = 0x000c0000u;
+    uint32_t va = offset < xbox_ContiguousAllocatedBytes() ? 0x80000000u + offset : offset;
+    uint8_t *report = memory(va, 16);
+    std::memset(report, 0xff, 16);
+
+    // The counted draw is still on the GPU at GET_REPORT, which must not wait.
+    pb(0x17c8, 0); pb(0x17cc, 1);
+    submit_program_triangle(100, 1, 0, 1);
+    pb(0x17cc, 0);
+    uint64_t waits = ma2_metal_test_wait_count(renderer);
+    pb(0x17d0, offset);
+    CHECK(ma2_metal_test_wait_count(renderer) == waits);
+    CHECK(await_report(report));
+    uint32_t count = 0;
+    std::memcpy(&count, report + 8, 4);
+    uint32_t covered = 0;
+    for (unsigned y = 0; y < 12; ++y)
+        for (unsigned x = 0; x < 20; ++x)
+            covered += read32(COLOR, 80, x, y) == 0xffff00ffu;
+    CHECK(covered > 0 && count == covered);
+
+    // A later report to the same slot, with nothing counted, must not be
+    // overtaken by the earlier one still on the GPU.
+    std::memset(memory(va, 16), 0xff, 16);
+    pb(0x17c8, 0); pb(0x17cc, 1);
+    submit_program_triangle(50, 0, 1, 0);
+    pb(0x17cc, 0);
+    waits = ma2_metal_test_wait_count(renderer);
+    pb(0x17d0, offset);
+    pb(0x17c8, 0);
+    pb(0x17d0, offset);
+    CHECK(ma2_metal_test_wait_count(renderer) == waits);
+    CHECK(await_report(report));
+    nv2a_dispatch_sync_all();
+    std::memcpy(&count, report + 8, 4);
+    CHECK(count == 0);
+
+    // A flip with the GPU idle submits the frame without waiting.
+    waits = ma2_metal_test_wait_count(renderer);
+    pb(0x1d90, 0xff000000); pb(0x1d94, 0xf0);
+    nv2a_dispatch_flip(COLOR, 80);
+    CHECK(ma2_metal_test_wait_count(renderer) == waits);
+    CHECK(read32(COLOR, 80, 4, 3) == 0xff000000u);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
+static std::atomic<unsigned> frames_ready;
+static void frame_ready() { ++frames_ready; }
+
+static bool gpu_present_tests(Ma2MetalRenderer *renderer)
+{
+    void *layer = ma2_metal_test_layer(renderer, 64, 48);
+    CHECK(layer && ma2_metal_attach_presenter(renderer, layer, frame_ready));
+    constexpr uint32_t pitch = 640 * 4;
+    uint32_t *guest = reinterpret_cast<uint32_t *>(memory(FRAME_RENDER, pitch * 480));
+    CHECK(guest);
+    for (unsigned i = 0; i < 640 * 480; ++i) guest[i] = 0xff00ff00u;
+    pb(0x0200, 640u << 16); pb(0x0204, 480u << 16);
+    pb(0x0208, 8); pb(0x020c, pitch); pb(0x0210, FRAME_RENDER);
+    pb(0x1d90, 0xffff0000); pb(0x1d94, 0xf0);
+    nv2a_pb_set_scanout(FRAME_RENDER, pitch);
+    uint64_t waits = ma2_metal_test_wait_count(renderer);
+    uint64_t presents = ma2_metal_test_gpu_presents(renderer);
+    pb(0x0130, 0);
+    CHECK(ma2_metal_test_gpu_presents(renderer) == presents + 1);
+    CHECK(ma2_metal_test_wait_count(renderer) == waits);
+    // The frame went to the window without coming back to guest RAM.
+    CHECK(guest[240 * 640 + 320] == 0xff00ff00u);
+    for (unsigned i = 0; i < 2000 && !frames_ready.load(); ++i) usleep(1000);
+    CHECK(frames_ready.load() == 1);
+    CHECK(ma2_metal_draw_layer(renderer, layer) == 1);
+    CHECK(ma2_metal_test_layer_draws(renderer) == 1);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 32, 24) == 0xffff0000u);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 0, 0) == 0xffff0000u);
+    // Nothing newer to draw.
+    CHECK(ma2_metal_draw_layer(renderer, layer) == 0);
+
+    // Several frames queued before the window draws: it shows the newest.
+    for (uint32_t colour : {0xff0000ffu, 0xff00ffffu, 0xffffff00u}) {
+        pb(0x1d90, colour); pb(0x1d94, 0xf0);
+        pb(0x0130, 0);
+    }
+    CHECK(ma2_metal_test_gpu_presents(renderer) == presents + 4);
+    nv2a_dispatch_sync_all();
+    CHECK(ma2_metal_draw_layer(renderer, layer) == 1);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 32, 24) == 0xffffff00u);
+
+    // Readback still publishes the scanout on demand.
+    CHECK(read32(FRAME_RENDER, pitch, 320, 240) == 0xffffff00u);
+    // read32 left the surface stale: its scanout comes from guest RAM, so
+    // the CPU presenter takes this frame.
+    presents = ma2_metal_test_gpu_presents(renderer);
+    pb(0x0130, 0);
+    CHECK(ma2_metal_test_gpu_presents(renderer) == presents);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // GPU vertex programs: the generated MSL must match the CPU interpreter.
 
 struct Src { uint32_t mux, reg, swz, neg; };
@@ -2410,6 +2533,10 @@ int main(int argc, char **argv)
     else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
         expect_failure = false;
         ok = vertex_program_tests(renderer) && vertex_fetch_tests(renderer);
+    }
+    else if (argc == 2 && std::strcmp(argv[1], "async") == 0) {
+        expect_failure = false;
+        ok = async_report_tests(renderer) && gpu_present_tests(renderer);
     }
     else if (argc == 2 && std::strcmp(argv[1], "alias-clear") == 0)
         ok = alias_failure_test(renderer, errors[0], false);

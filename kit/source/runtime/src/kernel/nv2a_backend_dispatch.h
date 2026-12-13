@@ -15,6 +15,9 @@ int nv2a_dispatch_failed(void);
 int nv2a_dispatch_visibility(void);
 void nv2a_dispatch_visibility_reset(void);
 uint32_t nv2a_dispatch_visibility_count(void);
+/* Asynchronous GET_REPORT (Nv2aBackend.visibility_report): 1 when the backend
+ * will write the report itself, 0 to write it here with visibility_count. */
+int nv2a_dispatch_visibility_report(void *report, uint32_t cpu_count, uint64_t timestamp);
 /* A backend that has issued work and cannot complete it must discard the
  * frame rather than returning an unsupported-state result to the CPU path. */
 void nv2a_dispatch_report_failure(const char *operation);

@@ -30,6 +30,13 @@ static uint64_t s_published, s_consumed;
 static pthread_mutex_t s_writer = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_frame_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_title_lock = PTHREAD_MUTEX_INITIALIZER;
+/* GPU frames: counted under s_frame_lock; drawn under s_gpu_lock. */
+static pthread_mutex_t s_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
+static XboxFramebufferGpuDraw s_gpu_draw;
+static void *s_gpu_context;
+static uint64_t s_gpu_published, s_gpu_consumed;
+static int s_latest_gpu;
+static void *s_metal_layer;
 static int s_running, s_close_requested, s_mouse_captured;
 static SDL_Window *s_window;
 static SDL_Renderer *s_renderer;
@@ -346,6 +353,7 @@ int xbox_FramebufferSubmit(const void *pixels, unsigned width, unsigned height,
     pthread_mutex_lock(&s_frame_lock);
     int old = s_ready; s_ready = s_back; s_back = old;
     ++s_published;
+    s_latest_gpu = 0;
     pthread_mutex_unlock(&s_frame_lock);
 
     SDL_Event event;
@@ -396,6 +404,7 @@ int xbox_FramebufferHostOpen(const char *title, unsigned width, unsigned height)
         fprintf(stderr, "[FB] SDL renderer creation failed: %s\n", SDL_GetError());
         goto failed;
     }
+    __atomic_store_n(&s_metal_layer, SDL_RenderGetMetalLayer(s_renderer), __ATOMIC_RELEASE);
     s_close_requested = 0;
     s_ui_script = getenv("RECOMP_UI_SCRIPT");
     s_ui_started = SDL_GetTicks();
@@ -441,8 +450,22 @@ int xbox_FramebufferHostPump(unsigned timeout_ms)
         int old = s_front; s_front = s_ready; s_ready = old;
         s_consumed = s_published;
     }
+    int gpu = s_latest_gpu && s_gpu_published != s_gpu_consumed;
+    s_gpu_consumed = s_gpu_published;
     FrameSlot frame = s_slots[s_front];
     pthread_mutex_unlock(&s_frame_lock);
+    if (gpu) {
+        /* The newest frame never left the GPU: the renderer draws it into
+         * SDL's Metal layer itself, and no SDL render call touches it. */
+        pthread_mutex_lock(&s_gpu_lock);
+        int drawn = s_gpu_draw && s_metal_layer ? s_gpu_draw(s_gpu_context, s_metal_layer) : 0;
+        pthread_mutex_unlock(&s_gpu_lock);
+        if (drawn < 0) {
+            fprintf(stderr, "[FB] GPU presentation failed\n");
+            return -1;
+        }
+        if (drawn) return 1;
+    }
     if (!available) return 1;
 
     if (!s_texture || frame.width != s_texture_w || frame.height != s_texture_h ||
@@ -491,8 +514,11 @@ void xbox_FramebufferHostClose(void)
         memset(&s_slots[i], 0, sizeof(s_slots[i]));
     }
     s_back = 0; s_ready = 1; s_front = 2; s_published = s_consumed = 0;
+    s_gpu_published = s_gpu_consumed = 0; s_latest_gpu = 0;
     pthread_mutex_unlock(&s_frame_lock);
     pthread_mutex_unlock(&s_writer);
+    xbox_FramebufferSetGpuPresenter(NULL, NULL);
+    __atomic_store_n(&s_metal_layer, NULL, __ATOMIC_RELEASE);
     if (s_window && s_mouse_captured) xbox_FramebufferHostMouseCapture(0);
     if (s_texture) SDL_DestroyTexture(s_texture);
     if (s_renderer) SDL_DestroyRenderer(s_renderer);
@@ -511,6 +537,27 @@ void xbox_FramebufferHostClose(void)
 }
 
 void *xbox_FramebufferWindowHandle(void) { return s_window; }
+void *xbox_FramebufferMetalLayer(void) { return __atomic_load_n(&s_metal_layer, __ATOMIC_ACQUIRE); }
+void xbox_FramebufferSetGpuPresenter(XboxFramebufferGpuDraw draw, void *context)
+{
+    pthread_mutex_lock(&s_gpu_lock);
+    s_gpu_draw = draw;
+    s_gpu_context = context;
+    pthread_mutex_unlock(&s_gpu_lock);
+}
+void xbox_FramebufferGpuFrame(void)
+{
+    if (!__atomic_load_n(&s_running, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&s_frame_lock);
+    ++s_gpu_published;
+    s_latest_gpu = 1;
+    pthread_mutex_unlock(&s_frame_lock);
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = s_frame_event;
+    if (SDL_PushEvent(&event) < 0)
+        fprintf(stderr, "[FB] could not wake event pump: %s\n", SDL_GetError());
+}
 void xbox_FramebufferWindowHardware(int enabled) { (void)enabled; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch)
 {

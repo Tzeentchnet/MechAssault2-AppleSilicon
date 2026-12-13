@@ -294,7 +294,7 @@ else()
     target_compile_options(ma2_apple_metal PRIVATE
         $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc> -Wall -Wextra -Wpedantic)
     target_link_libraries(ma2_apple_metal PUBLIC
-        "${MA2_METAL_FRAMEWORK}" "${MA2_FOUNDATION_FRAMEWORK}")
+        "${MA2_METAL_FRAMEWORK}" "${MA2_FOUNDATION_FRAMEWORK}" "${MA2_QUARTZCORE_FRAMEWORK}")
 
     set(MA2_PORTABLE_GAME_SOURCES
         src/audio_lifetime.c

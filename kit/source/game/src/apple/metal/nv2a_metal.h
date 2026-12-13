@@ -19,7 +19,9 @@ typedef struct Ma2MetalRenderer Ma2MetalRenderer;
  * programs the GPU cannot run, the CPU interpreter transforms them and
  * they arrive as transformed triangles. Unsupported states decline
  * before submission; the existing software fallback retains its own limits.
- * Work and guest-RAM readback are synchronous, and SDL owns the window. The
+ * Work is asynchronous, at most two frames ahead of the GPU: GET_REPORT is
+ * written by a completion handler (RECOMP_METAL_VISIBILITY=sync waits
+ * instead), and guest-RAM readback is synchronous. SDL owns the window. The
  * contract does not expose a full pitched allocation height, so optional
  * surface_info is omitted rather than reporting a clipped extent as full.
  *
@@ -31,6 +33,18 @@ Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd);
 void ma2_metal_backend(Ma2MetalRenderer *, Nv2aBackend *);
 const char *ma2_metal_last_error(const Ma2MetalRenderer *);
 int ma2_metal_destroy(Ma2MetalRenderer *);
+
+/* Host-owned presentation. Attach on the guest thread before the executor
+ * starts, with the window's CAMetalLayer and a callback that any thread may
+ * call when a newer frame is ready; returns 0 (presenting through the CPU)
+ * when the layer uses another device or RECOMP_METAL_PRESENT=0. draw_layer is
+ * an XboxFramebufferGpuDraw for the main thread; unregister it before
+ * destroy. */
+int ma2_metal_attach_presenter(Ma2MetalRenderer *, void *metal_layer, void (*frame_ready)(void));
+int ma2_metal_draw_layer(void *renderer, void *metal_layer);
+/* Wait for every submitted command buffer and its completion handlers, which
+ * write guest RAM: call after the executor stops, before guest memory goes. */
+void ma2_metal_drain(Ma2MetalRenderer *);
 
 #ifdef MA2_METAL_TESTING
 void ma2_metal_test_fail_next_submission(Ma2MetalRenderer *);
@@ -44,6 +58,13 @@ uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *);
 /* Of those, batches whose attributes the GPU decoded from guest arrays. */
 uint64_t ma2_metal_test_fetch_draws(const Ma2MetalRenderer *);
 void ma2_metal_test_sync_programs(Ma2MetalRenderer *, int sync);
+/* An offscreen CAMetalLayer on the renderer's device, kept by the renderer. */
+void *ma2_metal_test_layer(Ma2MetalRenderer *, unsigned width, unsigned height);
+/* Frames copied for host presentation, and frames drawn into a layer. */
+uint64_t ma2_metal_test_gpu_presents(const Ma2MetalRenderer *);
+uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *);
+/* The texel at (x, y) of the drawable last drawn by draw_layer. */
+uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *, unsigned x, unsigned y);
 #endif
 
 #ifdef __cplusplus

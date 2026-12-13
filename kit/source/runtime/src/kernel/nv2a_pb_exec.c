@@ -4961,6 +4961,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
         uint32_t passed = s_gpu.zpass_count;
 #if defined(__APPLE__)
+        /* A backend that counts on the GPU writes the report itself when its
+         * draws complete, as the hardware does, rather than stalling here. */
+        if (nv2a_dispatch_visibility_report(mem + at, passed, stamp)) {
+            s_perf.report_gets++;
+            break;
+        }
         /* Samples counted by a registered backend's hardware draws. */
         passed += nv2a_dispatch_visibility_count();
 #endif

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include "nv2a_metal.h"
 #include "nv2a_metal_memory.h"
@@ -21,6 +22,8 @@ extern "C" {
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -47,6 +50,16 @@ extern "C" {
  * from guest vertex arrays (draw_buffers) copy the byte ranges their indices
  * reach and the program decodes the NV2A attribute formats itself, so the
  * CPU no longer fetches vertices one by one.
+ *
+ * Nothing waits for the GPU once a frame. Each command buffer carries a
+ * serial; a completion handler advances the watermark below which every
+ * buffer has completed, and the executor retires against it: upload blocks
+ * and visibility slots are reused, and deferred write-backs reach guest RAM.
+ * GET_REPORT is answered by that handler, which writes the report into guest
+ * RAM as the GPU would. Present copies the scanout into a host-owned texture
+ * that the main thread draws into the window's CAMetalLayer, so the frame
+ * never returns to guest RAM unless something reads it. At most
+ * kFramesInFlight frames are queued ahead of the GPU.
  */
 
 namespace {
@@ -58,6 +71,13 @@ constexpr uint32_t kMaxVolumeExtent = 2048;  // Metal's 3D texture limit
 constexpr size_t kUploadBlock = size_t(16) << 20;
 constexpr size_t kUploadBlocksBeforeSync = 8;
 constexpr uint32_t kVisibilitySlots = 4096;
+// Slots are reused a half at a time, once nothing in flight still reads it.
+constexpr uint32_t kVisibilityHalf = kVisibilitySlots / 2;
+constexpr size_t kFramesInFlight = 2;
+// Host presentation: the CPU presenter's fixed 640x480 scanout, in a few
+// textures so the GPU, the window and a queued frame never share one.
+constexpr uint32_t kPresentWidth = 640, kPresentHeight = 480;
+constexpr int kPresentSlots = 4;
 constexpr uint32_t kDrawsPerCommit = 256;
 constexpr uint64_t kTextureCacheBytes = UINT64_C(512) << 20;
 constexpr size_t kMaxTargets = 64;
@@ -172,13 +192,13 @@ const char *const kDeclineNames[DeclineCount] = {
 enum Wait : unsigned {
     WaitSync, WaitPresent, WaitReadback, WaitInvalidate, WaitVisibility,
     WaitVisibilitySlots, WaitUpload, WaitAlias, WaitTargets, WaitResize,
-    WaitClear, WaitTexture,
+    WaitClear, WaitTexture, WaitFrames,
     WaitCount
 };
 const char *const kWaitNames[WaitCount] = {
     "sync", "present", "readback", "invalidate", "visibility",
     "visibility_slots", "upload", "alias", "targets", "resize",
-    "clear", "texture"
+    "clear", "texture", "frames"
 };
 
 /* Half-open pixel rectangle; empty when nothing is pending. */
@@ -212,20 +232,101 @@ struct Resident {
 
 /* A write-back still on the GPU: image holds the guest bytes of
  * [offset, offset + bytes) as they will be once the command buffers already
- * encoded complete. finish() copies [lo, hi), the evicted surface's dirty
- * rows, into guest RAM, oldest first. */
+ * encoded complete. Once command buffer serial has completed, retire() copies
+ * [lo, hi), the evicted surface's dirty rows, into guest RAM, oldest first. */
 struct PendingWrite {
     unsigned domain = 0;
-    uint64_t offset = 0;
+    uint64_t offset = 0, serial = 0;
     size_t bytes = 0, lo = 0, hi = 0;
     uint8_t *guest = nullptr;
     __strong id<MTLBuffer> image = nil;
 };
 
+/* An upload block; reusable once command buffer serial has completed. */
 struct Upload {
     __strong id<MTLBuffer> buffer = nil;
     size_t used = 0;
+    uint64_t serial = 0;
 };
+
+/* A visibility slot counting since the last reset, written by serial. */
+struct VisibilitySlot {
+    uint32_t slot = 0;
+    uint64_t serial = 0;
+};
+
+/* A GET_REPORT the GPU has not answered yet. Written into guest RAM once
+ * every command buffer up to serial has completed: base (the CPU's count and
+ * slots already resolved) plus the samples in slots. */
+struct Report {
+    uint64_t serial = 0, stamp = 0, base = 0;
+    uint8_t *guest = nullptr;
+    std::vector<uint32_t> slots;
+};
+
+/* Shared with completion handlers, which run on Metal's threads. */
+struct Completions {
+    std::mutex lock;
+    std::condition_variable done;
+    uint64_t committed = 0;        // last serial committed
+    uint64_t watermark = 0;        // every serial <= watermark has completed
+    std::vector<uint64_t> early;   // completed above the watermark
+    std::deque<Report> reports;    // by serial
+    bool failed = false;
+    __strong NSError *error = nil;
+    __strong id<MTLBuffer> visibility = nil;
+};
+
+/* A frame on its way to the window: written by the GPU, then shown. */
+struct PresentSlot {
+    enum State : int { Free, Writing, Ready, Shown };
+    __strong id<MTLTexture> texture = nil;
+    int state = Free;
+};
+
+/* Host-owned presentation. Slots move between the executor, completion
+ * handlers and the main thread under lock; the rest is main thread only. */
+struct Presenter {
+    std::mutex lock;
+    PresentSlot slots[kPresentSlots];
+    uint64_t frames = 0, ready_frame = 0;
+    int ready = -1, shown = -1;
+    void (*frame_ready)(void) = nullptr;
+    std::atomic<uint64_t> published{0}, drawn{0};
+
+    __strong id<MTLDevice> device = nil;
+    __strong id<MTLCommandQueue> queue = nil;
+    __strong id<MTLFunction> vertex = nil, fragment = nil;
+    __strong id<MTLRenderPipelineState> pipeline = nil;
+    MTLPixelFormat pipeline_format = MTLPixelFormatInvalid;
+    __strong id<MTLSamplerState> sampler = nil;
+    __strong id<MTLCommandBuffer> last = nil;
+#ifdef MA2_METAL_TESTING
+    __strong id<MTLTexture> last_drawable = nil;
+#endif
+};
+
+/* Draws the newest frame letterboxed into the window, as SDL's logical size
+ * does, with nearest filtering like SDL's default scale quality. */
+const char *const kPresentSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct PresentOut { float4 position [[position]]; float2 uv; };
+vertex PresentOut ma2_present_vertex(uint id [[vertex_id]])
+{
+    float2 p = float2((id << 1) & 2, id & 2);
+    PresentOut out;
+    out.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = float2(p.x, 1.0 - p.y);
+    return out;
+}
+fragment float4 ma2_present_fragment(PresentOut in [[stage_in]],
+                                     texture2d<float> frame [[texture(0)]],
+                                     sampler nearest [[sampler(0)]])
+{
+    return float4(frame.sample(nearest, in.uv).rgb, 1.0);
+}
+)";
 
 struct CachedTexture {
     __strong id<MTLTexture> texture = nil;
@@ -341,19 +442,30 @@ struct Ma2MetalRenderer {
 
     __strong id<MTLCommandBuffer> command = nil;
     __strong id<MTLRenderCommandEncoder> encoder = nil;
-    __strong NSMutableArray<id<MTLCommandBuffer>> *inflight = nil;
     Resident *pass_color = nullptr, *pass_depth = nullptr;
     uint32_t command_draws = 0;
+
+    // Submitted command buffers by serial; completed is the retired watermark.
+    std::shared_ptr<Completions> completions;
+    std::deque<uint64_t> frames;   // last serial of each frame not yet done
+    uint64_t completed = 0;
 
     std::vector<Upload> uploads;
     size_t upload_index = 0;
 
     __strong id<MTLBuffer> visibility = nil;
     uint32_t visibility_next = 0;
+    uint32_t visibility_checked = UINT32_MAX;  // half boundary known to be free
+    uint64_t visibility_busy[2] = {};          // serial each half waits for
     int visibility_slot = -1;
     bool visibility_counting = false;
-    std::vector<uint32_t> visibility_pending;
+    std::vector<VisibilitySlot> visibility_pending;
     uint64_t visibility_resolved = 0;
+    bool async_reports = true;
+    uint64_t reports_async = 0;
+
+    std::shared_ptr<Presenter> presenter;
+    uint64_t gpu_presents = 0, present_fallbacks = 0;
 
     std::unordered_map<uint64_t, CachedTexture> textures;
     std::unordered_map<uint64_t, SurfaceCopy> surface_copies;
@@ -392,6 +504,7 @@ struct Ma2MetalRenderer {
     bool fail_next_submission = false;
     bool fail_next_depth_readback = false;
     uint64_t command_buffers = 0;
+    __strong CAMetalLayer *test_layer = nil;
 #endif
 };
 
@@ -588,64 +701,173 @@ static bool ensure_command(Ma2MetalRenderer *m)
     return true;
 }
 
+/* Serial of the command buffer being encoded, or of the next one. */
+static uint64_t current_serial(const Ma2MetalRenderer *m) { return m->submissions + 1; }
+
+/* Timestamp and count, then 0 for "done" last: a guest polling the status
+ * word then reads a complete report. Without values only base is counted. */
+static void write_report(const Report &r, const uint64_t *values)
+{
+    uint64_t total = r.base;
+    if (values)
+        for (uint32_t slot : r.slots) total += values[slot];
+    uint32_t count = (uint32_t)std::min<uint64_t>(total, UINT32_MAX), done = 0;
+    memcpy(r.guest, &r.stamp, 8);
+    memcpy(r.guest + 8, &count, 4);
+    if (reinterpret_cast<uintptr_t>(r.guest + 12) % 4 == 0) {
+        __atomic_store_n(reinterpret_cast<uint32_t *>(r.guest + 12), done, __ATOMIC_RELEASE);
+    } else {
+        std::atomic_thread_fence(std::memory_order_release);
+        memcpy(r.guest + 12, &done, 4);
+    }
+}
+
+/* Completion handler of command buffer serial, on a Metal thread. */
+static void complete(Completions &c, uint64_t serial, bool ok, NSError *error)
+{
+    std::lock_guard<std::mutex> hold(c.lock);
+    if (!ok && !c.failed) {
+        c.failed = true;
+        c.error = error;
+    }
+    c.early.push_back(serial);
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (size_t i = 0; i < c.early.size(); ++i)
+            if (c.early[i] == c.watermark + 1) {
+                c.early[i] = c.early.back();
+                c.early.pop_back();
+                ++c.watermark;
+                moved = true;
+                break;
+            }
+    }
+    // A failed buffer's counts are meaningless, but a polling guest must
+    // still see its reports finish.
+    const uint64_t *values = c.failed ? nullptr : static_cast<const uint64_t *>(c.visibility.contents);
+    while (!c.reports.empty() && c.reports.front().serial <= c.watermark) {
+        write_report(c.reports.front(), values);
+        c.reports.pop_front();
+    }
+    c.done.notify_all();
+}
+
 /* Submit encoded work without waiting for it. */
 static void commit(Ma2MetalRenderer *m)
 {
     end_encoder(m);
     if (!m->command) return;
+    uint64_t serial = current_serial(m);
+    std::shared_ptr<Completions> completions = m->completions;
+    [m->command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        bool ok = buffer.status == MTLCommandBufferStatusCompleted;
+        complete(*completions, serial, ok, ok ? nil : buffer.error);
+    }];
+    {
+        std::lock_guard<std::mutex> hold(completions->lock);
+        completions->committed = serial;
+    }
     [m->command commit];
     ++m->submissions;
-    [m->inflight addObject:m->command];
     m->command = nil;
 }
 
-/* Submit and complete all work, then resolve visibility and recycle uploads. */
-static bool finish(Ma2MetalRenderer *m, Wait reason)
+/* Catch up with the GPU without waiting: everything below the watermark has
+ * completed, so its deferred write-backs reach guest RAM (oldest first), its
+ * visibility counts join the running total and its upload space is free. */
+static void retire(Ma2MetalRenderer *m)
 {
-    commit(m);
-    if (!m->inflight.count) return !m->failed;
-    ++m->waits;
-    ++m->wait_reasons[reason];
-    for (id<MTLCommandBuffer> command in m->inflight) {
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted)
-            fail(m, Failure::Command, "command buffer", command.error);
+    Completions &c = *m->completions;
+    uint64_t mark;
+    bool failed;
+    NSError *error;
+    {
+        std::lock_guard<std::mutex> hold(c.lock);
+        mark = c.watermark;
+        failed = c.failed;
+        error = c.error;
     }
-    [m->inflight removeAllObjects];
+    while (!m->frames.empty() && m->frames.front() <= mark) m->frames.pop_front();
+    if (mark == m->completed && !failed) return;
 #ifdef MA2_METAL_TESTING
-    if (m->fail_next_submission) {
+    if (m->fail_next_submission && mark > m->completed) {
         m->fail_next_submission = false;
         fail(m, Failure::Command, "injected submission failure");
     }
 #endif
+    if (failed) fail(m, Failure::Command, "command buffer", error);
+    m->completed = mark;
     // A failed frame publishes none of its deferred write-backs.
-    if (!m->failed)
-        for (const PendingWrite &p : m->pending_writes)
-            memcpy(p.guest + p.lo, static_cast<const uint8_t *>(p.image.contents) + p.lo,
-                   p.hi - p.lo);
-    if (!m->pending_writes.empty()) ++m->epoch;
-    m->pending_writes.clear();
+    size_t published = 0;
+    while (!m->failed && published < m->pending_writes.size() &&
+           m->pending_writes[published].serial <= mark) {
+        const PendingWrite &p = m->pending_writes[published++];
+        memcpy(p.guest + p.lo, static_cast<const uint8_t *>(p.image.contents) + p.lo, p.hi - p.lo);
+    }
+    if (published) {
+        m->pending_writes.erase(m->pending_writes.begin(),
+                                m->pending_writes.begin() + (ptrdiff_t)published);
+        ++m->epoch;
+    }
     const uint64_t *values = static_cast<const uint64_t *>(m->visibility.contents);
-    for (uint32_t slot : m->visibility_pending) m->visibility_resolved += values[slot];
-    m->visibility_pending.clear();
+    size_t kept = 0;
+    for (const VisibilitySlot &v : m->visibility_pending) {
+        if (v.serial <= mark) m->visibility_resolved += values[v.slot];
+        else m->visibility_pending[kept++] = v;
+    }
+    m->visibility_pending.resize(kept);
+}
+
+/* Block until command buffer serial and everything before it completed. */
+static bool wait_for(Ma2MetalRenderer *m, uint64_t serial, Wait reason)
+{
+    retire(m);
+    if (m->completed >= serial) return !m->failed;
+    ++m->waits;
+    ++m->wait_reasons[reason];
+    Completions &c = *m->completions;
+    {
+        std::unique_lock<std::mutex> hold(c.lock);
+        c.done.wait(hold, [&] { return c.watermark >= serial; });
+    }
+    retire(m);
+    return !m->failed;
+}
+
+/* Submit and complete all work, then start the rings over. */
+static bool finish(Ma2MetalRenderer *m, Wait reason)
+{
+    commit(m);
+    if (!wait_for(m, m->submissions, reason)) {
+        m->pending_writes.clear();
+        return false;
+    }
     m->visibility_next = 0;
+    m->visibility_checked = UINT32_MAX;
+    m->visibility_busy[0] = m->visibility_busy[1] = 0;
     for (Upload &upload : m->uploads) upload.used = 0;
     m->upload_index = 0;
     return !m->failed;
 }
 
-/* bytes of upload space for this command buffer; null after a failure. */
+/* bytes of upload space for this command buffer; null after a failure.
+ * Blocks are used in turn, each once the GPU has finished reading it. */
 static uint8_t *reserve(Ma2MetalRenderer *m, size_t bytes, __strong id<MTLBuffer> &buffer,
                         NSUInteger &offset)
 {
     size_t aligned = (bytes + 255) & ~size_t(255);
-    while (m->upload_index < m->uploads.size() &&
-           m->uploads[m->upload_index].used + aligned > m->uploads[m->upload_index].buffer.length)
-        ++m->upload_index;
-    if (m->upload_index == m->uploads.size()) {
-        if (m->uploads.size() >= kUploadBlocksBeforeSync) {
-            if (!finish(m, WaitUpload)) return nullptr;
-        } else {
+    auto fits = [&](const Upload &u) { return u.used + aligned <= u.buffer.length; };
+    if (m->upload_index >= m->uploads.size() || !fits(m->uploads[m->upload_index])) {
+        retire(m);
+        size_t count = m->uploads.size(), found = count;
+        for (size_t i = 1; i <= count && found == count; ++i) {
+            size_t j = (m->upload_index + i) % count;
+            if (m->uploads[j].serial <= m->completed && m->uploads[j].buffer.length >= aligned)
+                found = j;
+        }
+        if (found < count) {
+            m->uploads[found].used = 0;
+        } else if (count < kUploadBlocksBeforeSync) {
             id<MTLBuffer> block = [m->device newBufferWithLength:std::max(kUploadBlock, aligned)
                                                          options:MTLResourceStorageModeShared |
                                                                  MTLResourceCPUCacheModeWriteCombined];
@@ -653,20 +875,23 @@ static uint8_t *reserve(Ma2MetalRenderer *m, size_t bytes, __strong id<MTLBuffer
                 fail(m, Failure::Resource, "vertex upload buffer");
                 return nullptr;
             }
-            m->uploads.push_back({block, 0});
+            m->uploads.push_back({block, 0, 0});
+        } else {
+            if (!finish(m, WaitUpload)) return nullptr;
+            for (size_t j = 0; j < count && found == count; ++j)
+                if (fits(m->uploads[j])) found = j;
+            if (found == count) {
+                fail(m, Failure::Resource, "vertex upload capacity");
+                return nullptr;
+            }
         }
-        while (m->upload_index < m->uploads.size() &&
-               m->uploads[m->upload_index].used + aligned > m->uploads[m->upload_index].buffer.length)
-            ++m->upload_index;
-        if (m->upload_index == m->uploads.size()) {
-            fail(m, Failure::Resource, "vertex upload capacity");
-            return nullptr;
-        }
+        m->upload_index = found < count ? found : m->uploads.size() - 1;
     }
     Upload &target = m->uploads[m->upload_index];
     buffer = target.buffer;
     offset = target.used;
     target.used += aligned;
+    target.serial = current_serial(m);
     return static_cast<uint8_t *>(target.buffer.contents) + offset;
 }
 
@@ -913,6 +1138,7 @@ static bool defer_write_back(Ma2MetalRenderer *m, Resident &r)
     [blit endEncoding];
     PendingWrite p;
     p.domain = r.domain; p.offset = r.offset; p.bytes = r.bytes;
+    p.serial = current_serial(m);
     p.lo = lo; p.hi = (size_t)(d.y1 - 1) * r.pitch + (size_t)d.x1 * 4;
     p.guest = guest;
     p.image = image;
@@ -931,6 +1157,7 @@ static bool load(Ma2MetalRenderer *m, Resident &r)
         fail(m, Failure::Interop, "resident surface load mapping");
         return false;
     }
+    retire(m);
     if (pending_overlap(m, r.domain, r.offset, r.bytes)) {
         if (deferrable(r)) {
             // Guest RAM is not current yet: load from its image, in command order.
@@ -1223,8 +1450,10 @@ static void set_visibility(Ma2MetalRenderer *m, bool counted)
     if (counted) {
         if (m->visibility_slot < 0) {
             uint32_t slot = m->visibility_next++;
+            uint64_t &busy = m->visibility_busy[slot / kVisibilityHalf];
+            busy = std::max(busy, current_serial(m));
             static_cast<uint64_t *>(m->visibility.contents)[slot] = 0;
-            m->visibility_pending.push_back(slot);
+            m->visibility_pending.push_back({slot, current_serial(m)});
             m->visibility_slot = (int)slot;
             m->visibility_counting = false;
         }
@@ -1237,6 +1466,21 @@ static void set_visibility(Ma2MetalRenderer *m, bool counted)
         [m->encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         m->visibility_counting = false;
     }
+}
+
+/* Room for the next visibility slot. Entering a half needs every command
+ * buffer and report that used it last time to be done, which by then they
+ * almost always are; otherwise wait for them. */
+static bool visibility_room(Ma2MetalRenderer *m)
+{
+    if (m->visibility_next % kVisibilityHalf != 0 || m->visibility_next == m->visibility_checked)
+        return true;
+    uint32_t next = m->visibility_next >= kVisibilitySlots ? 0 : m->visibility_next;
+    retire(m);
+    if (m->completed < m->visibility_busy[next / kVisibilityHalf])
+        return finish(m, WaitVisibilitySlots);
+    m->visibility_next = m->visibility_checked = next;
+    return true;
 }
 
 static void after_draw(Ma2MetalRenderer *m)
@@ -1495,7 +1739,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             "[NV2A-METAL] operations=%llu submissions=%llu waits=%llu "
             "clear=%llu accepted/%llu declined draw=%llu accepted/%llu declined "
             "loads=%llu/%llu writebacks=%llu/%llu textures=%llu hit/%llu miss %.1fMB "
-            "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu waits:%s declines:%s\n",
+            "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu reports=%llu async "
+            "present=%llu gpu/%llu cpu/%llu shown waits:%s declines:%s\n",
             (unsigned long long)total, (unsigned long long)m->submissions,
             (unsigned long long)m->waits,
             (unsigned long long)m->clear_accepted, (unsigned long long)m->clear_declined,
@@ -1505,7 +1750,10 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)m->texture_hits, (unsigned long long)m->texture_misses,
             m->texture_bytes / 1048576.0,
             (unsigned long long)m->surface_copy_blits, (unsigned long long)m->surface_copy_hits,
-            m->surfaces.size(), (unsigned long long)m->deferred_writebacks, waits,
+            m->surfaces.size(), (unsigned long long)m->deferred_writebacks,
+            (unsigned long long)m->reports_async, (unsigned long long)m->gpu_presents,
+            (unsigned long long)m->present_fallbacks,
+            (unsigned long long)(m->presenter ? m->presenter->drawn.load() : 0), waits,
             used ? declines : " none");
     if (!m->programs) return;
     used = 0;
@@ -1923,6 +2171,8 @@ static bool flush_writes(Ma2MetalRenderer *m, uint32_t va, uint64_t bytes)
         if (!surface->dirty.empty() && aliases(*surface, domain, offset, (size_t)bytes) &&
             !write_back(m, *surface, WaitTexture))
             return false;
+    // Write-backs the GPU has already finished reach guest RAM without a wait.
+    retire(m);
     return !pending_overlap(m, domain, offset, (size_t)bytes) || finish(m, WaitTexture);
 }
 
@@ -2791,8 +3041,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             return 1;
     } else if (!upload(m, vertices.data(), vertices.size() * sizeof(Vertex), vertex_buffer, vertex_offset))
         return 1;
-    if (s->zpass_enable && m->visibility_next >= kVisibilitySlots &&
-        !finish(m, WaitVisibilitySlots)) return 1;
+    if (s->zpass_enable && !visibility_room(m)) return 1;
     // finish() may have released the pass but never a resident surface.
     if (!begin_pass(m, target, depth)) return 1;
     bool pass_depth = m->pass_depth != nullptr;
@@ -3051,11 +3300,23 @@ static void invalidate_callback(void *context, uint32_t va)
     });
 }
 
+/* The end of a frame: submit it, and wait only if the GPU is
+ * kFramesInFlight frames behind. */
 static void flip_callback(void *context, uint32_t, uint32_t)
 {
     Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
     ++m->epoch;
     if (m->memo.size() > 16384) m->memo.clear();
+    guarded(m, "frame", [&] {
+        commit(m);
+        if (m->submissions > m->completed &&
+            (m->frames.empty() || m->frames.back() != m->submissions))
+            m->frames.push_back(m->submissions);
+        retire(m);
+        while (m->frames.size() > kFramesInFlight)
+            if (!wait_for(m, m->frames.front(), WaitFrames)) return false;
+        return true;
+    });
 }
 
 static void failure_callback(void *context, const char *operation)
@@ -3074,6 +3335,124 @@ static int present_callback(void *context, uint32_t va, uint32_t pitch)
         }
         return write_back_address(m, va, WaitPresent);
     });
+}
+
+/* Claim a present slot: a free one, else a finished frame the window has
+ * not taken yet (this one replaces it). -1 when every slot is busy. */
+static int claim_present_slot(Presenter &p, uint64_t &frame)
+{
+    std::lock_guard<std::mutex> hold(p.lock);
+    int pick = -1;
+    for (int i = 0; i < kPresentSlots && pick < 0; ++i)
+        if (p.slots[i].state == PresentSlot::Free) pick = i;
+    for (int i = 0; i < kPresentSlots && pick < 0; ++i)
+        if (p.slots[i].state == PresentSlot::Ready) {
+            pick = i;
+            p.ready = -1;
+        }
+    if (pick >= 0) {
+        p.slots[pick].state = PresentSlot::Writing;
+        frame = ++p.frames;
+    }
+    return pick;
+}
+
+static void release_present_slot(Presenter &p, int slot)
+{
+    std::lock_guard<std::mutex> hold(p.lock);
+    p.slots[slot].state = PresentSlot::Free;
+}
+
+/* Completion handler of a present copy, on a Metal thread. */
+static void publish_frame(Presenter &p, int slot, uint64_t frame, bool ok)
+{
+    bool published = false;
+    {
+        std::lock_guard<std::mutex> hold(p.lock);
+        if (ok && frame > p.ready_frame) {
+            if (p.ready >= 0) p.slots[p.ready].state = PresentSlot::Free;
+            p.slots[slot].state = PresentSlot::Ready;
+            p.ready = slot;
+            p.ready_frame = frame;
+            published = true;
+        } else {
+            p.slots[slot].state = PresentSlot::Free;
+        }
+    }
+    if (published) {
+        ++p.published;
+        if (p.frame_ready) p.frame_ready();
+    }
+}
+
+/* Copy the finished scanout into a present texture for the main thread to
+ * draw. false falls back to present_sync and the CPU presenter: no window
+ * layer, or a scanout that is not a current resident A8R8G8B8 surface. */
+static bool present_gpu(Ma2MetalRenderer *m, uint32_t va, uint32_t pitch)
+{
+    Presenter *p = m->presenter.get();
+    if (!p) return false;
+    Resident *source = nullptr;
+    for (auto &surface : m->surfaces) {
+        Resident &r = *surface;
+        if (!r.depth && !r.swizzled && !r.stale && r.va == va && r.pitch == pitch &&
+            r.format == kColorA8R8G8B8 && r.width >= kPresentWidth && r.height >= kPresentHeight) {
+            source = &r;
+            break;
+        }
+    }
+    if (!source) {
+        ++m->present_fallbacks;
+        return false;
+    }
+    uint64_t frame = 0;
+    int slot = claim_present_slot(*p, frame);
+    if (slot < 0) {
+        // Every slot is queued or on screen: let the GPU catch up.
+        if (!finish(m, WaitPresent)) return false;
+        if ((slot = claim_present_slot(*p, frame)) < 0) {
+            ++m->present_fallbacks;
+            return false;
+        }
+    }
+    PresentSlot &target = p->slots[slot];  // Writing: this thread's alone
+    if (!target.texture) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                        width:kPresentWidth height:kPresentHeight mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        target.texture = [m->device newTextureWithDescriptor:desc];
+        if (!target.texture) {
+            release_present_slot(*p, slot);
+            fail(m, Failure::Resource, "present texture");
+            return false;
+        }
+    }
+    id<MTLBlitCommandEncoder> blit = blit_encoder(m);
+    if (!blit) {
+        release_present_slot(*p, slot);
+        return false;
+    }
+    [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(kPresentWidth, kPresentHeight, 1)
+                toTexture:target.texture destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    std::shared_ptr<Presenter> shared = m->presenter;
+    [m->command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        publish_frame(*shared, slot, frame, buffer.status == MTLCommandBufferStatusCompleted);
+    }];
+    commit(m);
+    ++m->gpu_presents;
+    return true;
+}
+
+static int present_gpu_callback(void *context, uint32_t va, uint32_t pitch)
+{
+    Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
+    return guarded(m, "present", [&] { return present_gpu(m, va, pitch); });
 }
 
 static void visibility_reset_callback(void *context)
@@ -3095,6 +3474,43 @@ static int visibility_count_callback(void *context, uint32_t *count)
     });
 }
 
+/* GET_REPORT without waiting: the report is written by the completion
+ * handler of the command buffer submitted here, or now if nothing counted
+ * is still running and no earlier report is queued ahead of it. */
+static int visibility_report_callback(void *context, void *report, uint32_t cpu_count,
+                                      uint64_t timestamp)
+{
+    Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
+    return guarded(m, "visibility", [&] {
+        if (!report) {
+            fail(m, Failure::Resource, "unmapped visibility report");
+            return false;
+        }
+        commit(m);
+        retire(m);
+        if (m->failed) return false;
+        Report r;
+        r.serial = m->submissions;
+        r.stamp = timestamp;
+        r.base = (uint64_t)cpu_count + m->visibility_resolved;
+        r.guest = static_cast<uint8_t *>(report);
+        r.slots.reserve(m->visibility_pending.size());
+        for (const VisibilitySlot &v : m->visibility_pending) {
+            r.slots.push_back(v.slot);
+            uint64_t &busy = m->visibility_busy[v.slot / kVisibilityHalf];
+            busy = std::max(busy, r.serial);
+        }
+        ++m->reports_async;
+        Completions &c = *m->completions;
+        std::lock_guard<std::mutex> hold(c.lock);
+        if (c.reports.empty() && (r.slots.empty() || c.watermark >= r.serial))
+            write_report(r, static_cast<const uint64_t *>(c.visibility.contents));
+        else
+            c.reports.push_back(std::move(r));
+        return true;
+    });
+}
+
 } // namespace
 
 extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
@@ -3103,6 +3519,10 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
         Ma2MetalRenderer *m = new (std::nothrow) Ma2MetalRenderer;
         if (!m) return nullptr;
         m->perf = getenv("RECOMP_PERF") != nullptr;
+        m->completions = std::make_shared<Completions>();
+        // RECOMP_METAL_VISIBILITY=sync answers GET_REPORT after a full wait.
+        if (const char *mode = getenv("RECOMP_METAL_VISIBILITY"))
+            m->async_reports = strcmp(mode, "sync") != 0;
         // RECOMP_METAL_VERTEX_PROGRAMS=0 keeps vertex programs on the CPU
         // interpreter; =sync compiles each one before its first draw.
         if (const char *mode = getenv("RECOMP_METAL_VERTEX_PROGRAMS")) {
@@ -3159,9 +3579,9 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             m->pipelines = [[NSMutableDictionary alloc] init];
             m->samplers = [[NSMutableDictionary alloc] init];
             m->depth_states = [[NSMutableDictionary alloc] init];
-            m->inflight = [[NSMutableArray alloc] init];
             m->visibility = [m->device newBufferWithLength:kVisibilitySlots * sizeof(uint64_t)
                                                    options:MTLResourceStorageModeShared];
+            m->completions->visibility = m->visibility;
             MTLTextureDescriptor *white = [MTLTextureDescriptor
                 texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1 height:1 mipmapped:NO];
             white.usage = MTLTextureUsageShaderRead;
@@ -3182,7 +3602,7 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             if (!m->vertex || !m->color || !m->color_depth || !m->shaded ||
                 !m->shaded_depth || !m->clear_vertex || !m->clear_color || !m->clear_depth ||
                 !m->clear || !m->pack_depth || !m->pipelines || !m->samplers || !m->depth_states ||
-                !m->inflight || !m->visibility || !m->white || !m->white_cube ||
+                !m->visibility || !m->white || !m->white_cube ||
                 !m->white_volume || !m->white_sampler) {
                 fail(m, Failure::Shader, "entry points or renderer resources", error, false);
                 ma2_metal_destroy(m);
@@ -3227,6 +3647,120 @@ extern "C" void ma2_metal_backend(Ma2MetalRenderer *m, Nv2aBackend *backend)
     backend->report_failure = failure_callback;
     backend->visibility_reset = visibility_reset_callback;
     backend->visibility_count = visibility_count_callback;
+    if (m->async_reports) backend->visibility_report = visibility_report_callback;
+    backend->present = present_gpu_callback;
+}
+
+extern "C" int ma2_metal_attach_presenter(Ma2MetalRenderer *m, void *layer, void (*frame_ready)(void))
+{
+    if (!m || !layer || m->failed || m->presenter) return 0;
+    const char *mode = getenv("RECOMP_METAL_PRESENT");
+    if (mode && strcmp(mode, "0") == 0) return 0;
+    @autoreleasepool {
+        CAMetalLayer *target = (__bridge CAMetalLayer *)layer;
+        if (target.device != m->device) {
+            fprintf(stderr, "[NV2A-METAL] the window presents with another Metal device; "
+                            "frames go through the CPU presenter\n");
+            return 0;
+        }
+        auto p = std::make_shared<Presenter>();
+        NSError *error = nil;
+        id<MTLLibrary> library = [m->device newLibraryWithSource:@(kPresentSource)
+                                                         options:m->compile_options error:&error];
+        p->device = m->device;
+        p->queue = [m->device newCommandQueue];
+        p->vertex = [library newFunctionWithName:@"ma2_present_vertex"];
+        p->fragment = [library newFunctionWithName:@"ma2_present_fragment"];
+        MTLSamplerDescriptor *nearest = [[MTLSamplerDescriptor alloc] init];
+        nearest.minFilter = nearest.magFilter = MTLSamplerMinMagFilterNearest;
+        nearest.sAddressMode = nearest.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        p->sampler = [m->device newSamplerStateWithDescriptor:nearest];
+        if (!p->queue || !p->vertex || !p->fragment || !p->sampler) {
+            fprintf(stderr, "[NV2A-METAL] host presentation unavailable%s%s\n",
+                    error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
+            return 0;
+        }
+        p->frame_ready = frame_ready;
+        m->presenter = std::move(p);
+        return 1;
+    }
+}
+
+extern "C" int ma2_metal_draw_layer(void *context, void *layer)
+{
+    Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
+    if (!m || !m->presenter || !layer) return 0;
+    Presenter &p = *m->presenter;
+    @autoreleasepool {
+        // The frame on screen is read until its draw completes.
+        if (p.last) {
+            [p.last waitUntilCompleted];
+            p.last = nil;
+        }
+        id<MTLTexture> frame = nil;
+        {
+            std::lock_guard<std::mutex> hold(p.lock);
+            if (p.ready < 0) return 0;
+            if (p.shown >= 0) p.slots[p.shown].state = PresentSlot::Free;
+            p.shown = p.ready;
+            p.ready = -1;
+            p.slots[p.shown].state = PresentSlot::Shown;
+            frame = p.slots[p.shown].texture;
+        }
+        CAMetalLayer *target = (__bridge CAMetalLayer *)layer;
+        if (!p.pipeline || p.pipeline_format != target.pixelFormat) {
+            MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+            desc.vertexFunction = p.vertex;
+            desc.fragmentFunction = p.fragment;
+            desc.colorAttachments[0].pixelFormat = target.pixelFormat;
+            NSError *error = nil;
+            p.pipeline = [p.device newRenderPipelineStateWithDescriptor:desc error:&error];
+            p.pipeline_format = target.pixelFormat;
+            if (!p.pipeline) {
+                fprintf(stderr, "[NV2A-METAL] present pipeline: %s\n",
+                        error ? error.localizedDescription.UTF8String : "failed");
+                return -1;
+            }
+        }
+        CGSize size = target.drawableSize;
+        if (size.width < 1 || size.height < 1) return 1;
+        id<CAMetalDrawable> drawable = [target nextDrawable];
+        if (!drawable) return 1;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = drawable.texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        id<MTLCommandBuffer> command = [p.queue commandBuffer];
+        id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+        if (!command || !encoder) return -1;
+        double scale = std::min(size.width / kPresentWidth, size.height / kPresentHeight);
+        double w = std::floor(kPresentWidth * scale), h = std::floor(kPresentHeight * scale);
+        MTLViewport viewport = {std::floor((size.width - w) / 2), std::floor((size.height - h) / 2),
+                                w, h, 0, 1};
+        [encoder setViewport:viewport];
+        [encoder setRenderPipelineState:p.pipeline];
+        [encoder setFragmentTexture:frame atIndex:0];
+        [encoder setFragmentSamplerState:p.sampler atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+        [command presentDrawable:drawable];
+        [command commit];
+        p.last = command;
+#ifdef MA2_METAL_TESTING
+        p.last_drawable = drawable.texture;
+#endif
+        ++p.drawn;
+        return 1;
+    }
+}
+
+extern "C" void ma2_metal_drain(Ma2MetalRenderer *m)
+{
+    if (!m || !m->completions) return;
+    Completions &c = *m->completions;
+    std::unique_lock<std::mutex> hold(c.lock);
+    c.done.wait(hold, [&] { return c.watermark >= c.committed; });
 }
 
 extern "C" const char *ma2_metal_last_error(const Ma2MetalRenderer *m)
@@ -3239,12 +3773,11 @@ extern "C" int ma2_metal_destroy(Ma2MetalRenderer *m)
     if (!m) return 1;
     @autoreleasepool {
         // Never leave the GPU writing textures that are about to be released.
-        if (m->command || (m->inflight && m->inflight.count)) {
-            end_encoder(m);
-            if (m->command) [m->command commit];
-            [m->command waitUntilCompleted];
-            for (id<MTLCommandBuffer> command in m->inflight) [command waitUntilCompleted];
+        if (m->completions) {
+            commit(m);
+            ma2_metal_drain(m);
         }
+        if (m->presenter && m->presenter->last) [m->presenter->last waitUntilCompleted];
     }
     int ok = !m->failed;
     if (m->console_fd >= 0 && close(m->console_fd) != 0) ok = 0;
@@ -3292,5 +3825,51 @@ extern "C" uint64_t ma2_metal_test_fetch_draws(const Ma2MetalRenderer *m)
 extern "C" void ma2_metal_test_sync_programs(Ma2MetalRenderer *m, int sync)
 {
     if (m) m->sync_programs = sync != 0;
+}
+
+extern "C" void *ma2_metal_test_layer(Ma2MetalRenderer *m, unsigned width, unsigned height)
+{
+    if (!m) return nullptr;
+    @autoreleasepool {
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = m->device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = NO;
+        layer.drawableSize = CGSizeMake(width, height);
+        m->test_layer = layer;
+        return (__bridge void *)layer;
+    }
+}
+
+extern "C" uint64_t ma2_metal_test_gpu_presents(const Ma2MetalRenderer *m)
+{
+    return m ? m->gpu_presents : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *m)
+{
+    return m && m->presenter ? m->presenter->drawn.load() : 0;
+}
+
+extern "C" uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *m, unsigned x, unsigned y)
+{
+    if (!m || !m->presenter || !m->presenter->last_drawable) return 0;
+    Presenter &p = *m->presenter;
+    @autoreleasepool {
+        if (p.last) [p.last waitUntilCompleted];
+        id<MTLBuffer> out = [p.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> command = [p.queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        [blit copyFromTexture:p.last_drawable sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                     toBuffer:out destinationOffset:0 destinationBytesPerRow:4
+      destinationBytesPerImage:4];
+        [blit endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        uint32_t texel;
+        memcpy(&texel, out.contents, 4);
+        return texel;
+    }
 }
 #endif

@@ -66,6 +66,20 @@ typedef struct Nv2aBackend {
      * counted draws stay on the CPU path. */
     void (*visibility_reset)(void *);
     int (*visibility_count)(void *, uint32_t *count);
+    /* Optional asynchronous GET_REPORT, used in place of visibility_count
+     * when supplied with both callbacks above. report points at the 16-byte
+     * report in guest RAM. The backend writes it once its counted work has
+     * completed, as the GPU does, possibly on another thread: the timestamp,
+     * cpu_count plus its own samples, then 0 for "done". Until then the guest
+     * sees whatever it left there. Returns 0 on failure, having written
+     * nothing. */
+    int (*visibility_report)(void *, void *report, uint32_t cpu_count, uint64_t timestamp);
+    /* Optional host-owned presentation, tried before present_sync. Returns 1
+     * when the backend has handed the finished scanout to the host window
+     * itself: neither readback nor the CPU presenter runs, and guest RAM keeps
+     * its older contents until readback asks for them. 0 falls back to
+     * present_sync and the CPU presenter. */
+    int (*present)(void *, uint32_t guest_va, uint32_t pitch);
 } Nv2aBackend;
 
 /* Register before starting the executor; NULL restores MA2's existing backend.

@@ -29,6 +29,18 @@ int xbox_FramebufferHostMouseCapture(int capture);
 int xbox_FramebufferSubmit(const void *pixels, unsigned width, unsigned height,
                            size_t pitch, XboxFramebufferFormat format);
 
+/* Host-owned GPU presentation. MetalLayer is the window's CAMetalLayer when
+ * SDL presents through Metal, else NULL; it stays valid while the window is
+ * open. A renderer registers draw (NULL unregisters, after any draw in
+ * progress returns) and calls GpuFrame from any thread when it has a newer
+ * frame. While a GPU frame is the newest, the pump calls draw on the main
+ * thread with the layer instead of presenting the CPU copy; draw returns 1
+ * when it presented, 0 when it had nothing to show and -1 on failure. */
+typedef int (*XboxFramebufferGpuDraw)(void *context, void *metal_layer);
+void *xbox_FramebufferMetalLayer(void);
+void xbox_FramebufferSetGpuPresenter(XboxFramebufferGpuDraw draw, void *context);
+void xbox_FramebufferGpuFrame(void);
+
 /* SDL keycode to Win32-compatible virtual key, zero if unsupported. */
 int xbox_FramebufferSdlKeyToVk(int keycode);
 #endif

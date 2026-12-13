@@ -80,6 +80,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     enable_language(OBJCXX)
     find_library(MA2_TEST_METAL_FRAMEWORK Metal REQUIRED)
     find_library(MA2_TEST_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    find_library(MA2_TEST_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
     set(MA2_TEST_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../game/src/apple/metal")
     add_executable(metal_backend_test metal_backend_test.cpp generated_stubs.c
         "${MA2_TEST_METAL_DIR}/nv2a_metal.mm" "${MA2_TEST_METAL_DIR}/nv2a_metal_memory.c"
@@ -90,7 +91,8 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     target_compile_options(metal_backend_test PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
     target_include_directories(metal_backend_test PRIVATE "${MA2_TEST_METAL_DIR}" ../../src)
     target_link_libraries(metal_backend_test PRIVATE xboxrecomp SDL2::SDL2
-        "${MA2_TEST_METAL_FRAMEWORK}" "${MA2_TEST_FOUNDATION_FRAMEWORK}")
+        "${MA2_TEST_METAL_FRAMEWORK}" "${MA2_TEST_FOUNDATION_FRAMEWORK}"
+        "${MA2_TEST_QUARTZCORE_FRAMEWORK}")
     add_test(NAME metal_backend COMMAND metal_backend_test)
     add_test(NAME metal_backend_interop_failure COMMAND metal_backend_test interop-failure)
     add_test(NAME metal_backend_color_failure COMMAND metal_backend_test color-failure)
@@ -99,6 +101,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     add_test(NAME metal_backend_textures COMMAND metal_backend_test textures)
     add_test(NAME metal_backend_vertex_programs COMMAND metal_backend_test vertex-programs)
     add_test(NAME metal_backend_textured_failure COMMAND metal_backend_test textured-failure)
+    add_test(NAME metal_backend_async COMMAND metal_backend_test async)
     add_test(NAME metal_backend_alias_clear COMMAND metal_backend_test alias-clear)
     add_test(NAME metal_backend_alias_draw COMMAND metal_backend_test alias-draw)
     add_test(NAME metal_backend_linear_then_swizzled COMMAND metal_backend_test linear-then-swizzled)
@@ -106,7 +109,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     set_tests_properties(metal_backend metal_backend_interop_failure
         metal_backend_color_failure metal_backend_depth_readback_failure metal_backend_clean_shutdown
         metal_backend_textures metal_backend_vertex_programs metal_backend_textured_failure
-        metal_backend_alias_clear metal_backend_alias_draw
+        metal_backend_async metal_backend_alias_clear metal_backend_alias_draw
         metal_backend_linear_then_swizzled metal_backend_swizzled_then_linear PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 90)
 endif()
