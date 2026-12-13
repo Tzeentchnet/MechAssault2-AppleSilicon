@@ -364,6 +364,34 @@ struct ProgramCache {
     std::atomic<uint64_t> compile_us{0};
 };
 
+/* The Guest words a specialised fragment function bakes in as function
+ * constants (kControl... in MSL), with words the draw cannot read zeroed so
+ * equivalent states share one variant. */
+struct FragmentSpec {
+    uint32_t control[4], final_words[4], texture_control[4];
+    uint32_t border_mode[4], texture_kind[4];
+    uint32_t depth_clip;
+    uint32_t programs[8][4];
+};
+
+/* A pipeline whose fragment function is specialised for one FragmentSpec.
+ * Pending while it compiles in the background; draws use the generic
+ * pipeline until it is Ready. */
+struct SpecialPipeline {
+    enum State : int { Pending, Ready, Failed };
+    std::atomic<int> state{Pending};
+    __strong id<MTLRenderPipelineState> pipeline = nil;
+    FragmentSpec spec = {};
+    std::string key;  // the generic pipeline's key, to rule out collisions
+};
+
+/* Executor-thread map; completion handlers touch only their entry and the
+ * atomic counters. */
+struct SpecialCache {
+    std::unordered_map<uint64_t, std::shared_ptr<SpecialPipeline>> entries;
+    std::atomic<uint64_t> compiled{0}, failed{0}, compile_us{0};
+};
+
 /* Uniforms of a generated vertex function (ProgramConstants in MSL). */
 struct ProgramConstants {
     Float4 c[NV2A_VSH_CONSTANTS];
@@ -495,6 +523,11 @@ struct Ma2MetalRenderer {
     uint64_t last_program_hash = 0;
     std::shared_ptr<VertexProgram> last_program;
     bool gpu_programs = true, sync_programs = false;
+    // Specialised fragment functions: 0 off, 1 compiled in the background,
+    // 2 compiled before the first draw that needs one.
+    int specialise = 1;
+    std::shared_ptr<SpecialCache> special;
+    uint64_t special_draws = 0, generic_draws = 0;
     bool program_attempt = false;  // declines count as program declines
     uint64_t program_accepted = 0, program_declined = 0;
     uint64_t program_declines[DeclineCount] = {};
@@ -1583,30 +1616,16 @@ static MTLColorWriteMask surface_write_mask(uint32_t format, MTLColorWriteMask m
     return mask;
 }
 
-/* program is a generated vertex function (with its hash), or nil for the
- * fixed function that takes CPU-transformed vertices. */
-static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuState *s,
-                                           MTLPixelFormat depth,
-                                           id<MTLFunction> program = nil, uint64_t program_hash = 0)
+/* The descriptor of a draw pipeline with the given fragment function; nil if
+ * the blend state has no Metal equivalent. */
+static MTLRenderPipelineDescriptor *describe_pipeline(const Nv2aGpuState *s, MTLPixelFormat depth,
+                                                      id<MTLFunction> vertex,
+                                                      id<MTLFunction> fragment)
 {
-    bool shaded = s->use_rc || s->textured;
     uint32_t cformat = s->format & 15u;
-    NSString *key = [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u:%c%llx",
-        s->depth_test != 0, s->blend_enable != 0, s->blend_src, s->blend_dst,
-        s->blend_equation, s->color_mask, shaded, (unsigned long)depth, cformat,
-        program ? 'p' : 'f', program ? (unsigned long long)program_hash : 0ull];
-    id<MTLRenderPipelineState> cached = m->pipelines[key];
-    if (cached) return cached;
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-    desc.vertexFunction = program ? program : m->vertex;
-    // Without exact_depth the hardware writes the interpolated depth as a
-    // float; with it the shader rounds it to the guest's integer value.
-    bool write_depth = s->depth_test && m->exact_depth;
-    desc.fragmentFunction = shaded ? (write_depth ? m->shaded_depth : m->shaded)
-                                   : (write_depth ? m->color_depth : m->color);
-#ifdef MA2_METAL_TESTING
-    if (write_depth) ++m->depth_write_pipelines;
-#endif
+    desc.vertexFunction = vertex;
+    desc.fragmentFunction = fragment;
     attachment_formats(desc, depth);
     MTLRenderPipelineColorAttachmentDescriptor *attachment = desc.colorAttachments[0];
     attachment.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -1624,7 +1643,164 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
         attachment.destinationAlphaBlendFactor = da;
         attachment.rgbBlendOperation = attachment.alphaBlendOperation = op;
     }
-    return make_pipeline(m, key, desc);
+    return desc;
+}
+
+/* The words of g that steer the combiner shader, as function constants. */
+static FragmentSpec fragment_spec(const Guest &g)
+{
+    FragmentSpec f = {};
+    memcpy(f.control, g.control.value, sizeof(f.control));
+    memcpy(f.final_words, g.final_words.value, sizeof(f.final_words));
+    memcpy(f.texture_control, g.texture_control.value, sizeof(f.texture_control));
+    memcpy(f.border_mode, g.border_mode.value, sizeof(f.border_mode));
+    for (unsigned i = 0; i < 4; ++i)
+        f.texture_kind[i] = g.tex_info[i].value[2] != 0 ? 1 + (uint32_t)g.tex_info[i].value[3] : 0;
+    f.depth_clip = g.misc.value[3] != 0;
+    if (f.control[3]) {
+        unsigned stages = std::min(f.control[0] & 255u, 8u);
+        for (unsigned i = 0; i < stages; ++i) {
+            f.programs[i][0] = g.programs[i].value[0];
+            f.programs[i][1] = g.programs[i].value[1];
+            f.programs[i][2] = g.programs[i].value[2];
+            f.programs[i][3] = g.programs[i].value[3];
+        }
+    } else {
+        // Without combiners only final_words.w and stage 0 are read.
+        f.control[0] = f.control[1] = f.control[2] = 0;
+        f.final_words[0] = f.final_words[1] = 0;
+        f.texture_control[0] = 0;
+        for (unsigned i = 1; i < 4; ++i) f.texture_kind[i] = f.border_mode[i] = 0;
+    }
+    if (!f.texture_control[1]) f.final_words[2] = 0;  // alpha function unused
+    f.texture_control[2] = f.texture_control[3] = 0;
+    return f;
+}
+
+static bool same_spec(const FragmentSpec &a, const FragmentSpec &b)
+{
+    return memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+/* The specialised pipeline for spec under the generic pipeline's key, or
+ * nil while it compiles (or if it failed): the caller then draws with the
+ * generic one. */
+static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, NSString *key,
+                                                   const FragmentSpec &spec,
+                                                   const Nv2aGpuState *s, MTLPixelFormat depth,
+                                                   id<MTLFunction> vertex, bool write_depth)
+{
+    const char *text = key.UTF8String;
+    size_t length = strlen(text);
+    uint64_t hash = hash_bytes(&spec, sizeof(spec), hash_bytes(text, length, 0x6d61327370656331ull));
+    auto found = m->special->entries.find(hash);
+    if (found != m->special->entries.end()) {
+        SpecialPipeline &entry = *found->second;
+        if (entry.state.load(std::memory_order_acquire) != SpecialPipeline::Ready ||
+            !same_spec(entry.spec, spec) || entry.key != text) return nil;
+        return entry.pipeline;
+    }
+    if (m->special->entries.size() >= 4096) m->special->entries.clear();
+    std::shared_ptr<SpecialPipeline> entry = std::make_shared<SpecialPipeline>();
+    entry->spec = spec;
+    entry->key.assign(text, length);
+    m->special->entries.emplace(hash, entry);
+    MTLRenderPipelineDescriptor *desc = describe_pipeline(s, depth, vertex, nil);
+    if (!desc) {
+        entry->state.store(SpecialPipeline::Failed, std::memory_order_release);
+        return nil;
+    }
+    MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
+    [values setConstantValue:spec.control type:MTLDataTypeUInt4 atIndex:0];
+    [values setConstantValue:spec.final_words type:MTLDataTypeUInt4 atIndex:1];
+    [values setConstantValue:spec.texture_control type:MTLDataTypeUInt4 atIndex:2];
+    [values setConstantValue:spec.border_mode type:MTLDataTypeUInt4 atIndex:3];
+    [values setConstantValue:spec.texture_kind type:MTLDataTypeUInt4 atIndex:4];
+    [values setConstantValue:&spec.depth_clip type:MTLDataTypeUInt atIndex:5];
+    for (unsigned i = 0; i < 8; ++i)
+        [values setConstantValue:spec.programs[i] type:MTLDataTypeUInt4 atIndex:6 + i];
+    NSString *name = write_depth ? @"ma2_shaded_depth" : @"ma2_shaded";
+    std::shared_ptr<SpecialCache> cache = m->special;
+    auto start = std::chrono::steady_clock::now();
+    void (^done)(id<MTLRenderPipelineState>, NSError *) =
+        ^(id<MTLRenderPipelineState> result, NSError *error) {
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            cache->compile_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+            if (result) {
+                entry->pipeline = result;
+                ++cache->compiled;
+                entry->state.store(SpecialPipeline::Ready, std::memory_order_release);
+                return;
+            }
+            // The generic pipeline keeps drawing this state.
+            if (cache->failed++ < 4)
+                fprintf(stderr, "[NV2A-METAL] fragment variant failed: %s\n",
+                        error ? error.localizedDescription.UTF8String : "no function");
+            entry->state.store(SpecialPipeline::Failed, std::memory_order_release);
+        };
+    if (m->specialise == 2) {
+        NSError *error = nil;
+        id<MTLFunction> function = [m->library newFunctionWithName:name constantValues:values error:&error];
+        id<MTLRenderPipelineState> result = nil;
+        if (function) {
+            desc.fragmentFunction = function;
+            result = [m->device newRenderPipelineStateWithDescriptor:desc error:&error];
+        }
+        done(result, error);
+        return result;
+    }
+    id<MTLDevice> device = m->device;
+    [m->library newFunctionWithName:name constantValues:values
+                  completionHandler:^(id<MTLFunction> function, NSError *error) {
+        if (!function) {
+            done(nil, error);
+            return;
+        }
+        desc.fragmentFunction = function;
+        [device newRenderPipelineStateWithDescriptor:desc
+                                   completionHandler:^(id<MTLRenderPipelineState> result, NSError *failure) {
+            done(result, failure);
+        }];
+    }];
+    return nil;
+}
+
+/* program is a generated vertex function (with its hash), or nil for the
+ * fixed function that takes CPU-transformed vertices. spec, for a shaded
+ * draw, selects a specialised fragment function once one has compiled. */
+static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuState *s,
+                                           MTLPixelFormat depth,
+                                           id<MTLFunction> program = nil, uint64_t program_hash = 0,
+                                           const FragmentSpec *spec = nullptr)
+{
+    bool shaded = s->use_rc || s->textured;
+    uint32_t cformat = s->format & 15u;
+    NSString *key = [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u:%c%llx",
+        s->depth_test != 0, s->blend_enable != 0, s->blend_src, s->blend_dst,
+        s->blend_equation, s->color_mask, shaded, (unsigned long)depth, cformat,
+        program ? 'p' : 'f', program ? (unsigned long long)program_hash : 0ull];
+    id<MTLFunction> vertex = program ? program : m->vertex;
+    // Without exact_depth the hardware writes the interpolated depth as a
+    // float; with it the shader rounds it to the guest's integer value.
+    bool write_depth = s->depth_test && m->exact_depth;
+    if (shaded && spec && m->special) {
+        id<MTLRenderPipelineState> special = special_pipeline(m, key, *spec, s, depth, vertex,
+                                                              write_depth);
+        if (special) {
+            ++m->special_draws;
+            return special;
+        }
+    }
+    if (shaded) ++m->generic_draws;
+    id<MTLRenderPipelineState> cached = m->pipelines[key];
+    if (cached) return cached;
+    id<MTLFunction> fragment = shaded ? (write_depth ? m->shaded_depth : m->shaded)
+                                      : (write_depth ? m->color_depth : m->color);
+#ifdef MA2_METAL_TESTING
+    if (write_depth) ++m->depth_write_pipelines;
+#endif
+    MTLRenderPipelineDescriptor *desc = describe_pipeline(s, depth, vertex, fragment);
+    return desc ? make_pipeline(m, key, desc) : nil;
 }
 
 static id<MTLRenderPipelineState> clear_pipeline(Ma2MetalRenderer *m, bool has_color,
@@ -1786,6 +1962,14 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)m->render_passes, (unsigned long long)m->blit_passes,
             (unsigned long long)m->compute_passes, waits,
             used ? declines : " none");
+    if (m->special)
+        fprintf(stderr,
+                "[NV2A-METAL] fragment variants: draws=%llu special/%llu generic "
+                "compiled=%llu failed=%llu compile=%.1fms\n",
+                (unsigned long long)m->special_draws, (unsigned long long)m->generic_draws,
+                (unsigned long long)m->special->compiled.load(),
+                (unsigned long long)m->special->failed.load(),
+                m->special->compile_us.load() / 1000.0);
     if (!m->programs) return;
     used = 0;
     declines[0] = 0;
@@ -3080,8 +3264,11 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     bool pass_depth = m->pass_depth != nullptr;
     MTLPixelFormat depth_format = pass_depth ? m->pass_depth->texture.pixelFormat
                                              : MTLPixelFormatInvalid;
+    FragmentSpec spec = {};
+    if (shaded) spec = fragment_spec(guest);
     id<MTLRenderPipelineState> state = pipeline(m, s, depth_format,
-                                                program ? code->function : nil, program_hash);
+                                                program ? code->function : nil, program_hash,
+                                                shaded ? &spec : nullptr);
     id<MTLDepthStencilState> z_state = pass_depth ? depth_state(m, test) : nil;
     if (!state || (pass_depth && !z_state)) {
         if (!m->failed) fail(m, Failure::Pipeline, "triangle pipeline");
@@ -3564,6 +3751,10 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             m->async_reports = strcmp(mode, "sync") != 0;
         // RECOMP_METAL_VERTEX_PROGRAMS=0 keeps vertex programs on the CPU
         // interpreter; =sync compiles each one before its first draw.
+        // RECOMP_METAL_SPECIALISE=0 draws every combiner state with the generic
+        // fragment shader; =sync compiles each variant before its first draw.
+        if (const char *mode = getenv("RECOMP_METAL_SPECIALISE"))
+            m->specialise = strcmp(mode, "0") == 0 ? 0 : strcmp(mode, "sync") == 0 ? 2 : 1;
         if (const char *mode = getenv("RECOMP_METAL_VERTEX_PROGRAMS")) {
             m->gpu_programs = strcmp(mode, "0") != 0;
             m->sync_programs = strcmp(mode, "sync") == 0;
@@ -3597,6 +3788,7 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             m->library = [m->device newLibraryWithSource:source options:options error:&error];
             m->compile_options = options;
             if (m->gpu_programs) m->programs = std::make_shared<ProgramCache>();
+            if (m->specialise) m->special = std::make_shared<SpecialCache>();
             if (!m->library) {
                 fail(m, Failure::Shader, "compile", error, false);
                 ma2_metal_destroy(m);
@@ -3605,8 +3797,13 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             m->vertex = [m->library newFunctionWithName:@"ma2_vertex"];
             m->color = [m->library newFunctionWithName:@"ma2_color"];
             m->color_depth = [m->library newFunctionWithName:@"ma2_color_depth"];
-            m->shaded = [m->library newFunctionWithName:@"ma2_shaded"];
-            m->shaded_depth = [m->library newFunctionWithName:@"ma2_shaded_depth"];
+            // The generic combiner functions: every specialisation constant
+            // undefined, so they read the words from the Guest buffer.
+            MTLFunctionConstantValues *generic = [[MTLFunctionConstantValues alloc] init];
+            m->shaded = [m->library newFunctionWithName:@"ma2_shaded" constantValues:generic
+                                                  error:&error];
+            m->shaded_depth = [m->library newFunctionWithName:@"ma2_shaded_depth"
+                                               constantValues:generic error:&error];
             m->clear_vertex = [m->library newFunctionWithName:@"ma2_clear_vertex"];
             m->clear_color = [m->library newFunctionWithName:@"ma2_clear_color"];
             m->clear_depth = [m->library newFunctionWithName:@"ma2_clear_depth"];
@@ -3869,6 +4066,16 @@ extern "C" uint64_t ma2_metal_test_fetch_draws(const Ma2MetalRenderer *m)
 extern "C" void ma2_metal_test_sync_programs(Ma2MetalRenderer *m, int sync)
 {
     if (m) m->sync_programs = sync != 0;
+}
+
+extern "C" uint64_t ma2_metal_test_special_draws(const Ma2MetalRenderer *m)
+{
+    return m ? m->special_draws : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_generic_draws(const Ma2MetalRenderer *m)
+{
+    return m ? m->generic_draws : 0;
 }
 
 extern "C" void *ma2_metal_test_layer(Ma2MetalRenderer *m, unsigned width, unsigned height)

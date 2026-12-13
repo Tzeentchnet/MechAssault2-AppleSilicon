@@ -99,6 +99,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     add_test(NAME metal_backend_depth_readback_failure COMMAND metal_backend_test depth-readback-failure)
     add_test(NAME metal_backend_clean_shutdown COMMAND metal_backend_test clean-shutdown)
     add_test(NAME metal_backend_textures COMMAND metal_backend_test textures)
+    add_test(NAME metal_backend_textures_generic COMMAND metal_backend_test textures-generic)
     add_test(NAME metal_backend_vertex_programs COMMAND metal_backend_test vertex-programs)
     add_test(NAME metal_backend_textured_failure COMMAND metal_backend_test textured-failure)
     add_test(NAME metal_backend_async COMMAND metal_backend_test async)
@@ -109,7 +110,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     add_test(NAME metal_backend_swizzled_then_linear COMMAND metal_backend_test swizzled-then-linear)
     set_tests_properties(metal_backend metal_backend_interop_failure
         metal_backend_color_failure metal_backend_depth_readback_failure metal_backend_clean_shutdown
-        metal_backend_textures metal_backend_vertex_programs metal_backend_textured_failure
+        metal_backend_textures metal_backend_textures_generic metal_backend_vertex_programs metal_backend_textured_failure
         metal_backend_async metal_backend_hardware_depth metal_backend_alias_clear metal_backend_alias_draw
         metal_backend_linear_then_swizzled metal_backend_swizzled_then_linear PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 90)

@@ -2541,6 +2541,10 @@ int main(int argc, char **argv)
     // hardware-depth covers the default.
     bool hardware_depth = argc == 2 && std::strcmp(argv[1], "hardware-depth") == 0;
     setenv("RECOMP_METAL_DEPTH", hardware_depth ? "hardware" : "exact", hardware_depth);
+    // Every shaded draw uses its specialised fragment function, compiled
+    // before the draw; textures-generic runs the same checks without them.
+    bool generic = argc == 2 && std::strcmp(argv[1], "textures-generic") == 0;
+    setenv("RECOMP_METAL_SPECIALISE", generic ? "0" : "sync", generic);
     Ma2MetalRenderer *renderer = ma2_metal_create(-1, errors[1]);
     close(errors[1]);
     if (!renderer) { close(errors[0]); return 1; }
@@ -2565,7 +2569,7 @@ int main(int argc, char **argv)
         expect_failure = false;
         ok = clear_tests() && !nv2a_dispatch_failed();
     }
-    else if (argc == 2 && std::strcmp(argv[1], "textures") == 0) {
+    else if (argc == 2 && (std::strcmp(argv[1], "textures") == 0 || generic)) {
         expect_failure = false;
         ok = texture_tests(renderer) && texture_stage_tests(renderer) &&
              texture_combiner_tests(renderer) && texture_sampler_tests(renderer) &&
@@ -2574,6 +2578,14 @@ int main(int argc, char **argv)
              render_to_texture_tests(renderer) && alias_tests(renderer) &&
              swizzled_target_tests(renderer) &&
              !nv2a_dispatch_failed();
+        // The checks above ran on the path this mode selects, and only on it.
+        uint64_t special = ma2_metal_test_special_draws(renderer);
+        uint64_t generic_draws = ma2_metal_test_generic_draws(renderer);
+        if (generic ? special != 0 || generic_draws == 0 : special == 0 || generic_draws != 0) {
+            std::fprintf(stderr, "FAIL fragment variants: %llu special, %llu generic\n",
+                         (unsigned long long)special, (unsigned long long)generic_draws);
+            ok = false;
+        }
     }
     else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
         expect_failure = false;

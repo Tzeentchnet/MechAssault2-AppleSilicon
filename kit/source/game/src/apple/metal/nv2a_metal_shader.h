@@ -88,6 +88,60 @@ struct Guest {
     uint4 borderMode;
 };
 
+// Specialisation: a pipeline may define these function constants from the
+// draw's Guest words. Every branch and register index that depends on them
+// then folds at compile time, so the combiner's register file stays in
+// registers. Without them (the generic shader, used while a variant
+// compiles) the same code reads the words from the Guest buffer.
+constant uint4 kControl [[function_constant(0)]];
+constant uint4 kFinalWords [[function_constant(1)]];
+constant uint4 kTextureControl [[function_constant(2)]];
+constant uint4 kBorderMode [[function_constant(3)]];
+// Per stage: 0 unsampled, 1 2D, 2 cube, 3 volume.
+constant uint4 kTextureKind [[function_constant(4)]];
+constant uint kDepthClip [[function_constant(5)]];
+constant uint4 kProgram0 [[function_constant(6)]];
+constant uint4 kProgram1 [[function_constant(7)]];
+constant uint4 kProgram2 [[function_constant(8)]];
+constant uint4 kProgram3 [[function_constant(9)]];
+constant uint4 kProgram4 [[function_constant(10)]];
+constant uint4 kProgram5 [[function_constant(11)]];
+constant uint4 kProgram6 [[function_constant(12)]];
+constant uint4 kProgram7 [[function_constant(13)]];
+// Each constant is tested on its own: Metal requires a value for any
+// constant used without its own is_function_constant_defined check.
+#define MA2_SPEC(name, fallback) (is_function_constant_defined(name) ? name : (fallback))
+
+uint4 guest_control(constant Guest &g) { return MA2_SPEC(kControl, g.control); }
+uint4 guest_final_words(constant Guest &g) { return MA2_SPEC(kFinalWords, g.finalWords); }
+uint4 guest_texture_control(constant Guest &g)
+{
+    return MA2_SPEC(kTextureControl, g.textureControl);
+}
+uint guest_border_mode(uint stage, constant Guest &g)
+{
+    return is_function_constant_defined(kBorderMode) ? kBorderMode[stage] : g.borderMode[stage];
+}
+uint guest_texture_kind(uint stage, constant Guest &g)
+{
+    if (is_function_constant_defined(kTextureKind)) return kTextureKind[stage];
+    return g.texInfo[stage].z != 0 ? 1 + uint(g.texInfo[stage].w) : 0;
+}
+bool guest_depth_clip(constant Guest &g) { return MA2_SPEC(kDepthClip, uint(g.misc.w != 0)) != 0; }
+uint4 guest_program(uint stage, constant Guest &g)
+{
+    switch (stage) {
+    case 0: return MA2_SPEC(kProgram0, g.programs[0]);
+    case 1: return MA2_SPEC(kProgram1, g.programs[1]);
+    case 2: return MA2_SPEC(kProgram2, g.programs[2]);
+    case 3: return MA2_SPEC(kProgram3, g.programs[3]);
+    case 4: return MA2_SPEC(kProgram4, g.programs[4]);
+    case 5: return MA2_SPEC(kProgram5, g.programs[5]);
+    case 6: return MA2_SPEC(kProgram6, g.programs[6]);
+    default: return MA2_SPEC(kProgram7, g.programs[7]);
+    }
+}
+
 // Mirrors the 2D texture-stage and combiner path in nv2a_gpu_shader.h.
 // A stage holding a guest cube map binds it at texture(4 + stage) and sets
 // texInfo.w to 1; a guest volume binds at texture(8 + stage) with texInfo.w 2;
@@ -123,15 +177,16 @@ float2 cube_as_2d(float3 c)
 float4 texture_sample(uint stage, float3 c, bool cube, constant Guest &g,
                       MA2_TEXTURE_PARAMS)
 {
-    if (!g.texInfo[stage].z) return 1.0f;
-    if (g.texInfo[stage].w == 2) {
+    uint kind = guest_texture_kind(stage, g);
+    if (!kind) return 1.0f;
+    if (kind == 3) {
         // Swizzled or compressed volumes only: coordinates are normalised.
         if (stage == 0) return vol0.sample(smp0, c, bias(g.textureBias[0]));
         if (stage == 1) return vol1.sample(smp1, c, bias(g.textureBias[1]));
         if (stage == 2) return vol2.sample(smp2, c, bias(g.textureBias[2]));
         return vol3.sample(smp3, c, bias(g.textureBias[3]));
     }
-    if (cube && g.texInfo[stage].w != 0) {
+    if (cube && kind == 2) {
         float3 d = all(c == 0.0f) ? float3(1, 0, 0) : c;
         if (stage == 0) return cube0.sample(smp0, d, bias(g.textureBias[0]));
         if (stage == 1) return cube1.sample(smp1, d, bias(g.textureBias[1]));
@@ -145,7 +200,7 @@ float4 texture_sample(uint stage, float3 c, bool cube, constant Guest &g,
     else if (stage == 1) { color = tex1.sample(smp1, uv, bias(g.textureBias[1])); size = float2(tex1.get_width(), tex1.get_height()); }
     else if (stage == 2) { color = tex2.sample(smp2, uv, bias(g.textureBias[2])); size = float2(tex2.get_width(), tex2.get_height()); }
     else { color = tex3.sample(smp3, uv, bias(g.textureBias[3])); size = float2(tex3.get_width(), tex3.get_height()); }
-    uint mode = g.borderMode[stage];
+    uint mode = guest_border_mode(stage, g);
     if (!mode) return color;
     // The sampler's border is transparent black, so color holds only the
     // texels inside the texture; the border colour takes the remaining
@@ -191,12 +246,12 @@ float3 dot_map(float4 c, uint mode)
 
 uint stage_input(uint stage, constant Guest &g)
 {
-    return stage < 2 ? 0 : min((g.textureControl.x >> (stage == 2 ? 16 : 20)) & 15, stage - 1);
+    return stage < 2 ? 0 : min((guest_texture_control(g).x >> (stage == 2 ? 16 : 20)) & 15, stage - 1);
 }
 
 uint stage_dot_map(uint stage, constant Guest &g)
 {
-    return stage ? (g.textureControl.x >> ((stage - 1) * 4)) & 15 : 0;
+    return stage ? (guest_texture_control(g).x >> ((stage - 1) * 4)) & 15 : 0;
 }
 
 float4 sample_stage(uint stage, thread float4 *coords, thread float4 *prior,
@@ -207,7 +262,7 @@ float4 sample_stage(uint stage, thread float4 *coords, thread float4 *prior,
     if (mode == 4) return saturate(c);
     if (mode == 5) {
         for (uint j = 0; j < 4; ++j) {
-            bool ge = ((g.control.z >> (stage * 4 + j)) & 1) != 0;
+            bool ge = ((guest_control(g).z >> (stage * 4 + j)) & 1) != 0;
             if (ge ? c[j] >= 0 : c[j] < 0) discard_fragment();
         }
         return 0.0f;
@@ -283,25 +338,27 @@ float3 output_rgb(float3 x, uint mapping)
 bool alpha_pass(float a, constant Guest &g)
 {
     float r = g.misc.x;
-    if (g.finalWords.z == 0x200) return false;
-    if (g.finalWords.z == 0x201) return a < r;
-    if (g.finalWords.z == 0x202) return a == r;
-    if (g.finalWords.z == 0x203) return a <= r;
-    if (g.finalWords.z == 0x204) return a > r;
-    if (g.finalWords.z == 0x205) return a != r;
-    if (g.finalWords.z == 0x206) return a >= r;
+    uint func = guest_final_words(g).z;
+    if (func == 0x200) return false;
+    if (func == 0x201) return a < r;
+    if (func == 0x202) return a == r;
+    if (func == 0x203) return a <= r;
+    if (func == 0x204) return a > r;
+    if (func == 0x205) return a != r;
+    if (func == 0x206) return a >= r;
     return true;
 }
 
 float4 pixel_color(Varying p, constant Guest &g, MA2_TEXTURE_PARAMS)
 {
     float4 result;
-    if (!g.control.w) {
-        result = g.finalWords.w
+    uint4 control = guest_control(g), final_words = guest_final_words(g);
+    if (!control.w) {
+        result = final_words.w
             ? texture_sample(0, p.tex0.xyz / (p.tex0.w != 0 ? p.tex0.w : 1),
                              false, g, MA2_TEXTURE_ARGS)
             : p.color;
-        if (g.finalWords.w == 2) result *= p.color;
+        if (final_words.w == 2) result *= p.color;
     } else {
         float4 r[16];
         for (uint j = 0; j < 16; ++j) r[j] = 0.0f;
@@ -310,16 +367,20 @@ float4 pixel_color(Varying p, constant Guest &g, MA2_TEXTURE_PARAMS)
         float4 coords[4] = {p.tex0, p.tex1, p.tex2, p.tex3};
         float4 prior[4] = {float4(0), float4(0), float4(0), float4(0)};
         float4 dots = 0.0f;
+        #pragma clang loop unroll(full)
         for (uint stage = 0; stage < 4; ++stage) {
             prior[stage] = sample_stage(stage, coords, prior, dots,
-                (g.control.y >> (stage * 5)) & 31, g, MA2_TEXTURE_ARGS);
+                (control.y >> (stage * 5)) & 31, g, MA2_TEXTURE_ARGS);
             r[8 + stage] = prior[stage];
         }
-        r[12].a = (g.control.y & 31) ? r[8].a : 1;
-        uint flags = g.control.x >> 8;
-        for (uint stage = 0; stage < min(g.control.x & 255, 8u); ++stage) {
-            uint icw = g.programs[stage].x, aicw = g.programs[stage].y;
-            uint ocw = g.programs[stage].z, aocw = g.programs[stage].w;
+        r[12].a = (control.y & 31) ? r[8].a : 1;
+        uint flags = control.x >> 8;
+        // Unrolled only when specialised: the trip count is then a constant.
+        #pragma clang loop unroll(full)
+        for (uint stage = 0; stage < min(control.x & 255, 8u); ++stage) {
+            uint4 program = guest_program(stage, g);
+            uint icw = program.x, aicw = program.y;
+            uint ocw = program.z, aocw = program.w;
             uint fl = ocw >> 12, afl = aocw >> 12;
             r[1] = g.factor0[(flags & 16) ? stage : 0];
             r[2] = g.factor1[(flags & 256) ? stage : 0];
@@ -345,7 +406,7 @@ float4 pixel_color(Varying p, constant Guest &g, MA2_TEXTURE_PARAMS)
             if ((aocw >> 8) & 15) r[(aocw >> 8) & 15].a = ams;
             r[0] = 0.0f;
         }
-        uint f0 = g.finalWords.x, f1 = g.finalWords.y;
+        uint f0 = final_words.x, f1 = final_words.y;
         if (f0 || f1) {
             r[1] = g.finalC0; r[2] = g.finalC1;
             float3 a = (f1 & 64) ? 1 - r[5].rgb : r[5].rgb;
@@ -360,14 +421,14 @@ float4 pixel_color(Varying p, constant Guest &g, MA2_TEXTURE_PARAMS)
     result = saturate(result);
     // Keep comparisons at float precision across fragment discard.
     thread volatile float exact_alpha = result.a;
-    if (g.textureControl.y && !alpha_pass(exact_alpha, g)) discard_fragment();
+    if (guest_texture_control(g).y && !alpha_pass(exact_alpha, g)) discard_fragment();
     return result;
 }
 
 fragment float4 ma2_shaded(Varying in [[stage_in]], constant Guest &g [[buffer(1)]],
                            MA2_TEXTURE_BINDINGS)
 {
-    if (g.misc.w && (in.position.z < g.misc.y || in.position.z > g.misc.z))
+    if (guest_depth_clip(g) && (in.position.z < g.misc.y || in.position.z > g.misc.z))
         discard_fragment();
     return pixel_color(in, g, MA2_TEXTURE_ARGS);
 }
@@ -377,7 +438,7 @@ fragment DepthOutput ma2_shaded_depth(Varying in [[stage_in]],
                                       constant Guest &g [[buffer(1)]], MA2_TEXTURE_BINDINGS)
 {
     DepthOutput out;
-    if (g.misc.w && (in.position.z < g.misc.y || in.position.z > g.misc.z))
+    if (guest_depth_clip(g) && (in.position.z < g.misc.y || in.position.z > g.misc.z))
         discard_fragment();
     out.color = pixel_color(in, g, MA2_TEXTURE_ARGS);
     out.depth = round(clamp(in.position.z, 0.0, 1.0) * viewport.depth_max)

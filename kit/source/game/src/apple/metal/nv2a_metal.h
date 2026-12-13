@@ -60,6 +60,9 @@ uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *);
 /* Of those, batches whose attributes the GPU decoded from guest arrays. */
 uint64_t ma2_metal_test_fetch_draws(const Ma2MetalRenderer *);
 void ma2_metal_test_sync_programs(Ma2MetalRenderer *, int sync);
+/* Shaded draws with a specialised fragment function, and with the generic one. */
+uint64_t ma2_metal_test_special_draws(const Ma2MetalRenderer *);
+uint64_t ma2_metal_test_generic_draws(const Ma2MetalRenderer *);
 /* An offscreen CAMetalLayer on the renderer's device, kept by the renderer. */
 void *ma2_metal_test_layer(Ma2MetalRenderer *, unsigned width, unsigned height);
 /* Frames copied for host presentation, and frames drawn into a layer. */
