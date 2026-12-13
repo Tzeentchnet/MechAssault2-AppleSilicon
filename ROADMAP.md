@@ -59,6 +59,13 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   window's `CAMetalLayer` without a write-back. The waits left are the
   frames-in-flight cap (`waits: frames=…`): the CPU now runs more than two
   frames ahead of the GPU, so GPU time is the next thing to measure.
+- The GPU is the limit (2026-12-13). The perf line now carries `flips=` and
+  `gpu-busy=` (command buffer GPU time, overlaps counted once). First
+  mission: 121.1 FPS median, 8.1 ms GPU per frame of an 8.26 ms frame, so
+  the GPU is ~98% busy at 640x480; 3 command buffers, ~408 draws and ~38
+  surface-copy blits a frame. CPU-side savings (triangle decomposition) no
+  longer raise FPS; GPU cost per frame does, and it scales with resolution
+  for 1920x1080.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
