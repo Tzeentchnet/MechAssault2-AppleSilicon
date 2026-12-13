@@ -2097,13 +2097,14 @@ static float fog_factor(const Nv2aGpuState *s, float d)
     return std::max(-FLT_MAX, std::min(FLT_MAX, f));
 }
 
-static void add_triangle(std::vector<Vertex> &out, const Nv2aVshOutput *vertices,
-                         uint32_t a, uint32_t b, uint32_t c, uint32_t flat,
+/* Appends vertices[indices[0..n)]; the legacy flat colour comes from flat. */
+static void add_vertices(std::vector<Vertex> &out, const Nv2aVshOutput *vertices,
+                         const uint32_t *indices, unsigned n, uint32_t flat,
                          const Nv2aGpuState *s, uint32_t tex_coords)
 {
     bool legacy = s->legacy && !s->use_rc, use_rc = s->use_rc != 0;
-    const uint32_t indices[] = {a, b, c};
-    for (uint32_t index : indices) {
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t index = indices[i];
         Vertex v = {};
         memcpy(v.position, vertices[index].pos, sizeof(v.position));
         memcpy(v.color, vertices[legacy ? flat : index].d0, sizeof(v.color));
@@ -2150,12 +2151,28 @@ static void decompose(uint32_t primitive, uint32_t count, F &&tri)
     }
 }
 
-static bool triangles(std::vector<Vertex> &out, const Nv2aVshOutput *v,
-                      uint32_t count, uint32_t primitive, const Nv2aGpuState *s,
-                      Decline &reason)
+/* NV2A primitives 2..4 (lines, line loop, line strip) as segments (a, b),
+ * the line list the D3D11 backend draws: a loop closes on its first vertex. */
+static bool is_line(uint32_t primitive) { return primitive >= 2 && primitive <= 4; }
+
+template <typename F>
+static void segments(uint32_t primitive, uint32_t count, F &&line)
+{
+    if (primitive == 2) {
+        for (uint32_t i = 0; i + 1 < count; i += 2) line(i, i + 1);
+        return;
+    }
+    for (uint32_t i = 0; i + 1 < count; ++i) line(i, i + 1);
+    if (primitive == 3 && count > 1) line(count - 1, 0);
+}
+
+/* Lines or triangles as a list of vertices, two or three per primitive. */
+static bool assemble(std::vector<Vertex> &out, const Nv2aVshOutput *v,
+                     uint32_t count, uint32_t primitive, const Nv2aGpuState *s,
+                     Decline &reason)
 {
     reason = DeclinePrimitive;
-    if (primitive < 5 || primitive > 10) return false;
+    if (primitive < 2 || primitive > 10) return false;
     reason = DeclineVertexCount;
     if (count > kMaxVertices || (count && !v)) return false;
     reason = DeclineNonFinite;
@@ -2203,9 +2220,18 @@ static bool triangles(std::vector<Vertex> &out, const Nv2aVshOutput *v,
     }
     out.reserve((size_t)count * 3);
     // Keep the old legacy color path flat; register combiners interpolate it.
+    // A line takes its flat colour from its first vertex.
+    if (is_line(primitive)) {
+        segments(primitive, count, [&](uint32_t a, uint32_t b) {
+            const uint32_t line[] = {a, b};
+            if (!culled[a] && !culled[b]) add_vertices(out, v, line, 2, a, s, tex_coords);
+        });
+        return true;
+    }
     decompose(primitive, count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t flat) {
+        const uint32_t triangle[] = {a, b, c};
         if (!culled[a] && !culled[b] && !culled[c])
-            add_triangle(out, v, a, b, c, flat, s, tex_coords);
+            add_vertices(out, v, triangle, 3, flat, s, tex_coords);
     });
     return true;
 }
@@ -2504,7 +2530,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         // The flat legacy colour comes from a provoking vertex the GPU
         // cannot select per NV2A primitive.
         if (s->legacy && !s->use_rc) return decline(m, DeclineProgramFlat);
-        if (primitive < 5 || primitive > 10) return decline(m, DeclinePrimitive);
+        if (primitive < 2 || primitive > 10) return decline(m, DeclinePrimitive);
         code = vertex_program(m, program->program, program_hash);
         int state = code->state.load(std::memory_order_acquire);
         if (state == VertexProgram::Pending) return decline(m, DeclineProgramPending);
@@ -2518,11 +2544,17 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         const uint32_t *source = program->indices;
         uint32_t limit = program->attrs ? UINT32_MAX : program->vertex_count;
         bool in_range = true;
-        decompose(primitive, program->index_count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t) {
-            uint32_t ia = source ? source[a] : a, ib = source ? source[b] : b, ic = source ? source[c] : c;
-            in_range = in_range && ia < limit && ib < limit && ic < limit;
-            indices.push_back(ia); indices.push_back(ib); indices.push_back(ic);
-        });
+        auto add = [&](uint32_t i) {
+            uint32_t index = source ? source[i] : i;
+            in_range = in_range && index < limit;
+            indices.push_back(index);
+        };
+        if (is_line(primitive))
+            segments(primitive, program->index_count, [&](uint32_t a, uint32_t b) { add(a); add(b); });
+        else
+            decompose(primitive, program->index_count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t) {
+                add(a); add(b); add(c);
+            });
         if (!in_range) return decline(m, DeclineVertexCount);
         if (program->attrs) {
             if (!indices.empty() && !plan_fetch(*program, code->inputs, indices, fetch, reason))
@@ -2546,7 +2578,7 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             }
         } else if (s->textured) tex_coords = 1;
         uniforms.flags = {{program->fog_enable, program->fog_mode, s->use_rc ? 1u : 0u, tex_coords}};
-    } else if (!triangles(vertices, v, count, primitive, s, reason))
+    } else if (!assemble(vertices, v, count, primitive, s, reason))
         return decline_draw(m, reason, s, v, count, primitive);
     Guest guest = {};
     TextureUpload uploads[4];
@@ -2557,8 +2589,10 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
             return decline(m, reason);
         }
     }
+    // Culling never removes a line, as in the D3D11 backend.
+    bool lines = is_line(primitive);
     if ((program ? indices.empty() : vertices.empty()) ||
-        (s->cull_enable && s->cull_face == 0x408)) return 1;
+        (!lines && s->cull_enable && s->cull_face == 0x408)) return 1;
 
     // Texture resolution can write resident surfaces back, so do it first.
     TextureResources resources;
@@ -2650,12 +2684,13 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
                              blue:(c & 255) / 255.0f
                             alpha:(c >> 24) / 255.0f];
     }
+    MTLPrimitiveType type = lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (program)
-        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.size()
+        [encoder drawIndexedPrimitives:type indexCount:indices.size()
                              indexType:MTLIndexTypeUInt32 indexBuffer:index_buffer
                      indexBufferOffset:index_offset];
     else
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices.size()];
+        [encoder drawPrimitives:type vertexStart:0 vertexCount:vertices.size()];
     if (s->color_mask & (cformat == kColorG8B8 ? 0x00000101u : 0x01010101u)) {
         target->dirty.add(g.x, g.y, g.w, g.h);
         ++target->version;

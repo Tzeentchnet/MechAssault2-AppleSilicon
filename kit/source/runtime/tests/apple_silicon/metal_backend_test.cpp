@@ -372,6 +372,78 @@ static bool draw_tests()
     return true;
 }
 
+/* Lines, line loops and line strips are drawn as the D3D11 backend draws
+ * them: one-pixel segments, a loop closed on its first vertex, never culled.
+ * The CPU rasterizer draws no lines, so every lit pixel is GPU work. */
+static bool line_tests(Ma2MetalRenderer *renderer)
+{
+    Nv2aGpuState s = state();
+    s.pitch = 80; s.clip_x = 2; s.clip_y = 1; s.clip_w = 12; s.clip_h = 10;
+    auto lines = [&](uint32_t primitive, std::initializer_list<std::pair<float, float>> xy,
+                     float r, float g, float b) {
+        Nv2aVshOutput v[8] = {};
+        uint32_t n = 0;
+        for (auto [x, y] : xy) {
+            v[n].pos[0] = x; v[n].pos[1] = y; v[n].pos[3] = 1;
+            v[n].d0[0] = r; v[n].d0[1] = g; v[n].d0[2] = b; v[n].d0[3] = 1;
+            ++n;
+        }
+        return nv2a_dispatch_draw(&s, v, n, primitive, nullptr);
+    };
+    const uint32_t black = 0xff000000u, green = 0xff00ff00u;
+    uint64_t before = submitted(renderer);
+
+    // Strip: a horizontal run along row 3 and a vertical run down column 10.
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, black, 0));
+    CHECK(lines(4, {{3.5f, 3.5f}, {10.5f, 3.5f}, {10.5f, 9.5f}}, 0, 1, 0));
+    for (unsigned x = 4; x < 10; ++x) CHECK(read32(COLOR, 80, x, 3) == green);
+    for (unsigned y = 4; y < 9; ++y) CHECK(read32(COLOR, 80, 10, y) == green);
+    CHECK(read32(COLOR, 80, 6, 2) == black && read32(COLOR, 80, 6, 4) == black);
+    CHECK(read32(COLOR, 80, 9, 6) == black && read32(COLOR, 80, 11, 6) == black);
+
+    // List: two separate segments, no diagonal between them.
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, black, 0));
+    CHECK(lines(2, {{3.5f, 2.5f}, {10.5f, 2.5f}, {3.5f, 6.5f}, {10.5f, 6.5f}}, 0, 1, 0));
+    CHECK(read32(COLOR, 80, 6, 2) == green && read32(COLOR, 80, 6, 6) == green);
+    for (unsigned y = 3; y < 6; ++y)
+        for (unsigned x = 2; x < 14; ++x) CHECK(read32(COLOR, 80, x, y) == black);
+
+    // Loop: the closing edge runs back up column 3; a strip leaves it open.
+    for (uint32_t primitive : {3u, 4u}) {
+        CHECK(nv2a_dispatch_clear(&s, 0xf0, black, 0));
+        CHECK(lines(primitive, {{3.5f, 2.5f}, {10.5f, 2.5f}, {3.5f, 8.5f}}, 0, 1, 0));
+        CHECK(read32(COLOR, 80, 3, 5) == (primitive == 3 ? green : black));
+        CHECK(read32(COLOR, 80, 7, 5) == green);
+    }
+
+    // Culling front and back faces removes triangles, never lines.
+    s.cull_enable = 1; s.cull_face = 0x408;
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, black, 0));
+    CHECK(lines(4, {{3.5f, 3.5f}, {10.5f, 3.5f}}, 0, 1, 0));
+    CHECK(read32(COLOR, 80, 6, 3) == green);
+    s.cull_enable = 0;
+
+    // Blended, as the game draws them: src alpha over the target.
+    s.blend_enable = 1; s.blend_src = 0x302; s.blend_dst = 0x303; s.blend_equation = 0x8006;
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, black, 0));
+    Nv2aVshOutput half[2] = {};
+    for (unsigned i = 0; i < 2; ++i) {
+        half[i].pos[0] = i ? 10.5f : 3.5f; half[i].pos[1] = 3.5f; half[i].pos[3] = 1;
+        half[i].d0[1] = 1; half[i].d0[3] = 0.5f;
+    }
+    CHECK(nv2a_dispatch_draw(&s, half, 2, 4, nullptr));
+    CHECK(std::abs((int)((read32(COLOR, 80, 6, 3) >> 8) & 255) - 128) <= 1);
+    s.blend_enable = 0;
+
+    // Too few vertices for a segment: handled, nothing drawn.
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, black, 0));
+    CHECK(lines(4, {{3.5f, 3.5f}}, 0, 1, 0));
+    CHECK(read32(COLOR, 80, 3, 3) == black);
+    CHECK(submitted(renderer) > before);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
 static unsigned fixture_texel_calls[5];
 
 static int fixture_texel(const Nv2aGpuTexture *texture, uint32_t face,
@@ -1393,7 +1465,7 @@ static bool unsupported_tests(Ma2MetalRenderer *renderer)
     CHECK(!nv2a_dispatch_draw(&bad, v, 3, 5, nullptr));
     bad.clip_min = 0; bad.clip_max = 16777216.0f;
     CHECK(!nv2a_dispatch_draw(&bad, v, 3, 5, nullptr));
-    CHECK(!nv2a_dispatch_draw(&s, v, 3, 2, nullptr));
+    CHECK(!nv2a_dispatch_draw(&s, v, 3, 1, nullptr));  // points
     v[0].pos[0] = std::numeric_limits<float>::quiet_NaN();
     v[0].d0[0] = std::numeric_limits<float>::infinity();
     CHECK(!nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
@@ -1823,6 +1895,32 @@ static bool vertex_program_tests(Ma2MetalRenderer *renderer)
     CHECK(accepted);
     ma2_metal_test_sync_programs(renderer, 1);
     CHECK(program_parity(renderer, "async", fresh));
+
+    /* A line strip around the four inputs, through the GPU program and
+     * through the interpreter's transformed vertices: the same pixels. */
+    Nv2aVshProgram plain = make_program({mac_op(1, TV(3), TR(0), TR(0))});
+    const uint32_t outline[5] = {0, 1, 3, 2, 0};
+    std::memset(memory(OTHER, kProgramPitch * kProgramHeight), 0, kProgramPitch * kProgramHeight);
+    uint64_t draws = ma2_metal_test_program_draws(renderer);
+    CHECK(nv2a_dispatch_draw_program_indexed(&s, raw, 4, outline, 5, 4, nullptr, &plain,
+                                             constants, 0, 0, fog));
+    CHECK(ma2_metal_test_program_draws(renderer) == draws + 1);
+    std::vector<uint32_t> on_gpu = program_pixels();
+    Nv2aVshOutput out[5];
+    for (unsigned i = 0; i < 5; ++i)
+        CHECK(nv2a_vsh_evaluate(&plain, constants, raw[outline[i]].attributes, &out[i]));
+    std::memset(memory(OTHER, kProgramPitch * kProgramHeight), 0, kProgramPitch * kProgramHeight);
+    CHECK(nv2a_dispatch_draw(&s, out, 5, 4, nullptr));
+    std::vector<uint32_t> on_cpu = program_pixels();
+    unsigned covered = 0, worst = 0;
+    for (size_t i = 0; i < on_gpu.size(); ++i) {
+        covered += on_cpu[i] != 0;
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            int a = (int)((on_gpu[i] >> shift) & 255), b = (int)((on_cpu[i] >> shift) & 255);
+            worst = std::max(worst, (unsigned)std::abs(a - b));
+        }
+    }
+    CHECK(covered >= 150 && covered < 300 && worst <= 1);
     CHECK(!nv2a_dispatch_failed());
     return true;
 }
@@ -2233,7 +2331,7 @@ int main(int argc, char **argv)
         ok = mixed_depth_test(renderer, errors[0], true);
     else
         ok = clear_tests() && stencil_tests() && draw_tests() && g8b8_tests(renderer) &&
-             unsupported_tests(renderer) &&
+             unsupported_tests(renderer) && line_tests(renderer) &&
              executor_tests(renderer) && presenter_test() && failure_test(renderer, backend, errors[0]);
     if (!xbox_MemoryLayoutShutdownChecked()) ok = false;
     if (!nv2a_backend_register(nullptr)) ok = false;
