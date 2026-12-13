@@ -51,6 +51,8 @@ void ma2_metal_test_fail_next_submission(Ma2MetalRenderer *);
 void ma2_metal_test_fail_next_depth_readback(Ma2MetalRenderer *);
 uint64_t ma2_metal_test_submission_count(const Ma2MetalRenderer *);
 uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *);
+/* Pipelines built with a fragment function that writes depth. */
+uint64_t ma2_metal_test_depth_write_pipelines(const Ma2MetalRenderer *);
 /* Times the CPU waited for the GPU. */
 uint64_t ma2_metal_test_wait_count(const Ma2MetalRenderer *);
 /* Vertex-program batches drawn by the GPU; compile mode for new programs. */

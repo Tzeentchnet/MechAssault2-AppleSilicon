@@ -464,6 +464,10 @@ struct Ma2MetalRenderer {
     std::vector<VisibilitySlot> visibility_pending;
     uint64_t visibility_resolved = 0;
     bool async_reports = true;
+    // Round fragment depth to the guest's integer precision in the shader.
+    // Off by default: a fragment function that writes depth disables early
+    // depth testing and hidden-surface removal on Apple GPUs.
+    bool exact_depth = false;
     uint64_t reports_async = 0;
 
     std::shared_ptr<Presenter> presenter;
@@ -507,6 +511,7 @@ struct Ma2MetalRenderer {
     bool fail_next_submission = false;
     bool fail_next_depth_readback = false;
     uint64_t command_buffers = 0;
+    uint64_t depth_write_pipelines = 0;
     __strong CAMetalLayer *test_layer = nil;
 #endif
 };
@@ -1594,8 +1599,14 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
     if (cached) return cached;
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
     desc.vertexFunction = program ? program : m->vertex;
-    desc.fragmentFunction = shaded ? (s->depth_test ? m->shaded_depth : m->shaded)
-                                   : (s->depth_test ? m->color_depth : m->color);
+    // Without exact_depth the hardware writes the interpolated depth as a
+    // float; with it the shader rounds it to the guest's integer value.
+    bool write_depth = s->depth_test && m->exact_depth;
+    desc.fragmentFunction = shaded ? (write_depth ? m->shaded_depth : m->shaded)
+                                   : (write_depth ? m->color_depth : m->color);
+#ifdef MA2_METAL_TESTING
+    if (write_depth) ++m->depth_write_pipelines;
+#endif
     attachment_formats(desc, depth);
     MTLRenderPipelineColorAttachmentDescriptor *attachment = desc.colorAttachments[0];
     attachment.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -3544,6 +3555,11 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
         m->perf = getenv("RECOMP_PERF") != nullptr;
         m->completions = std::make_shared<Completions>();
         // RECOMP_METAL_VISIBILITY=sync answers GET_REPORT after a full wait.
+        // RECOMP_METAL_DEPTH=exact rounds every fragment's depth to the guest
+        // format's integer step, as NV2A stores it, at the cost of early
+        // depth testing.
+        if (const char *mode = getenv("RECOMP_METAL_DEPTH"))
+            m->exact_depth = strcmp(mode, "exact") == 0;
         if (const char *mode = getenv("RECOMP_METAL_VISIBILITY"))
             m->async_reports = strcmp(mode, "sync") != 0;
         // RECOMP_METAL_VERTEX_PROGRAMS=0 keeps vertex programs on the CPU
@@ -3833,6 +3849,11 @@ extern "C" uint64_t ma2_metal_test_wait_count(const Ma2MetalRenderer *m)
 extern "C" uint64_t ma2_metal_test_command_count(const Ma2MetalRenderer *m)
 {
     return m ? m->command_buffers : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_depth_write_pipelines(const Ma2MetalRenderer *m)
+{
+    return m ? m->depth_write_pipelines : 0;
 }
 
 extern "C" uint64_t ma2_metal_test_program_draws(const Ma2MetalRenderer *m)

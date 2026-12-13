@@ -186,6 +186,47 @@ static bool stencil_tests()
     return true;
 }
 
+/* The default depth path: the hardware writes interpolated depth, no
+ * fragment function writes it, and depth testing and write-back still hold
+ * to within one integer step of the guest format. */
+static bool hardware_depth_tests(Ma2MetalRenderer *renderer)
+{
+    Nv2aGpuState s = state();
+    s.pitch = 80; s.depth_pitch = 96; s.clip_x = 2; s.clip_y = 1; s.clip_w = 12; s.clip_h = 10;
+    s.depth_test = 1; s.depth_func = 0x201; s.depth_mask = 1; s.stencil_clear = 0x5a;
+    CHECK(nv2a_dispatch_clear(&s, 0xf3, 0xff000000, 16777215.0f));
+    Nv2aVshOutput v[3];
+    make_triangle(v, 1000, 1, 0, 0, 1);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    CHECK(read32(COLOR, 80, 4, 3) == 0xffff0000u);
+    uint32_t depth = read32(DEPTH, 96, 4, 3);
+    CHECK((depth & 255u) == 0x5au);
+    CHECK(std::abs((int)(depth >> 8) - 1000) <= 1);
+    make_triangle(v, 2000, 0, 0, 1, 1);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    CHECK(read32(COLOR, 80, 4, 3) == 0xffff0000u);
+    s.depth_func = 0x204;
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    CHECK(read32(COLOR, 80, 4, 3) == 0xff0000ffu);
+    CHECK(std::abs((int)(read32(DEPTH, 96, 4, 3) >> 8) - 2000) <= 1);
+    // Drawn twice, the same geometry passes EQUAL: both fragments carry the
+    // same hardware depth.
+    s.depth_func = 0x202; s.depth_mask = 0;
+    make_triangle(v, 2000, 0, 1, 0, 1);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    CHECK(read32(COLOR, 80, 4, 3) == 0xff00ff00u);
+
+    s.format = 0x118; s.depth_pitch = 48; s.depth_func = 0x201; s.depth_mask = 1;
+    CHECK(nv2a_dispatch_clear(&s, 3, 0, 65535));
+    make_triangle(v, 32768, 0, 1, 1, 1);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    CHECK(read32(COLOR, 80, 4, 3) == 0xff00ffffu);
+    CHECK(std::abs((int)read16(DEPTH, 48, 4, 3) - 32768) <= 1);
+    CHECK(ma2_metal_test_depth_write_pipelines(renderer) == 0);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
 static bool draw_tests()
 {
     Nv2aGpuState s = state();
@@ -2496,6 +2537,10 @@ int main(int argc, char **argv)
     if (fcntl(errors[0], F_SETFL, O_NONBLOCK) != 0) return 1;
     // Deterministic: each vertex program compiles before its first draw.
     setenv("RECOMP_METAL_VERTEX_PROGRAMS", "sync", 0);
+    // The guest-exact depth checks need depth rounded as NV2A stores it;
+    // hardware-depth covers the default.
+    bool hardware_depth = argc == 2 && std::strcmp(argv[1], "hardware-depth") == 0;
+    setenv("RECOMP_METAL_DEPTH", hardware_depth ? "hardware" : "exact", hardware_depth);
     Ma2MetalRenderer *renderer = ma2_metal_create(-1, errors[1]);
     close(errors[1]);
     if (!renderer) { close(errors[0]); return 1; }
@@ -2533,6 +2578,10 @@ int main(int argc, char **argv)
     else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
         expect_failure = false;
         ok = vertex_program_tests(renderer) && vertex_fetch_tests(renderer);
+    }
+    else if (hardware_depth) {
+        expect_failure = false;
+        ok = hardware_depth_tests(renderer);
     }
     else if (argc == 2 && std::strcmp(argv[1], "async") == 0) {
         expect_failure = false;
