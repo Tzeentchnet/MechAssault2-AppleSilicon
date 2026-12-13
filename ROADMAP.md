@@ -18,7 +18,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + GPU render-to-texture (colour) | 12.0 | 1,600 | 0 |
   | + GPU depth-as-texture | 12.9 | 833 (≈1/frame) | 0 |
   | + GPU vertex programs | 52.4 | 3,534 (≈1/frame) | **0** |
-  | + GPU attribute fetch | **54.9** | 3,715 (≈1/frame) | **0** |
+  | + GPU attribute fetch | 54.9 | 3,715 (≈1/frame) | **0** |
+  | + async reports, GPU presentation | **132.9** | 16 (dumps); frame cap 9,212 | **0** |
 
   \*Different screen from the earlier ~9.4: keypresses were not delivered.
 - The menu has no fallbacks, no mid-frame GPU waits and no CPU vertex
@@ -42,7 +43,8 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   | + swizzled render targets resident | 23.5 | ~7.6 | ~6.7 (3D texture 5.9, line strip 0.8) |
   | + 3D (volume) textures on the GPU | 39.7 | ~5.2 | ~1.4 (line strip) |
   | + lines on the GPU | 46.5 | ~3.0 | **0** |
-  | + aliased write-backs deferred on the GPU | **96.9** | ~1 (visibility) | **0** |
+  | + aliased write-backs deferred on the GPU | 96.9 | ~1 (visibility) | **0** |
+  | + async reports, GPU presentation | **125.6** | 0 (+ frame cap ~0.7) | **0** |
 
   `RECOMP_PERF` now logs waits by reason (`waits: visibility=… alias=…`).
   Before the deferral, the mission's waits were 63% visibility (one
@@ -50,8 +52,13 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
   is one test) and 37% alias evictions. The game renders a 320x240
   (pitch 1280) and a 160x120 (pitch 640) surface over the same memory at
   `0x80053000` every frame, and each switch cost a wait, a CPU write-back and a
-  reload. The one wait left per frame is `GET_REPORT`; present
-  piggybacks on it (its write-back finds the GPU idle).
+  reload. The one wait left per frame was `GET_REPORT`; present
+  piggybacked on it (its write-back found the GPU idle).
+- Nothing waits once a frame now (2026-12-12). `GET_REPORT` is written by a
+  command buffer's completion handler, and present hands the scanout to the
+  window's `CAMetalLayer` without a write-back. The waits left are the
+  frames-in-flight cap (`waits: frames=…`): the CPU now runs more than two
+  frames ahead of the GPU, so GPU time is the next thing to measure.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
@@ -220,25 +227,34 @@ per-frame sync, uploads and vertex work (Phase 3).
   over pending write-backs is assembled on the GPU from guest RAM plus
   those images. Texture decode, readback and present still wait. First
   mission 45.6 -> 96.9 FPS median (alias waits 10,766 -> 1 a run).
-- [ ] **Stop waiting on the GPU every frame.** (Menu and mission are both
-  down to one wait per frame, at `GET_REPORT`.) Making the report
-  asynchronous alone gains little: present writes the scanout back to guest
-  RAM for the CPU presenter, which needs the frame complete anyway. Do
-  it together with host-owned presentation (below). `finish()` waits on every
-  in-flight command buffer. Keep it only for real guest synchronization:
-  - CPU reads of a GPU surface,
-  - `GET_REPORT` / visibility results the guest actually polls,
-  - semaphores and notifiers,
-  - snapshots and dumps.
-- [ ] **Bounded frames in flight (2–3).** Gate with a `dispatch_semaphore` and
-  use completion handlers to recycle rings. recompose uses 3.
-- [ ] **Resolve visibility queries lazily.** Hand the guest a deferred
-  result, and wait only when it reads the report memory.
-- [ ] **Host-owned presentation.** Present a `CAMetalDrawable` from the host,
-  separate from guest flips, as listed in `TODO.md`. Drop the guest lock
-  while waiting for present (recompose does this). Without that, a present
-  that blocks on vsync stalls the guest; recompose measured "~8.9 ms a present
-  vs 1.7 ms headless" on MoltenVK before fixing it.
+- [x] **Stop waiting on the GPU every frame.** Each command buffer has a
+  serial and a completion handler that advances a watermark. The executor
+  retires against it without waiting: upload blocks and visibility slots
+  (reused a half at a time) are recycled, and deferred write-backs reach
+  guest RAM. `finish()` remains for CPU reads of a GPU surface (readback,
+  invalidate, dumps) and for rings that are full. Menu 54.9 -> 132.9 FPS,
+  first mission 96.9 -> 125.6 FPS median.
+- [x] **Bounded frames in flight (2).** `flip` submits the frame and waits
+  only when the GPU is more than two frames behind (`waits: frames=…`).
+- [x] **Resolve visibility queries asynchronously.** The optional
+  `visibility_report` backend callback replaces `visibility_count`: the
+  completion handler of the report's command buffer writes the timestamp, the
+  count and then "done", as the GPU would. Reports to one address land in
+  order. `RECOMP_METAL_VISIBILITY=sync` restores the wait.
+- [x] **Host-owned presentation.** The optional `present` backend callback
+  copies a resident A8R8G8B8 scanout into one of four present textures, and
+  the main thread draws the newest into SDL's `CAMetalLayer` (letterboxed,
+  nearest filtering, as SDL's logical size draws it). Guest RAM is not
+  updated; readback still publishes the scanout on demand, so dumps work.
+  Other scanouts (stale, R5G6B5, too small) fall back to the CPU presenter.
+  `RECOMP_METAL_PRESENT=0` turns it off. The executor never blocks on vsync:
+  only the main thread waits for a drawable.
+  - [ ] Check the window image against a dump in a real session; the tests
+    draw into an offscreen layer.
+  - [ ] Semaphores and notifiers are still released in pushbuffer order, not
+    GPU order. That is safe while their inputs are copied, but a guest that
+    waits on a fence and then reads a report or a surface could see older
+    data than on hardware.
 - [ ] **Frame pacing.** Check what the existing `RECOMP_VBLANK=paced` /
   `RECOMP_FLIP_PACING` do on macOS. Avoid a vsync wait inside the
   guest-visible device: the toolkit saw Burnout 2 drop "from about 136 frames
