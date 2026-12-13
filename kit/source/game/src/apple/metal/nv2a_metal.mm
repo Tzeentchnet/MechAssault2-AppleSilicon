@@ -477,6 +477,7 @@ struct Ma2MetalRenderer {
 
     std::vector<PendingWrite> pending_writes;
     uint64_t submissions = 0, waits = 0, deferred_writebacks = 0, flips = 0;
+    uint64_t render_passes = 0, blit_passes = 0, compute_passes = 0;
     uint64_t wait_reasons[WaitCount] = {};
     uint64_t clear_accepted = 0, clear_declined = 0;
     uint64_t draw_accepted = 0, draw_declined = 0;
@@ -925,6 +926,7 @@ static id<MTLBlitCommandEncoder> blit_encoder(Ma2MetalRenderer *m)
     if (!ensure_command(m)) return nil;
     id<MTLBlitCommandEncoder> blit = [m->command blitCommandEncoder];
     if (!blit) fail(m, Failure::Resource, "blit encoder");
+    ++m->blit_passes;
     return blit;
 }
 
@@ -1447,6 +1449,7 @@ static bool begin_pass(Ma2MetalRenderer *m, Resident *color, Resident *depth)
         fail(m, Failure::Resource, "render encoder");
         return false;
     }
+    ++m->render_passes;
     m->pass_color = color;
     m->pass_depth = depth;
     return true;
@@ -1754,7 +1757,7 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             "loads=%llu/%llu writebacks=%llu/%llu textures=%llu hit/%llu miss %.1fMB "
             "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu reports=%llu async "
             "present=%llu gpu/%llu cpu/%llu shown flips=%llu gpu-busy=%.1fms "
-            "waits:%s declines:%s\n",
+            "passes=%llu render/%llu blit/%llu compute waits:%s declines:%s\n",
             (unsigned long long)total, (unsigned long long)m->submissions,
             (unsigned long long)m->waits,
             (unsigned long long)m->clear_accepted, (unsigned long long)m->clear_declined,
@@ -1768,7 +1771,9 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)m->reports_async, (unsigned long long)m->gpu_presents,
             (unsigned long long)m->present_fallbacks,
             (unsigned long long)(m->presenter ? m->presenter->drawn.load() : 0),
-            (unsigned long long)m->flips, gpu_busy * 1000.0, waits,
+            (unsigned long long)m->flips, gpu_busy * 1000.0,
+            (unsigned long long)m->render_passes, (unsigned long long)m->blit_passes,
+            (unsigned long long)m->compute_passes, waits,
             used ? declines : " none");
     if (!m->programs) return;
     used = 0;
@@ -1825,6 +1830,7 @@ static int clear_unresident(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Ge
     Clear constants = {g.w, g.h, cformat, zformat, mask, color,
                        depth_write ? (uint32_t)depth_value : 0, s->stencil_clear & 255u};
     id<MTLComputeCommandEncoder> encoder = [m->command computeCommandEncoder];
+    ++m->compute_passes;
     if (!encoder) {
         fail(m, Failure::Resource, "clear encoder");
         return 1;
@@ -2235,6 +2241,7 @@ static bool encode_depth_pack(Ma2MetalRenderer *m, Resident &source, SurfaceCopy
   destinationBytesPerImage:pixels options:MTLBlitOptionStencilFromDepthStencil];
     [blit endEncoding];
     id<MTLComputeCommandEncoder> encoder = [m->command computeCommandEncoder];
+    ++m->compute_passes;
     if (!encoder) {
         fail(m, Failure::Resource, "depth pack encoder");
         return false;
