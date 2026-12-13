@@ -249,8 +249,12 @@ per-frame sync, uploads and vertex work (Phase 3).
   Other scanouts (stale, R5G6B5, too small) fall back to the CPU presenter.
   `RECOMP_METAL_PRESENT=0` turns it off. The executor never blocks on vsync:
   only the main thread waits for a drawable.
-  - [ ] Check the window image against a dump in a real session; the tests
-    draw into an offscreen layer.
+  - [x] Check the window image against a dump in a real session (2026-12-13).
+    Title menu, real window: three captures (`screencapture -l`) of the
+    window's 4:3 area, scaled to 640x480, are each within 1.4-6 summed mean
+    channel levels of a `RECOMP_FB_DUMP` frame; letterboxed, not flipped, same
+    colours. 134.5 FPS median, `present=… gpu/0 cpu`, 3,403 of 7,334 frames
+    shown (the rest superseded at 60 Hz).
   - [ ] Semaphores and notifiers are still released in pushbuffer order, not
     GPU order. That is safe while their inputs are copied, but a guest that
     waits on a fence and then reads a report or a surface could see older
