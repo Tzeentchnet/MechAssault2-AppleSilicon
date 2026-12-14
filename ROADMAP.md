@@ -347,6 +347,31 @@ per-frame sync, uploads and vertex work (Phase 3).
 
 - [ ] Physical 1920×1080 with a correct 16:9 camera and HUD. Render scale
   1–4× (as BLiNX 2 offers) is a stretch option once 30 FPS holds at 1×.
+  - Metal renders scene surfaces (linear, ≥ 640 wide) at
+    `pc_display_render_extent`, like D3D11 (2026-12-13). Defaults are
+    1920×1080, 16:9; `RECOMP_RENDER_WIDTH`/`RECOMP_RENDER_HEIGHT` change the
+    size, and `RECOMP_PRESERVE_ASPECT=0` keeps the 4:3 view (1440×1080,
+    pillarboxed). The guest sets `PC_ASPECT`, so the existing widescreen
+    patches widen the projection and GUI anamorphically. Scaled surfaces live
+    in private textures:
+    - guest data is upscaled into them by compute;
+    - colour goes back to guest RAM as a box average (the D3D11 rule);
+    - depth and stencil go back as a centre sample.
+
+    Visibility counts are divided by the pixel area. The presenter letterboxes
+    by the frame texture's own aspect. `metal_backend_scaled` covers draws,
+    edges, depth reload, visibility, aliases, render-to-texture, rescale and
+    present.
+  - Title menu at 1920×1080: 0 declines, 0 rescales, 138 FPS median,
+    ~5.4 ms GPU a frame (1.8 ms at 640×480). Text in the 640×480 frame dumps
+    is 0.75× as wide as in the 4:3 reference, which is the correct anamorphic
+    squeeze.
+  - First mission at 1920×1080 (2026-12-14): 0 declines, 0 rescales,
+    94.2 FPS median (min 86.6), 7.3 ms GPU a frame at 808 draws a frame
+    (4.0 ms at 640×480 over a lighter stretch). The frame dumps show the
+    16:9 view squeezed into 640×480 as expected: the radar is 0.75× as wide
+    as it is tall, and the HUD sits at the screen edges. A live window
+    capture still needs Screen Recording permission.
 - [ ] Cold-cache and warm-cache 180 s active-campaign samples:
   - average unique FPS ≥ 29.5,
   - p99 ≤ 36 ms,
