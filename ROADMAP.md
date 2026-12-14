@@ -276,9 +276,25 @@ per-frame sync, uploads and vertex work (Phase 3).
   fetch. `metal_backend_vertex_programs` checks every format, unaligned
   strides, defaults and immediate values pixel for pixel against the CPU
   fetch.
-  - [ ] Triangle decomposition in `draw_impl` is the next pushbuffer cost
-    (write indices straight into the upload ring; strips could draw as
-    Metal strips).
+  - [x] **Cheaper draw bookkeeping on the pushbuffer thread** (2026-12-14).
+    A 10 s `sample` of the first mission at 1080p showed the executor
+    thread busy throughout, with ~20% of it in `stringWithFormat:` building
+    each draw's pipeline key and ~10% decomposing primitives into a
+    `std::vector` one `push_back` at a time. The key is now a `PipelineKey`
+    struct (recipe + shaded) in a C++ hash map, and specialised variants
+    match on it by bytes. Index lists go into a buffer the renderer reuses,
+    with one pass for their range, which `plan_fetch` now takes instead of
+    scanning again. Samplers and depth states moved from `NSDictionary`
+    with `NSNumber` keys to C++ maps. Samples in the thread: pipeline
+    lookup 711 -> 54, sampler 135 -> 4. First mission: 93.5 -> 125.5 FPS
+    median, 0 declines; a third of frames now wait for a frame in flight,
+    so the GPU shares the limit.
+  - [ ] Left on the thread: texture contents are rehashed once a frame
+    (~9% of it), as macOS has no guest write tracking yet (the Windows
+    write watch in `nv2a_gpu_memory.c` is stubbed there); ~40
+    render-to-texture copies a frame each switch encoders. `RECOMP_PERF`'s
+    own timers cost ~13% (`clock_gettime(CLOCK_MONOTONIC)` is slow on
+    macOS); normal play does not run them.
 - [x] **Pipeline-state cache keyed by a compact state hash.** In memory,
   and on disk as a list of states that compiles at launch (Phase 3's
   shader cache; Metal's own cache keeps the code). recompose ships
