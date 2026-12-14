@@ -425,24 +425,6 @@ struct FragmentSpec {
     uint32_t programs[8][4];
 };
 
-/* A pipeline whose fragment function is specialised for one FragmentSpec.
- * Pending while it compiles in the background; draws use the generic
- * pipeline until it is Ready. */
-struct SpecialPipeline {
-    enum State : int { Pending, Ready, Failed };
-    std::atomic<int> state{Pending};
-    __strong id<MTLRenderPipelineState> pipeline = nil;
-    FragmentSpec spec = {};
-    std::string key;  // the generic pipeline's key, to rule out collisions
-};
-
-/* Executor-thread map; completion handlers touch only their entry and the
- * atomic counters. */
-struct SpecialCache {
-    std::unordered_map<uint64_t, std::shared_ptr<SpecialPipeline>> entries;
-    std::atomic<uint64_t> compiled{0}, failed{0}, compile_us{0};
-};
-
 /* Everything a draw pipeline is built from apart from its functions: it
  * names the pipeline, and with a FragmentSpec it is a record of the shader
  * cache. program is 1 for a generated vertex function (program_hash). */
@@ -452,6 +434,37 @@ struct PipelineRecipe {
     uint64_t program_hash;
 };
 static_assert(sizeof(PipelineRecipe) == 48, "PipelineRecipe is stored without padding");
+
+/* The key of a draw's generic pipeline: compared and hashed as bytes, so
+ * it has no padding and is always value-initialised. */
+struct PipelineKey {
+    PipelineRecipe recipe;
+    uint32_t shaded, reserved;
+};
+static_assert(sizeof(PipelineKey) == 56, "PipelineKey has no padding");
+
+static bool operator==(const PipelineKey &a, const PipelineKey &b)
+{
+    return memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+/* A pipeline whose fragment function is specialised for one FragmentSpec.
+ * Pending while it compiles in the background; draws use the generic
+ * pipeline until it is Ready. */
+struct SpecialPipeline {
+    enum State : int { Pending, Ready, Failed };
+    std::atomic<int> state{Pending};
+    __strong id<MTLRenderPipelineState> pipeline = nil;
+    FragmentSpec spec = {};
+    PipelineKey key = {};  // the generic pipeline's key, to rule out collisions
+};
+
+/* Executor-thread map; completion handlers touch only their entry and the
+ * atomic counters. */
+struct SpecialCache {
+    std::unordered_map<uint64_t, std::shared_ptr<SpecialPipeline>> entries;
+    std::atomic<uint64_t> compiled{0}, failed{0}, compile_us{0};
+};
 
 /* The shader cache (ma2_metal_open_cache): the vertex programs and fragment
  * variants compiled so far, kept on disk so a later launch compiles them
@@ -527,6 +540,13 @@ static uint64_t hash_bytes(const void *data, size_t n, uint64_t seed)
     return mix64(h ^ mix64(tail ^ (uint64_t)n));
 }
 
+struct PipelineKeyHash {
+    size_t operator()(const PipelineKey &k) const
+    {
+        return (size_t)hash_bytes(&k, sizeof(k), 0x6d613270697065ull);
+    }
+};
+
 } // namespace
 
 struct Ma2MetalRenderer {
@@ -546,9 +566,12 @@ struct Ma2MetalRenderer {
     // Scaled surfaces: guest planes to host pixels and back.
     __strong id<MTLComputePipelineState> upscale_word = nil, upscale_byte = nil;
     __strong id<MTLComputePipelineState> reduce_word = nil, reduce_byte = nil, reduce_color = nil;
+    std::vector<uint32_t> draw_indices;  // draw_impl's index list
+    // Draw pipelines by key; clear pipelines by name.
+    std::unordered_map<PipelineKey, __strong id<MTLRenderPipelineState>, PipelineKeyHash> draw_pipelines;
     __strong NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *pipelines = nil;
-    __strong NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *samplers = nil;
-    __strong NSMutableDictionary<NSNumber *, id<MTLDepthStencilState>> *depth_states = nil;
+    std::unordered_map<uint64_t, __strong id<MTLSamplerState>> samplers;
+    std::unordered_map<uint64_t, __strong id<MTLDepthStencilState>> depth_states;
     __strong id<MTLTexture> white = nil;
     __strong id<MTLTexture> white_cube = nil;
     __strong id<MTLTexture> white_volume = nil;
@@ -1950,17 +1973,11 @@ static MTLColorWriteMask color_write_mask(uint32_t mask)
     return (MTLColorWriteMask)result;
 }
 
-static id<MTLRenderPipelineState> make_pipeline(Ma2MetalRenderer *m, NSString *key,
-                                                MTLRenderPipelineDescriptor *desc)
+static id<MTLRenderPipelineState> new_pipeline(Ma2MetalRenderer *m, MTLRenderPipelineDescriptor *desc)
 {
     NSError *error = nil;
     id<MTLRenderPipelineState> result = [m->device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!result) {
-        fail(m, Failure::Pipeline, "render pipeline", error);
-        return nil;
-    }
-    if (m->pipelines.count >= 4096) [m->pipelines removeAllObjects];
-    m->pipelines[key] = result;
+    if (!result) fail(m, Failure::Pipeline, "render pipeline", error);
     return result;
 }
 
@@ -2063,17 +2080,17 @@ static PipelineRecipe pipeline_recipe(const Nv2aGpuState *s, MTLPixelFormat dept
 }
 
 /* The key of the generic pipeline in the pipeline cache. */
-static NSString *pipeline_key(const PipelineRecipe &r, bool shaded)
+static PipelineKey pipeline_key(const PipelineRecipe &r, bool shaded)
 {
-    return [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u:%c%llx",
-        r.depth_test, r.blend_enable, r.blend_src, r.blend_dst, r.blend_equation,
-        r.color_mask, shaded, (unsigned long)r.depth_format, r.cformat,
-        r.program ? 'p' : 'f', (unsigned long long)r.program_hash];
+    PipelineKey key = {};
+    key.recipe = r;
+    key.shaded = shaded;
+    return key;
 }
 
-static uint64_t special_hash(const char *key, size_t length, const FragmentSpec &spec)
+static uint64_t special_hash(const PipelineKey &key, const FragmentSpec &spec)
 {
-    return hash_bytes(&spec, sizeof(spec), hash_bytes(key, length, 0x6d61327370656331ull));
+    return hash_bytes(&spec, sizeof(spec), hash_bytes(&key, sizeof(key), 0x6d61327370656331ull));
 }
 
 static constexpr size_t kSpecialEntries = 16384;
@@ -2195,24 +2212,22 @@ static void compile_variant(const VariantCompiler &c, const std::shared_ptr<Spec
 /* The specialised pipeline for spec under the generic pipeline's key, or
  * nil while it compiles (or if it failed): the caller then draws with the
  * generic one. */
-static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, NSString *key,
+static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, const PipelineKey &key,
                                                    const PipelineRecipe &r, const FragmentSpec &spec,
                                                    id<MTLFunction> vertex)
 {
-    const char *text = key.UTF8String;
-    size_t length = strlen(text);
-    uint64_t hash = special_hash(text, length, spec);
+    uint64_t hash = special_hash(key, spec);
     auto found = m->special->entries.find(hash);
     if (found != m->special->entries.end()) {
         SpecialPipeline &entry = *found->second;
         if (entry.state.load(std::memory_order_acquire) != SpecialPipeline::Ready ||
-            !same_spec(entry.spec, spec) || entry.key != text) return nil;
+            !same_spec(entry.spec, spec) || !(entry.key == key)) return nil;
         return entry.pipeline;
     }
     if (m->special->entries.size() >= kSpecialEntries) m->special->entries.clear();
     std::shared_ptr<SpecialPipeline> entry = std::make_shared<SpecialPipeline>();
     entry->spec = spec;
-    entry->key.assign(text, length);
+    entry->key = key;
     m->special->entries.emplace(hash, entry);
     compile_variant(variant_compiler(m), entry, r, vertex);
     return entry->state.load(std::memory_order_acquire) == SpecialPipeline::Ready ? entry->pipeline : nil;
@@ -2231,7 +2246,7 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
     // float; with it the shader rounds it to the guest's integer value.
     bool write_depth = s->depth_test && m->exact_depth;
     PipelineRecipe r = pipeline_recipe(s, depth, program != nil, program_hash, write_depth);
-    NSString *key = pipeline_key(r, shaded);
+    PipelineKey key = pipeline_key(r, shaded);
     id<MTLFunction> vertex = program ? program : m->vertex;
     if (shaded && spec && m->special) {
         id<MTLRenderPipelineState> special = special_pipeline(m, key, r, *spec, vertex);
@@ -2241,15 +2256,19 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
         }
     }
     if (shaded) ++m->generic_draws;
-    id<MTLRenderPipelineState> cached = m->pipelines[key];
-    if (cached) return cached;
+    auto found = m->draw_pipelines.find(key);
+    if (found != m->draw_pipelines.end()) return found->second;
     id<MTLFunction> fragment = shaded ? (write_depth ? m->shaded_depth : m->shaded)
                                       : (write_depth ? m->color_depth : m->color);
 #ifdef MA2_METAL_TESTING
     if (write_depth) ++m->depth_write_pipelines;
 #endif
     MTLRenderPipelineDescriptor *desc = describe_pipeline(r, vertex, fragment);
-    return desc ? make_pipeline(m, key, desc) : nil;
+    id<MTLRenderPipelineState> result = desc ? new_pipeline(m, desc) : nil;
+    if (!result) return nil;
+    if (m->draw_pipelines.size() >= 4096) m->draw_pipelines.clear();
+    m->draw_pipelines.emplace(key, result);
+    return result;
 }
 
 static id<MTLRenderPipelineState> clear_pipeline(Ma2MetalRenderer *m, bool has_color,
@@ -2265,7 +2284,9 @@ static id<MTLRenderPipelineState> clear_pipeline(Ma2MetalRenderer *m, bool has_c
     attachment_formats(desc, depth);
     desc.colorAttachments[0].pixelFormat = has_color ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatInvalid;
     desc.colorAttachments[0].writeMask = has_color ? mask : MTLColorWriteMaskNone;
-    return make_pipeline(m, key, desc);
+    id<MTLRenderPipelineState> result = new_pipeline(m, desc);
+    if (result) m->pipelines[key] = result;
+    return result;
 }
 
 /* Depth/stencil test for one draw. func is 0..7 for NV2A's 0x200..0x207, or
@@ -2327,9 +2348,8 @@ static id<MTLDepthStencilState> depth_state(Ma2MetalRenderer *m, const DepthSten
         packed |= (uint64_t)k.stencil_func << 6 | (uint64_t)k.fail << 10 |
                   (uint64_t)k.zfail << 13 | (uint64_t)k.zpass << 16 |
                   (uint64_t)k.read << 19 | (uint64_t)k.mask << 27;
-    NSNumber *key = @(packed);
-    id<MTLDepthStencilState> cached = m->depth_states[key];
-    if (cached) return cached;
+    auto found = m->depth_states.find(packed);
+    if (found != m->depth_states.end()) return found->second;
     static const MTLCompareFunction compare[] = {
         MTLCompareFunctionNever, MTLCompareFunctionLess, MTLCompareFunctionEqual,
         MTLCompareFunctionLessEqual, MTLCompareFunctionGreater, MTLCompareFunctionNotEqual,
@@ -2354,7 +2374,7 @@ static id<MTLDepthStencilState> depth_state(Ma2MetalRenderer *m, const DepthSten
         fail(m, Failure::Resource, "depth state");
         return nil;
     }
-    m->depth_states[key] = result;
+    m->depth_states.emplace(packed, result);
     return result;
 }
 
@@ -2807,8 +2827,8 @@ static id<MTLSamplerState> sampler(Ma2MetalRenderer *m, const Nv2aGpuTexture &t,
                    (uint64_t)(uint32_t)(upload.min_lod * 16) << 16 |
                    (uint64_t)(uint32_t)(upload.max_lod * 16) << 32 |
                    (uint64_t)(upload.volume ? t.addr_w & 7 : 0) << 48;
-    id<MTLSamplerState> cached = m->samplers[@(key)];
-    if (cached) return cached;
+    auto found = m->samplers.find(key);
+    if (found != m->samplers.end()) return found->second;
     MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
     desc.normalizedCoordinates = YES;
     desc.sAddressMode = texture_address(t.addr_u);
@@ -2829,7 +2849,7 @@ static id<MTLSamplerState> sampler(Ma2MetalRenderer *m, const Nv2aGpuTexture &t,
         fail(m, Failure::Resource, "sampler");
         return nil;
     }
-    m->samplers[@(key)] = result;
+    m->samplers.emplace(key, result);
     return result;
 }
 
@@ -3257,6 +3277,36 @@ static void segments(uint32_t primitive, uint32_t count, F &&line)
     if (primitive == 3 && count > 1) line(count - 1, 0);
 }
 
+/* Primitive's count vertices as a line or triangle list of index(i) into
+ * out, which has room for 3 * count; returns the number written. */
+template <typename Index>
+static size_t list_indices(uint32_t primitive, uint32_t count, Index index, uint32_t *out)
+{
+    uint32_t *o = out;
+    if (is_line(primitive)) {
+        segments(primitive, count, [&](uint32_t a, uint32_t b) {
+            o[0] = index(a); o[1] = index(b); o += 2;
+        });
+    } else {
+        decompose(primitive, count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t) {
+            o[0] = index(a); o[1] = index(b); o[2] = index(c); o += 3;
+        });
+    }
+    return (size_t)(o - out);
+}
+
+/* The smallest and largest of n indices (0 and 0 when n is 0). */
+static void index_range(const uint32_t *indices, size_t n, uint32_t &first, uint32_t &last)
+{
+    uint32_t lo = n ? UINT32_MAX : 0, hi = 0;
+    for (size_t i = 0; i < n; ++i) {
+        lo = std::min(lo, indices[i]);
+        hi = std::max(hi, indices[i]);
+    }
+    first = lo;
+    last = hi;
+}
+
 /* Lines or triangles as a list of vertices, two or three per primitive. */
 static bool assemble(std::vector<Vertex> &out, const Nv2aVshOutput *v,
                      uint32_t count, uint32_t primitive, const Nv2aGpuState *s,
@@ -3418,14 +3468,11 @@ struct FetchPlan {
  * the executor's fetch_attr() would. Every range the indices can reach is
  * copied when the batch is encoded: the guest may rewrite its arrays as soon
  * as the executor moves on, long before the GPU runs. */
-static bool plan_fetch(const ProgramDraw &d, uint32_t inputs,
-                       const std::vector<uint32_t> &indices, FetchPlan &plan, Decline &reason)
+/* first and last are the smallest and largest of the draw's index_count
+ * indices. */
+static bool plan_fetch(const ProgramDraw &d, uint32_t inputs, uint32_t first, uint32_t last,
+                       size_t index_count, FetchPlan &plan, Decline &reason)
 {
-    uint32_t first = UINT32_MAX, last = 0;
-    for (uint32_t i : indices) {
-        first = std::min(first, i);
-        last = std::max(last, i);
-    }
     plan.uniforms.mode = {{1, first, 0, 0}};
     struct Want { uint64_t lo, hi; unsigned attribute; } wants[16];
     unsigned count = 0;
@@ -3479,7 +3526,7 @@ static bool plan_fetch(const ProgramDraw &d, uint32_t inputs,
         }
     }
     // A few indices far apart: fetching just those vertices on the CPU is cheaper.
-    if (total > 65536 && total > 16 * vertex_bytes * indices.size()) {
+    if (total > 65536 && total > 16 * vertex_bytes * index_count) {
         reason = DeclineFetchSparse;
         return false;
     }
@@ -3807,7 +3854,7 @@ static void prewarm(Ma2MetalRenderer *m)
     auto forget = [&](const Waiting &list) {
         for (const auto &item : list) {
             const SpecialPipeline &entry = *item.first;
-            m->special->entries.erase(special_hash(entry.key.data(), entry.key.size(), entry.spec));
+            m->special->entries.erase(special_hash(entry.key, entry.spec));
         }
     };
     auto start = std::chrono::steady_clock::now();
@@ -3827,14 +3874,12 @@ static void prewarm(Ma2MetalRenderer *m)
             // Only draws in the same depth mode, and with GPU vertex programs, use it.
             if (r.write_depth != (r.depth_test && m->exact_depth) || (r.program && !m->programs))
                 continue;
-            NSString *key = pipeline_key(r, true);
-            const char *text = key.UTF8String;
-            size_t length = strlen(text);
-            uint64_t hash = special_hash(text, length, variant.second);
+            PipelineKey key = pipeline_key(r, true);
+            uint64_t hash = special_hash(key, variant.second);
             if (m->special->entries.count(hash)) continue;
             std::shared_ptr<SpecialPipeline> entry = std::make_shared<SpecialPipeline>();
             entry->spec = variant.second;
-            entry->key.assign(text, length);
+            entry->key = key;
             m->special->entries.emplace(hash, entry);
             if (!r.program) {
                 fixed.emplace_back(entry, r);
@@ -3953,8 +3998,10 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     if (needs_depth && !depth_surface(s, g, z_surface)) return decline(m, DeclineSurface);
     if (needs_depth && overlap(color_surface, z_surface)) return decline(m, DeclineAlias);
     std::vector<Vertex> vertices;
-    std::vector<uint32_t> indices;
+    // Reused across draws; nothing below draws again before the upload.
+    std::vector<uint32_t> &indices = m->draw_indices;
     std::vector<Float4> attributes;
+    uint32_t first_index = 0, last_index = 0;
     std::shared_ptr<VertexProgram> code;
     uint64_t program_hash = 0;
     ProgramConstants uniforms;
@@ -3974,24 +4021,19 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
              (uint64_t)program->vertex_count * stride * sizeof(Float4) > kUploadBlock / 2) ||
             (uint64_t)program->index_count * 3 * sizeof(uint32_t) > kUploadBlock / 2)
             return decline(m, DeclineVertexCount);
-        indices.reserve((size_t)program->index_count * 3);
-        const uint32_t *source = program->indices;
+        if (indices.size() < (size_t)program->index_count * 3)
+            indices.resize((size_t)program->index_count * 3);
+        size_t emitted = program->indices
+            ? list_indices(primitive, program->index_count,
+                           [source = program->indices](uint32_t i) { return source[i]; }, indices.data())
+            : list_indices(primitive, program->index_count, [](uint32_t i) { return i; }, indices.data());
+        index_range(indices.data(), emitted, first_index, last_index);
+        indices.resize(emitted);
         uint32_t limit = program->attrs ? UINT32_MAX : program->vertex_count;
-        bool in_range = true;
-        auto add = [&](uint32_t i) {
-            uint32_t index = source ? source[i] : i;
-            in_range = in_range && index < limit;
-            indices.push_back(index);
-        };
-        if (is_line(primitive))
-            segments(primitive, program->index_count, [&](uint32_t a, uint32_t b) { add(a); add(b); });
-        else
-            decompose(primitive, program->index_count, [&](uint32_t a, uint32_t b, uint32_t c, uint32_t) {
-                add(a); add(b); add(c);
-            });
-        if (!in_range) return decline(m, DeclineVertexCount);
+        if (emitted && last_index >= limit) return decline(m, DeclineVertexCount);
         if (program->attrs) {
-            if (!indices.empty() && !plan_fetch(*program, code->inputs, indices, fetch, reason))
+            if (emitted && !plan_fetch(*program, code->inputs, first_index, last_index, emitted,
+                                       fetch, reason))
                 return decline(m, reason);
         } else {
             attributes.resize(std::max<size_t>(1, (size_t)program->vertex_count * stride));
@@ -4663,8 +4705,6 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             m->reduce_byte = kernel(@"ma2_reduce_byte");
             m->reduce_color = kernel(@"ma2_reduce_color");
             m->pipelines = [[NSMutableDictionary alloc] init];
-            m->samplers = [[NSMutableDictionary alloc] init];
-            m->depth_states = [[NSMutableDictionary alloc] init];
             m->visibility = [m->device newBufferWithLength:kVisibilitySlots * sizeof(uint64_t)
                                                    options:MTLResourceStorageModeShared];
             m->completions->visibility = m->visibility;
@@ -4689,7 +4729,7 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
                 !m->shaded_depth || !m->clear_vertex || !m->clear_color || !m->clear_depth ||
                 !m->clear || !m->pack_depth || !m->upscale_word || !m->upscale_byte ||
                 !m->reduce_word || !m->reduce_byte || !m->reduce_color ||
-                !m->pipelines || !m->samplers || !m->depth_states ||
+                !m->pipelines ||
                 !m->visibility || !m->white || !m->white_cube ||
                 !m->white_volume || !m->white_sampler) {
                 fail(m, Failure::Shader, "entry points or renderer resources", error, false);
