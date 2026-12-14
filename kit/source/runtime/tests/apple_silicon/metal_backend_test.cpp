@@ -1899,6 +1899,167 @@ static bool gpu_present_tests(Ma2MetalRenderer *renderer)
 }
 
 // ---------------------------------------------------------------------------
+// Scene surfaces at the render size: 640x480 guest pixels drawn at 1920x1080
+// host pixels (3 x 9/4), as pc_display_render_extent gives for a 16:9 1080p
+// render size.
+
+static bool scale_scene = true;
+static void render_extent(unsigned width, unsigned height, unsigned *pixel_width,
+                          unsigned *pixel_height)
+{
+    *pixel_width = scale_scene ? width * 3 : width;
+    *pixel_height = scale_scene ? height * 9 / 4 : height;
+}
+
+/* A 640-pixel-wide scene surface over 16 rows, with a Z24S8 depth buffer. */
+static Nv2aGpuState scene_state()
+{
+    Nv2aGpuState s = state();
+    s.color_va = FRAME_RENDER; s.pitch = 640 * 4;
+    s.depth_va = FRAME_SCANOUT; s.depth_pitch = 640 * 4;
+    s.clip_x = 0; s.clip_y = 0; s.clip_w = 640; s.clip_h = 16;
+    s.depth_test = 1; s.depth_func = 0x201; s.depth_mask = 1; s.stencil_clear = 0x5a;
+    return s;
+}
+
+/* Two triangles covering guest pixels [x0, x1) x [y0, y1) exactly. */
+static void make_rectangle(Nv2aVshOutput (&v)[6], float x0, float y0, float x1, float y1,
+                           float z, float r, float g, float b)
+{
+    std::memset(v, 0, sizeof(v));
+    const float xy[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
+    for (unsigned i = 0; i < 6; ++i) {
+        v[i].pos[0] = xy[i][0]; v[i].pos[1] = xy[i][1];
+        v[i].pos[2] = z; v[i].pos[3] = 1;
+        v[i].d0[0] = r; v[i].d0[1] = g; v[i].d0[2] = b; v[i].d0[3] = 1;
+    }
+}
+
+static bool scaled_tests(Ma2MetalRenderer *renderer)
+{
+    constexpr uint32_t pitch = 640 * 4;
+    const uint32_t clear = 0xff102030u, red = 0xffff0000u, green = 0xff00ff00u;
+    ma2_metal_set_render_extent(renderer, render_extent);
+    Nv2aGpuState s = scene_state();
+    CHECK(nv2a_dispatch_clear(&s, 0xf3, clear, 16777215.0f));
+    Nv2aVshOutput v[3];
+    make_triangle(v, 1000, 1, 0, 0, 1);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    // Inside, outside, and depth (nearest sample) back in guest pixels.
+    CHECK(read32(FRAME_RENDER, pitch, 4, 3) == red);
+    CHECK(read32(FRAME_RENDER, pitch, 1, 3) == clear);
+    CHECK(read32(FRAME_SCANOUT, pitch, 4, 3) == ((1000u << 8) | 0x5au));
+    CHECK(read32(FRAME_SCANOUT, pitch, 1, 3) == 0xffffff5au);
+    // Guest pixel (7, 6) straddles the hypotenuse but its centre is outside:
+    // at guest resolution it would keep the clear colour. Drawn at 3 x 9/4
+    // some of its host pixels are red, and the write-back averages them.
+    uint32_t edge = read32(FRAME_RENDER, pitch, 7, 6);
+    unsigned edge_red = (edge >> 16) & 255;
+    CHECK(edge_red > 0x10 && edge_red < 0xff);
+    CHECK((edge & 255) > 0 && (edge & 255) < 0x30);
+
+    // The guest's pixels reach the scaled surface: depth rewritten in guest
+    // RAM (read32 published and invalidated everything) decides the test.
+    uint8_t *depth = memory(FRAME_SCANOUT, (size_t)pitch * 16);
+    for (unsigned i = 0; i < 640 * 16; ++i) {
+        uint32_t value = (2000u << 8) | 0x33u;
+        std::memcpy(depth + i * 4, &value, 4);
+    }
+    uint32_t near_value = (500u << 8) | 0x44u;
+    std::memcpy(depth + 3 * pitch + 4 * 4, &near_value, 4);
+    make_triangle(v, 1500, 0, 1, 0, 1);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    CHECK(read32(FRAME_RENDER, pitch, 4, 3) == red);
+    CHECK(read32(FRAME_RENDER, pitch, 5, 3) == green);
+    CHECK(read32(FRAME_SCANOUT, pitch, 4, 3) == near_value);
+    CHECK(read32(FRAME_SCANOUT, pitch, 5, 3) == ((1500u << 8) | 0x33u));
+    CHECK(read32(FRAME_SCANOUT, pitch, 30, 12) == ((2000u << 8) | 0x33u));
+    // Untouched colour survives the round trip through host pixels exactly.
+    CHECK(read32(FRAME_RENDER, pitch, 1, 3) == clear);
+
+    // Visibility counts guest pixels: a pixel-aligned 6x4 rectangle covers
+    // 162 host pixels and counts 24.
+    CHECK(nv2a_dispatch_clear(&s, 0xf3, clear, 16777215.0f));
+    Nv2aVshOutput rectangle[6];
+    make_rectangle(rectangle, 2, 1, 8, 5, 100, 0, 0, 1);
+    nv2a_dispatch_visibility_reset();
+    s.zpass_enable = 1;
+    CHECK(nv2a_dispatch_draw(&s, rectangle, 6, 5, nullptr));
+    s.zpass_enable = 0;
+    CHECK(nv2a_dispatch_visibility_count() == 24);
+
+    // A narrower surface over the same memory writes the scaled one back on
+    // the GPU (reduced into guest bytes) and starts from those bytes.
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, red, 0));
+    Nv2aGpuState narrow = state();
+    narrow.color_va = FRAME_RENDER; narrow.pitch = 320 * 4;
+    narrow.clip_x = 0; narrow.clip_y = 0; narrow.clip_w = 2; narrow.clip_h = 1;
+    CHECK(nv2a_dispatch_clear(&narrow, 0xf0, green, 0));
+    CHECK(read32(FRAME_RENDER, pitch, 0, 0) == green);
+    CHECK(read32(FRAME_RENDER, pitch, 2, 0) == red);
+    CHECK(read32(FRAME_RENDER, pitch, 400, 0) == red);
+    CHECK(read32(FRAME_RENDER, pitch, 639, 15) == red);
+
+    // Sampled as a texture, the scaled surface is copied at its host pixels.
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, 0x80402010u, 0));
+    Nv2aGpuState t = fixture_state();
+    Nv2aVshOutput tv[3];
+    fixture_vertices(tv);
+    t.use_rc = 0; t.textured = 1; t.legacy = 1;
+    t.textures[0] = fixture_texture(1);
+    t.textures[0].offset = FRAME_RENDER; t.textures[0].pitch = pitch; t.textures[0].color = 0x12;
+    t.textures[0].width = 640; t.textures[0].height = 16;
+    for (auto &vertex : tv) {
+        vertex.tex[0][0] = vertex.tex[0][1] = 1;
+        vertex.tex[0][3] = 1;
+    }
+    CHECK(expect_texture_draw(renderer, t, tv, failing_texel, 0x80402010u));
+
+    // A new render size takes effect at the next flip: the surface is
+    // replaced at guest resolution and keeps its pixels.
+    make_triangle(v, 0, 1, 0, 0, 1);
+    s.depth_test = 0;
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, nullptr));
+    nv2a_dispatch_sync_all();
+    scale_scene = false;
+    nv2a_dispatch_flip(FRAME_RENDER, pitch);
+    s.clip_x = 600; s.clip_w = 4;
+    CHECK(nv2a_dispatch_clear(&s, 0xf0, green, 0));
+    CHECK(read32(FRAME_RENDER, pitch, 4, 3) == red);
+    CHECK(read32(FRAME_RENDER, pitch, 20, 3) == 0x80402010u);
+    CHECK(read32(FRAME_RENDER, pitch, 601, 3) == green);
+    scale_scene = true;
+    nv2a_dispatch_flip(FRAME_RENDER, pitch);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
+/* A scaled 640x480 scanout reaches the window whole, at 16:9: a 4:3 layer
+ * shows it letterboxed. */
+static bool scaled_present_tests(Ma2MetalRenderer *renderer)
+{
+    void *layer = ma2_metal_test_layer(renderer, 64, 48);
+    CHECK(layer && ma2_metal_attach_presenter(renderer, layer, frame_ready));
+    constexpr uint32_t pitch = 640 * 4;
+    pb(0x0200, 640u << 16); pb(0x0204, 480u << 16);
+    pb(0x0208, 8); pb(0x020c, pitch); pb(0x0210, FRAME_RENDER);
+    pb(0x1d90, 0xff00ff00u); pb(0x1d94, 0xf0);
+    nv2a_pb_set_scanout(FRAME_RENDER, pitch);
+    uint64_t presents = ma2_metal_test_gpu_presents(renderer);
+    pb(0x0130, 0);
+    CHECK(ma2_metal_test_gpu_presents(renderer) == presents + 1);
+    nv2a_dispatch_sync_all();
+    CHECK(ma2_metal_draw_layer(renderer, layer) == 1);
+    // 1920x1080 into 64x48: 64x36, six rows of bars above and below.
+    CHECK(ma2_metal_test_drawn_texel(renderer, 32, 24) == 0xff00ff00u);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 32, 2) == 0xff000000u);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 32, 45) == 0xff000000u);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 0, 24) == 0xff00ff00u);
+    CHECK(!nv2a_dispatch_failed());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // GPU vertex programs: the generated MSL must match the CPU interpreter.
 
 struct Src { uint32_t mux, reg, swz, neg; };
@@ -2598,6 +2759,10 @@ int main(int argc, char **argv)
     else if (argc == 2 && std::strcmp(argv[1], "async") == 0) {
         expect_failure = false;
         ok = async_report_tests(renderer) && gpu_present_tests(renderer);
+    }
+    else if (argc == 2 && std::strcmp(argv[1], "scaled") == 0) {
+        expect_failure = false;
+        ok = scaled_tests(renderer) && scaled_present_tests(renderer);
     }
     else if (argc == 2 && std::strcmp(argv[1], "alias-clear") == 0)
         ok = alias_failure_test(renderer, errors[0], false);

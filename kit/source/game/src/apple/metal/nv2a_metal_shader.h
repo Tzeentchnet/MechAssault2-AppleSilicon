@@ -490,6 +490,99 @@ kernel void ma2_pack_depth(device const float *depth [[buffer(0)]],
     out[i] = (uint(clamp(z, 0.0f, 16777215.0f)) << 8) | stencil[i];
 }
 
+// Scaled surfaces, num/den host pixels per guest pixel. As the rasterizer
+// decides by pixel centres, host pixel p belongs to guest pixel
+// floor((p + 1/2) * den / num), and guest pixel g starts at host pixel
+// ceil(g * num / den - 1/2) (Scale in the renderer). Planes are rows of
+// elements (BGRA words, depth floats as their bits, or stencil bytes);
+// width and height are the extent written, offsets and pitches count
+// elements.
+struct Resample {
+    uint width, height, src_pitch, dst_pitch;
+    uint src_offset, dst_offset, src_width, src_height;
+    uint num_x, den_x, num_y, den_y;
+    uint x0, y0, unused0, unused1;
+};
+static uint host_start(uint g, uint num, uint den) { return (2 * g * num + den - 1) / (2 * den); }
+static uint guest_of(uint p, uint num, uint den) { return (2 * p + 1) * den / (2 * num); }
+
+// Guest plane to host pixels, nearest. x0/y0 are unused.
+static uint2 upscale_source(uint2 p, constant Resample &r)
+{
+    return uint2(min(guest_of(p.x, r.num_x, r.den_x), r.src_width - 1),
+                 min(guest_of(p.y, r.num_y, r.den_y), r.src_height - 1));
+}
+kernel void ma2_upscale_word(device const uint *src [[buffer(0)]],
+                             device uint *dst [[buffer(1)]],
+                             constant Resample &r [[buffer(2)]],
+                             uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= r.width || p.y >= r.height) return;
+    uint2 s = upscale_source(p, r);
+    dst[r.dst_offset + p.y * r.dst_pitch + p.x] = src[r.src_offset + s.y * r.src_pitch + s.x];
+}
+kernel void ma2_upscale_byte(device const uchar *src [[buffer(0)]],
+                             device uchar *dst [[buffer(1)]],
+                             constant Resample &r [[buffer(2)]],
+                             uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= r.width || p.y >= r.height) return;
+    uint2 s = upscale_source(p, r);
+    dst[r.dst_offset + p.y * r.dst_pitch + p.x] = src[r.src_offset + s.y * r.src_pitch + s.x];
+}
+
+// Host pixels to the guest rectangle at (x0, y0), nearest: guest pixel g
+// reads the host pixel under its centre. The source plane starts at host
+// pixel host_start(x0), host_start(y0). For depth and stencil, which a
+// filter would invent.
+static uint2 reduce_source(uint2 p, constant Resample &r)
+{
+    uint gx = r.x0 + p.x, gy = r.y0 + p.y;
+    uint hx = (2 * gx + 1) * r.num_x / (2 * r.den_x) - host_start(r.x0, r.num_x, r.den_x);
+    uint hy = (2 * gy + 1) * r.num_y / (2 * r.den_y) - host_start(r.y0, r.num_y, r.den_y);
+    return uint2(min(hx, r.src_width - 1), min(hy, r.src_height - 1));
+}
+kernel void ma2_reduce_word(device const uint *src [[buffer(0)]],
+                            device uint *dst [[buffer(1)]],
+                            constant Resample &r [[buffer(2)]],
+                            uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= r.width || p.y >= r.height) return;
+    uint2 s = reduce_source(p, r);
+    dst[r.dst_offset + p.y * r.dst_pitch + p.x] = src[r.src_offset + s.y * r.src_pitch + s.x];
+}
+kernel void ma2_reduce_byte(device const uchar *src [[buffer(0)]],
+                            device uchar *dst [[buffer(1)]],
+                            constant Resample &r [[buffer(2)]],
+                            uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= r.width || p.y >= r.height) return;
+    uint2 s = reduce_source(p, r);
+    dst[r.dst_offset + p.y * r.dst_pitch + p.x] = src[r.src_offset + s.y * r.src_pitch + s.x];
+}
+
+// Colour: the rounded mean of the host pixels a guest pixel covers, per
+// byte, as the D3D11 backend's readback computes it. Out: BGRA words.
+kernel void ma2_reduce_color(texture2d<float, access::read> src [[texture(0)]],
+                             device uint *dst [[buffer(1)]],
+                             constant Resample &r [[buffer(2)]],
+                             uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= r.width || p.y >= r.height) return;
+    uint gx = r.x0 + p.x, gy = r.y0 + p.y;
+    uint x0 = host_start(gx, r.num_x, r.den_x), x1 = max(host_start(gx + 1, r.num_x, r.den_x), x0 + 1);
+    uint y0 = host_start(gy, r.num_y, r.den_y), y1 = max(host_start(gy + 1, r.num_y, r.den_y), y0 + 1);
+    x1 = min(x1, src.get_width());
+    y1 = min(y1, src.get_height());
+    uint4 sum = 0;
+    for (uint y = y0; y < y1; ++y)
+        for (uint x = x0; x < x1; ++x)
+            sum += uint4(round(src.read(uint2(x, y)) * 255.0f));
+    uint count = max((x1 - min(x0, x1)) * (y1 - min(y0, y1)), 1u);
+    uint4 c = (sum + count / 2) / count;  // r, g, b, a
+    dst[r.dst_offset + p.y * r.dst_pitch + p.x] = c.b | (c.g << 8) | (c.r << 16) | (c.a << 24);
+}
+
 struct Clear {
     uint width, height, color_format, depth_format;
     uint mask, color, depth, stencil;

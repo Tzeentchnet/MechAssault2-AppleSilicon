@@ -8,6 +8,7 @@
 #include "posix_mmio.h"
 #include "platform/win32_compat.h"
 #include "nv2a_metal.h"
+#include "platform/pc_frontend.h"
 #include "video/framebuffer_host.h"
 
 #include <errno.h>
@@ -232,6 +233,40 @@ static int set_default_environment(const Ma2Guest *guest)
     return 1;
 }
 
+/* An environment integer in [low, high], or fallback when unset or out of
+ * range. */
+static unsigned environment_extent(const char *name, unsigned fallback,
+                                   unsigned low, unsigned high)
+{
+    const char *text = getenv(name);
+    if (!text || !*text) return fallback;
+    char *end = NULL;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 10);
+    if (errno || !end || *end || value < low || value > high) {
+        fprintf(stderr, "[GUEST] %s=%s is not in %u..%u; using %u\n", name, text, low, high,
+                fallback);
+        return fallback;
+    }
+    return (unsigned)value;
+}
+
+/* The render size and shape the game is drawn at, as the Windows edition
+ * sets them from its Resolution and Aspect ratio settings: scene surfaces
+ * are rendered at RECOMP_RENDER_WIDTH x RECOMP_RENDER_HEIGHT (default
+ * 1920x1080). With RECOMP_PRESERVE_ASPECT=1 (the default) the game's
+ * camera and HUD widen to that shape; 0 keeps the original 4:3 view,
+ * pillarboxed. */
+static void configure_display(void)
+{
+    unsigned width = environment_extent("RECOMP_RENDER_WIDTH", 1920, 640, 16384);
+    unsigned height = environment_extent("RECOMP_RENDER_HEIGHT", 1080, 480, 16384);
+    pc_setting_set(PC_ASPECT, environment_extent("RECOMP_PRESERVE_ASPECT", 1, 0, 1));
+    pc_render_size(width, height);
+    fprintf(stderr, "[GUEST] render %ux%u aspect %.4f\n", width, height,
+            pc_display_aspect(4.0f / 3.0f));
+}
+
 static int guest_shutdown(Ma2Guest *guest)
 {
     int safe = 1;
@@ -362,12 +397,14 @@ int ma2_guest_initialize(Ma2HostWorker *worker, void *argument)
         !guest_log(guest, MA2_LOG_GUEST_OPTIONAL_UNAVAILABLE) ||
         !set_default_environment(guest))
         goto failed;
+    configure_display();
     {
         const char *selection = getenv("RECOMP_PB_BACKEND");
         if (!selection || strcmp(selection, "metal") == 0) {
             guest->metal = ma2_metal_create(guest->log->console_fd, guest->log->file_fd);
             Nv2aBackend backend;
             ma2_metal_backend(guest->metal, &backend);
+            ma2_metal_set_render_extent(guest->metal, pc_display_render_extent);
             if (!guest->metal || !nv2a_backend_register(&backend)) {
                 guest_log(guest, MA2_LOG_GUEST_METAL_FAILURE);
                 goto failed;

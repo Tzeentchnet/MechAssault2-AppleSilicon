@@ -25,6 +25,7 @@ extern "C" {
 #include <condition_variable>
 #include <deque>
 #include <memory>
+#include <numeric>
 #include <mutex>
 #include <new>
 #include <string>
@@ -65,6 +66,11 @@ extern "C" {
 namespace {
 
 constexpr uint32_t kMaxExtent = 4096;
+// Metal's 2D texture limit on Apple GPUs: scaled surfaces stay within it.
+constexpr uint32_t kMaxPixelExtent = 16384;
+// Guest surfaces at least this wide are scene surfaces, drawn at the render
+// size (as the D3D11 backend decides); narrower ones keep guest resolution.
+constexpr uint32_t kSceneWidth = 640;
 constexpr uint32_t kMaxVertices = 4096;
 constexpr uint64_t kMaxTextureBytes = UINT64_C(64) * 1024 * 1024;
 constexpr uint32_t kMaxVolumeExtent = 2048;  // Metal's 3D texture limit
@@ -74,8 +80,9 @@ constexpr uint32_t kVisibilitySlots = 4096;
 // Slots are reused a half at a time, once nothing in flight still reads it.
 constexpr uint32_t kVisibilityHalf = kVisibilitySlots / 2;
 constexpr size_t kFramesInFlight = 2;
-// Host presentation: the CPU presenter's fixed 640x480 scanout, in a few
-// textures so the GPU, the window and a queued frame never share one.
+// Host presentation: the CPU presenter's fixed 640x480 scanout (scaled like
+// any scene surface), in a few textures so the GPU, the window and a queued
+// frame never share one.
 constexpr uint32_t kPresentWidth = 640, kPresentHeight = 480;
 constexpr int kPresentSlots = 4;
 constexpr uint32_t kDrawsPerCommit = 256;
@@ -201,6 +208,31 @@ const char *const kWaitNames[WaitCount] = {
     "clear", "texture", "frames"
 };
 
+/* Host pixels per guest pixel along each axis, as num/den, never below one.
+ * The rasterizer decides by pixel centres, and so does everything else: host
+ * pixel p belongs to guest pixel floor((p + 1/2) * den / num), so guest
+ * pixel v starts at host pixel x(v) = ceil(v * num / den - 1/2). */
+struct Scale {
+    uint32_t num_x = 1, den_x = 1, num_y = 1, den_y = 1;
+    bool unit() const { return num_x == den_x && num_y == den_y; }
+    static uint32_t start(uint32_t v, uint32_t num, uint32_t den)
+    {
+        return (uint32_t)((2 * (uint64_t)v * num + den - 1) / (2 * (uint64_t)den));
+    }
+    uint32_t x(uint32_t v) const { return start(v, num_x, den_x); }
+    uint32_t y(uint32_t v) const { return start(v, num_y, den_y); }
+    // Exact host extent of v guest pixels, for viewports.
+    double fx(uint32_t v) const { return (double)v * num_x / den_x; }
+    double fy(uint32_t v) const { return (double)v * num_y / den_y; }
+    // Host pixels per guest pixel, for visibility counts.
+    double area() const { return (double)num_x * num_y / ((double)den_x * den_y); }
+    bool operator==(const Scale &o) const
+    {
+        return num_x == o.num_x && den_x == o.den_x && num_y == o.num_y && den_y == o.den_y;
+    }
+    bool operator!=(const Scale &o) const { return !(*this == o); }
+};
+
 /* Half-open pixel rectangle; empty when nothing is pending. */
 struct Rect {
     uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
@@ -214,8 +246,10 @@ struct Rect {
 };
 
 /* A guest surface mirrored by a GPU texture. width/height is the guest extent
- * the texture mirrors; the texture itself may be larger so colour and depth
- * attachments of one pass can share dimensions. */
+ * the texture mirrors, at scale host pixels per guest pixel; the texture
+ * itself may be larger so colour and depth attachments of one pass can share
+ * dimensions. Coordinates kept here (dirty) are guest pixels. A scaled
+ * texture is private: it moves to and from guest RAM through GPU resampling. */
 struct Resident {
     uint32_t va = 0, pitch = 0, bpp = 0, format = 0, width = 0, height = 0;
     unsigned domain = 0;
@@ -227,6 +261,7 @@ struct Resident {
     Rect dirty;           // texture is newer than guest RAM here
     uint64_t serial = 0;  // unique per resident surface
     uint64_t version = 0; // bumped whenever the texture's contents change
+    Scale scale;
     __strong id<MTLTexture> texture = nil;
 };
 
@@ -249,11 +284,19 @@ struct Upload {
     uint64_t serial = 0;
 };
 
-/* A visibility slot counting since the last reset, written by serial. */
+/* A visibility slot counting since the last reset, written by serial.
+ * area: host pixels per guest pixel of the pass it counted. */
 struct VisibilitySlot {
     uint32_t slot = 0;
     uint64_t serial = 0;
+    double area = 1;
 };
+
+/* Samples in a slot as guest pixels: a scaled pass counts every host pixel. */
+static uint64_t guest_samples(uint64_t samples, double area)
+{
+    return area == 1 ? samples : (uint64_t)std::llround((double)samples / area);
+}
 
 /* A GET_REPORT the GPU has not answered yet. Written into guest RAM once
  * every command buffer up to serial has completed: base (the CPU's count and
@@ -262,6 +305,7 @@ struct Report {
     uint64_t serial = 0, stamp = 0, base = 0;
     uint8_t *guest = nullptr;
     std::vector<uint32_t> slots;
+    std::vector<double> areas;  // per slot
 };
 
 /* Shared with completion handlers, which run on Metal's threads. */
@@ -301,15 +345,17 @@ struct Presenter {
     __strong id<MTLFunction> vertex = nil, fragment = nil;
     __strong id<MTLRenderPipelineState> pipeline = nil;
     MTLPixelFormat pipeline_format = MTLPixelFormatInvalid;
-    __strong id<MTLSamplerState> sampler = nil;
+    __strong id<MTLSamplerState> sampler = nil, linear = nil;
     __strong id<MTLCommandBuffer> last = nil;
 #ifdef MA2_METAL_TESTING
     __strong id<MTLTexture> last_drawable = nil;
 #endif
 };
 
-/* Draws the newest frame letterboxed into the window, as SDL's logical size
- * does, with nearest filtering like SDL's default scale quality. */
+/* Draws the newest frame letterboxed into the window at its own aspect, as
+ * SDL's logical size does. A guest-resolution frame uses nearest filtering,
+ * like SDL's default scale quality; a frame rendered at the render size is
+ * fitted to the window with linear filtering. */
 const char *const kPresentSource = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -335,11 +381,13 @@ struct CachedTexture {
     uint64_t bytes = 0, used = 0;
 };
 
-/* A sampled copy of a resident colour surface, made on the GPU. */
+/* A sampled copy of a resident colour surface, made on the GPU, at the
+ * source's scale: pixel_width x pixel_height host pixels. */
 struct SurfaceCopy {
     __strong id<MTLTexture> texture = nil;
     uint64_t source = 0, version = 0;
     uint32_t offset = 0, width = 0, height = 0, pitch = 0, color = 0;
+    uint32_t pixel_width = 0, pixel_height = 0;
     // Z24S8 sources: depth and stencil planes and the packed dwords.
     __strong id<MTLBuffer> depth = nil, stencil = nil, packed = nil;
 };
@@ -460,6 +508,9 @@ struct Ma2MetalRenderer {
     __strong id<MTLFunction> clear_depth = nil;
     __strong id<MTLComputePipelineState> clear = nil;
     __strong id<MTLComputePipelineState> pack_depth = nil;
+    // Scaled surfaces: guest planes to host pixels and back.
+    __strong id<MTLComputePipelineState> upscale_word = nil, upscale_byte = nil;
+    __strong id<MTLComputePipelineState> reduce_word = nil, reduce_byte = nil, reduce_color = nil;
     __strong NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *pipelines = nil;
     __strong NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *samplers = nil;
     __strong NSMutableDictionary<NSNumber *, id<MTLDepthStencilState>> *depth_states = nil;
@@ -469,6 +520,11 @@ struct Ma2MetalRenderer {
     __strong id<MTLSamplerState> white_sampler = nil;
 
     std::vector<std::unique_ptr<Resident>> surfaces;
+    // Scene surfaces' scale, from render_extent (host pixels of a 640x480
+    // scene surface), checked at every flip; unit without one.
+    void (*render_extent)(unsigned, unsigned, unsigned *, unsigned *) = nullptr;
+    Scale scene;
+    uint64_t rescales = 0;
 
     __strong id<MTLCommandBuffer> command = nil;
     __strong id<MTLRenderCommandEncoder> encoder = nil;
@@ -751,7 +807,8 @@ static void write_report(const Report &r, const uint64_t *values)
 {
     uint64_t total = r.base;
     if (values)
-        for (uint32_t slot : r.slots) total += values[slot];
+        for (size_t i = 0; i < r.slots.size(); ++i)
+            total += guest_samples(values[r.slots[i]], r.areas[i]);
     uint32_t count = (uint32_t)std::min<uint64_t>(total, UINT32_MAX), done = 0;
     memcpy(r.guest, &r.stamp, 8);
     memcpy(r.guest + 8, &count, 4);
@@ -859,7 +916,7 @@ static void retire(Ma2MetalRenderer *m)
     const uint64_t *values = static_cast<const uint64_t *>(m->visibility.contents);
     size_t kept = 0;
     for (const VisibilitySlot &v : m->visibility_pending) {
-        if (v.serial <= mark) m->visibility_resolved += values[v.slot];
+        if (v.serial <= mark) m->visibility_resolved += guest_samples(values[v.slot], v.area);
         else m->visibility_pending[kept++] = v;
     }
     m->visibility_pending.resize(kept);
@@ -976,6 +1033,52 @@ static id<MTLBuffer> staging(Ma2MetalRenderer *m, size_t bytes)
     return buffer;
 }
 
+static id<MTLBuffer> private_buffer(Ma2MetalRenderer *m, size_t bytes)
+{
+    id<MTLBuffer> buffer = [m->device newBufferWithLength:std::max<size_t>(bytes, 4)
+                                                  options:MTLResourceStorageModePrivate];
+    if (!buffer) fail(m, Failure::Resource, "scaled surface buffer");
+    return buffer;
+}
+
+static id<MTLComputeCommandEncoder> compute_encoder(Ma2MetalRenderer *m)
+{
+    end_encoder(m);
+    if (!ensure_command(m)) return nil;
+    id<MTLComputeCommandEncoder> encoder = [m->command computeCommandEncoder];
+    if (!encoder) fail(m, Failure::Resource, "compute encoder");
+    ++m->compute_passes;
+    return encoder;
+}
+
+/* Resample in the shader: a width x height dispatch between planes. */
+struct Resample {
+    uint32_t width, height, src_pitch, dst_pitch;
+    uint32_t src_offset, dst_offset, src_width, src_height;
+    uint32_t num_x, den_x, num_y, den_y;
+    uint32_t x0, y0, unused0, unused1;
+};
+static_assert(sizeof(Resample) == 64, "Metal Resample layout");
+
+static Resample resample(const Scale &scale, uint32_t width, uint32_t height)
+{
+    Resample r = {};
+    r.width = width;
+    r.height = height;
+    r.num_x = scale.num_x; r.den_x = scale.den_x;
+    r.num_y = scale.num_y; r.den_y = scale.den_y;
+    return r;
+}
+
+static void dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> state,
+                     const Resample &r)
+{
+    [encoder setComputePipelineState:state];
+    [encoder setBytes:&r length:sizeof(r) atIndex:2];
+    [encoder dispatchThreads:MTLSizeMake(r.width, r.height, 1)
+       threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+}
+
 /* A depth readback encoded into the current command buffer, converted to
  * guest RAM once that buffer completes. */
 struct DepthReadback {
@@ -1004,6 +1107,45 @@ static bool encode_depth_readback(Ma2MetalRenderer *m, Resident &r, DepthReadbac
     out.depth = staging(m, (size_t)w * h * sizeof(float));
     out.stencil = stencil ? staging(m, (size_t)w * h) : nil;
     if (!out.depth || (stencil && !out.stencil)) return false;
+    if (!r.scale.unit()) {
+        // The host pixels under the rectangle, then the one under each
+        // guest pixel's centre: a filter would invent depths.
+        uint32_t hx = r.scale.x(d.x0), hy = r.scale.y(d.y0);
+        uint32_t hw = r.scale.x(d.x1) - hx, hh = r.scale.y(d.y1) - hy;
+        id<MTLBuffer> depth_plane = private_buffer(m, (size_t)hw * hh * 4);
+        id<MTLBuffer> stencil_plane = stencil ? private_buffer(m, (size_t)hw * hh) : nil;
+        if (!depth_plane || (stencil && !stencil_plane)) return false;
+        id<MTLBlitCommandEncoder> blit = blit_encoder(m);
+        if (!blit) return false;
+        [blit copyFromTexture:r.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(hx, hy, 0)
+                   sourceSize:MTLSizeMake(hw, hh, 1) toBuffer:depth_plane destinationOffset:0
+       destinationBytesPerRow:(NSUInteger)hw * 4 destinationBytesPerImage:(NSUInteger)hw * hh * 4
+                      options:stencil ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
+        if (stencil)
+            [blit copyFromTexture:r.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(hx, hy, 0)
+                       sourceSize:MTLSizeMake(hw, hh, 1) toBuffer:stencil_plane destinationOffset:0
+           destinationBytesPerRow:hw destinationBytesPerImage:(NSUInteger)hw * hh
+                          options:MTLBlitOptionStencilFromDepthStencil];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> encoder = compute_encoder(m);
+        if (!encoder) return false;
+        Resample q = resample(r.scale, w, h);
+        q.src_pitch = q.src_width = hw;
+        q.src_height = hh;
+        q.dst_pitch = w;
+        q.x0 = d.x0;
+        q.y0 = d.y0;
+        [encoder setBuffer:depth_plane offset:0 atIndex:0];
+        [encoder setBuffer:out.depth offset:0 atIndex:1];
+        dispatch(encoder, m->reduce_word, q);
+        if (stencil) {
+            [encoder setBuffer:stencil_plane offset:0 atIndex:0];
+            [encoder setBuffer:out.stencil offset:0 atIndex:1];
+            dispatch(encoder, m->reduce_byte, q);
+        }
+        [encoder endEncoding];
+        return true;
+    }
     id<MTLBlitCommandEncoder> blit = blit_encoder(m);
     if (!blit) return false;
     MTLOrigin origin = {d.x0, d.y0, 0};
@@ -1061,9 +1203,40 @@ static bool complete_depth_readback(Ma2MetalRenderer *m, const DepthReadback &re
     return true;
 }
 
-static bool write_back_color(Ma2MetalRenderer *m, Resident &r)
+/* A colour write-back. A scaled surface's dirty rectangle is reduced to
+ * guest pixels (BGRA words) on the GPU in the command buffer being encoded;
+ * an unscaled one is read from its texture once that buffer completed. */
+struct ColorReadback {
+    Rect rect;
+    __strong id<MTLBuffer> pixels = nil;
+};
+
+static bool encode_color_readback(Ma2MetalRenderer *m, Resident &r, ColorReadback &out)
 {
-    Rect d = dirty_extent(r);
+    out = ColorReadback();
+    out.rect = dirty_extent(r);
+    if (out.rect.empty() || r.scale.unit()) return true;
+    const Rect &d = out.rect;
+    uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0;
+    out.pixels = staging(m, (size_t)w * h * 4);
+    if (!out.pixels) return false;
+    id<MTLComputeCommandEncoder> encoder = compute_encoder(m);
+    if (!encoder) return false;
+    Resample q = resample(r.scale, w, h);
+    q.dst_pitch = w;
+    q.x0 = d.x0;
+    q.y0 = d.y0;
+    [encoder setTexture:r.texture atIndex:0];
+    [encoder setBuffer:out.pixels offset:0 atIndex:1];
+    dispatch(encoder, m->reduce_color, q);
+    [encoder endEncoding];
+    return true;
+}
+
+/* After the readback's command buffer completed. */
+static bool write_back_color(Ma2MetalRenderer *m, Resident &r, const ColorReadback &readback)
+{
+    Rect d = readback.rect;
     if (d.empty()) {
         r.dirty.clear();
         return true;
@@ -1075,7 +1248,14 @@ static bool write_back_color(Ma2MetalRenderer *m, Resident &r)
     }
     ++m->color_writebacks;
     MTLRegion region = MTLRegionMake2D(d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0);
-    if (r.swizzled) {
+    const uint32_t *reduced = readback.pixels
+        ? static_cast<const uint32_t *>(readback.pixels.contents) : nullptr;
+    if (reduced && r.bpp == 4) {
+        uint32_t w = d.x1 - d.x0;
+        for (uint32_t y = d.y0; y < d.y1; ++y)
+            memcpy(base + (size_t)y * r.pitch + (size_t)d.x0 * 4,
+                   reduced + (size_t)(y - d.y0) * w, (size_t)w * 4);
+    } else if (r.swizzled) {
         // Texel (x, y) lives at the Morton offset the CPU rasterizer uses.
         uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0, mx, my;
         std::vector<uint32_t> pixels((size_t)w * h);
@@ -1094,13 +1274,17 @@ static bool write_back_color(Ma2MetalRenderer *m, Resident &r)
     } else {
         // G8B8: BGRA8 texel little-endian is B,G,R,A, so the low half is G:B.
         uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0;
-        std::vector<uint32_t> pixels((size_t)w * h);
-        [r.texture getBytes:pixels.data() bytesPerRow:(NSUInteger)w * 4
-                 fromRegion:region mipmapLevel:0];
+        std::vector<uint32_t> pixels;
+        if (!reduced) {
+            pixels.resize((size_t)w * h);
+            [r.texture getBytes:pixels.data() bytesPerRow:(NSUInteger)w * 4
+                     fromRegion:region mipmapLevel:0];
+            reduced = pixels.data();
+        }
         for (uint32_t y = 0; y < h; ++y) {
             uint8_t *row = base + (size_t)(d.y0 + y) * r.pitch + (size_t)d.x0 * 2;
             for (uint32_t x = 0; x < w; ++x) {
-                uint16_t packed = (uint16_t)pixels[(size_t)y * w + x];
+                uint16_t packed = (uint16_t)reduced[(size_t)y * w + x];
                 memcpy(row + (size_t)x * 2, &packed, 2);
             }
         }
@@ -1113,7 +1297,11 @@ static bool write_back_color(Ma2MetalRenderer *m, Resident &r)
 static bool write_back(Ma2MetalRenderer *m, Resident &r, Wait reason)
 {
     if (r.dirty.empty()) return true;
-    if (!r.depth) return finish(m, reason) && write_back_color(m, r);
+    if (!r.depth) {
+        ColorReadback readback;
+        return encode_color_readback(m, r, readback) && finish(m, reason) &&
+               write_back_color(m, r, readback);
+    }
     DepthReadback readback;
     return encode_depth_readback(m, r, readback) && finish(m, reason) &&
            complete_depth_readback(m, readback);
@@ -1175,15 +1363,30 @@ static bool defer_write_back(Ma2MetalRenderer *m, Resident &r)
     id<MTLBuffer> image = guest_image(m, r.domain, r.offset, r.bytes, guest,
                                       (size_t)r.pitch * (r.height + 1));
     if (!image) return false;
-    id<MTLBlitCommandEncoder> blit = blit_encoder(m);
-    if (!blit) return false;
     uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0;
     size_t lo = (size_t)d.y0 * r.pitch + (size_t)d.x0 * 4;
-    [blit copyFromTexture:r.texture sourceSlice:0 sourceLevel:0
-             sourceOrigin:MTLOriginMake(d.x0, d.y0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                 toBuffer:image destinationOffset:lo destinationBytesPerRow:r.pitch
-  destinationBytesPerImage:(NSUInteger)r.pitch * h];
-    [blit endEncoding];
+    if (r.scale.unit()) {
+        id<MTLBlitCommandEncoder> blit = blit_encoder(m);
+        if (!blit) return false;
+        [blit copyFromTexture:r.texture sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(d.x0, d.y0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                     toBuffer:image destinationOffset:lo destinationBytesPerRow:r.pitch
+      destinationBytesPerImage:(NSUInteger)r.pitch * h];
+        [blit endEncoding];
+    } else {
+        // Reduced to guest pixels straight into the image's rows.
+        id<MTLComputeCommandEncoder> encoder = compute_encoder(m);
+        if (!encoder) return false;
+        Resample q = resample(r.scale, w, h);
+        q.dst_pitch = r.pitch / 4;
+        q.dst_offset = (uint32_t)(lo / 4);
+        q.x0 = d.x0;
+        q.y0 = d.y0;
+        [encoder setTexture:r.texture atIndex:0];
+        [encoder setBuffer:image offset:0 atIndex:1];
+        dispatch(encoder, m->reduce_color, q);
+        [encoder endEncoding];
+    }
     PendingWrite p;
     p.domain = r.domain; p.offset = r.offset; p.bytes = r.bytes;
     p.serial = current_serial(m);
@@ -1193,6 +1396,96 @@ static bool defer_write_back(Ma2MetalRenderer *m, Resident &r)
     m->pending_writes.push_back(p);
     ++m->deferred_writebacks;
     r.dirty.clear();
+    return true;
+}
+
+/* A scaled surface from guest RAM (or, while write-backs over it are still
+ * on the GPU, from its image): the guest planes are uploaded, widened to host
+ * pixels on the GPU and blitted into the texture, all in command order. */
+static bool load_scaled(Ma2MetalRenderer *m, Resident &r, const uint8_t *base)
+{
+    bool pending = pending_overlap(m, r.domain, r.offset, r.bytes);
+    if (pending && !deferrable(r) && !finish(m, WaitAlias)) return false;
+    pending = pending && deferrable(r);
+    bool stencil = has_stencil(r);
+    uint32_t pw = r.scale.x(r.width), ph = r.scale.y(r.height);
+    size_t pixels = (size_t)r.width * r.height, host = (size_t)pw * ph;
+    Resample q = resample(r.scale, pw, ph);
+    q.src_width = r.width;
+    q.src_height = r.height;
+    q.src_pitch = r.width;
+    q.dst_pitch = pw;
+    id<MTLBuffer> source = nil, stencil_source = nil;
+    if (!r.depth && r.bpp == 4) {
+        // As the guest lays it out, pending write-backs applied.
+        source = pending ? guest_image(m, r.domain, r.offset, r.bytes, base, r.bytes)
+                         : staging(m, r.bytes);
+        if (!source) return false;
+        if (!pending) memcpy(source.contents, base, r.bytes);
+        q.src_pitch = r.pitch / 4;
+    } else if (!r.depth) {
+        // G8B8 expands to A=1, R=0, G:B from the guest's 16 bits.
+        source = staging(m, pixels * 4);
+        if (!source) return false;
+        uint32_t *out = static_cast<uint32_t *>(source.contents);
+        for (uint32_t y = 0; y < r.height; ++y) {
+            const uint8_t *row = base + (size_t)y * r.pitch;
+            for (uint32_t x = 0; x < r.width; ++x) {
+                uint16_t packed;
+                memcpy(&packed, row + (size_t)x * 2, 2);
+                out[(size_t)y * r.width + x] = 0xff000000u | packed;
+            }
+        }
+    } else {
+        source = staging(m, pixels * sizeof(float));
+        stencil_source = stencil ? staging(m, pixels) : nil;
+        if (!source || (stencil && !stencil_source)) return false;
+        float *values = static_cast<float *>(source.contents);
+        uint8_t *stencils = stencil ? static_cast<uint8_t *>(stencil_source.contents) : nullptr;
+        double maximum = depth_maximum(r.format);
+        for (uint32_t y = 0; y < r.height; ++y) {
+            const uint8_t *row = base + (size_t)y * r.pitch;
+            for (uint32_t x = 0; x < r.width; ++x) {
+                uint32_t packed = 0;
+                memcpy(&packed, row + (size_t)x * r.bpp, r.bpp);
+                size_t i = (size_t)y * r.width + x;
+                values[i] = (float)((double)(r.format == 1 ? packed : packed >> 8) / maximum);
+                if (stencils) stencils[i] = (uint8_t)packed;
+            }
+        }
+    }
+    id<MTLBuffer> plane = private_buffer(m, host * 4);
+    id<MTLBuffer> stencil_plane = stencil ? private_buffer(m, host) : nil;
+    if (!plane || (stencil && !stencil_plane)) return false;
+    id<MTLComputeCommandEncoder> encoder = compute_encoder(m);
+    if (!encoder) return false;
+    [encoder setBuffer:source offset:0 atIndex:0];
+    [encoder setBuffer:plane offset:0 atIndex:1];
+    dispatch(encoder, m->upscale_word, q);
+    if (stencil) {
+        Resample bytes = q;
+        bytes.src_pitch = r.width;
+        [encoder setBuffer:stencil_source offset:0 atIndex:0];
+        [encoder setBuffer:stencil_plane offset:0 atIndex:1];
+        dispatch(encoder, m->upscale_byte, bytes);
+    }
+    [encoder endEncoding];
+    id<MTLBlitCommandEncoder> blit = blit_encoder(m);
+    if (!blit) return false;
+    MTLSize size = {pw, ph, 1};
+    [blit copyFromBuffer:plane sourceOffset:0 sourceBytesPerRow:(NSUInteger)pw * 4
+       sourceBytesPerImage:host * 4 sourceSize:size toTexture:r.texture destinationSlice:0
+          destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                   options:stencil ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
+    if (stencil)
+        [blit copyFromBuffer:stencil_plane sourceOffset:0 sourceBytesPerRow:pw
+           sourceBytesPerImage:host sourceSize:size toTexture:r.texture destinationSlice:0
+              destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                       options:MTLBlitOptionStencilFromDepthStencil];
+    [blit endEncoding];
+    ++(r.depth ? m->depth_loads : m->color_loads);
+    ++r.version;
+    r.stale = false;
     return true;
 }
 
@@ -1206,6 +1499,7 @@ static bool load(Ma2MetalRenderer *m, Resident &r)
         return false;
     }
     retire(m);
+    if (!r.scale.unit()) return load_scaled(m, r, base);
     if (pending_overlap(m, r.domain, r.offset, r.bytes)) {
         if (deferrable(r)) {
             // Guest RAM is not current yet: load from its image, in command order.
@@ -1302,18 +1596,25 @@ static bool load(Ma2MetalRenderer *m, Resident &r)
  * so a discarded frame never publishes half of its results. */
 static bool sync_surfaces(Ma2MetalRenderer *m)
 {
-    // Every depth readback rides in the frame's command buffer: one wait.
+    // Every depth readback, and every scaled colour reduction, rides in the
+    // frame's command buffer: one wait.
     std::vector<DepthReadback> readbacks;
-    for (auto &surface : m->surfaces)
-        if (surface->depth && !surface->dirty.empty()) {
+    std::vector<std::pair<Resident *, ColorReadback>> colors;
+    for (auto &surface : m->surfaces) {
+        if (surface->dirty.empty()) continue;
+        if (surface->depth) {
             readbacks.emplace_back();
             if (!encode_depth_readback(m, *surface, readbacks.back())) return false;
+        } else {
+            colors.emplace_back(surface.get(), ColorReadback());
+            if (!encode_color_readback(m, *surface, colors.back().second)) return false;
         }
+    }
     if (!finish(m, WaitSync)) return false;
     for (const DepthReadback &readback : readbacks)
         if (!complete_depth_readback(m, readback)) return false;
-    for (auto &surface : m->surfaces)
-        if (!surface->depth && !write_back_color(m, *surface)) return false;
+    for (const auto &color : colors)
+        if (!write_back_color(m, *color.first, color.second)) return false;
     return true;
 }
 
@@ -1368,14 +1669,16 @@ static MTLPixelFormat surface_format(bool depth, uint32_t format)
     return format == 2 ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
 }
 
+/* width x height host pixels; colour the CPU reads and writes directly is
+ * shared, a scaled surface's is private. */
 static id<MTLTexture> surface_texture(Ma2MetalRenderer *m, bool depth, uint32_t format,
-                                      uint32_t width, uint32_t height)
+                                      uint32_t width, uint32_t height, bool scaled)
 {
     MTLTextureDescriptor *desc = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:surface_format(depth, format)
                                     width:width height:height mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    desc.storageMode = depth ? MTLStorageModePrivate : MTLStorageModeShared;
+    desc.storageMode = depth || scaled ? MTLStorageModePrivate : MTLStorageModeShared;
     id<MTLTexture> texture = [m->device newTextureWithDescriptor:desc];
     if (!texture) fail(m, Failure::Resource, depth ? "resident depth texture" : "resident color texture");
     return texture;
@@ -1383,14 +1686,27 @@ static id<MTLTexture> surface_texture(Ma2MetalRenderer *m, bool depth, uint32_t 
 
 static uint32_t texture_extent(uint32_t needed)
 {
-    return std::min(kMaxExtent, std::max(kMinTargetExtent, (needed + 63u) & ~63u));
+    return std::min(kMaxPixelExtent, std::max(kMinTargetExtent, (needed + 63u) & ~63u));
 }
 
-/* Find or create the resident surface for a guest range. *declined is set
- * when the surface cannot be represented; no GPU command has been issued. */
+/* The scale a colour surface is drawn at: the scene's for a linear surface
+ * of scene width, guest resolution otherwise or past Metal's texture limit.
+ * A depth surface takes its colour target's. */
+static Scale surface_scale(const Ma2MetalRenderer *m, uint32_t width, uint32_t height, bool swizzled)
+{
+    Scale scale = !swizzled && width >= kSceneWidth ? m->scene : Scale();
+    if (std::ceil(scale.fx(width)) > kMaxPixelExtent || std::ceil(scale.fy(height)) > kMaxPixelExtent)
+        return Scale();
+    return scale;
+}
+
+/* Find or create the resident surface for a guest range at a scale. One at
+ * another scale is written back and replaced. *declined is set when the
+ * surface cannot be represented; no GPU command has been issued. */
 static Resident *resident(Ma2MetalRenderer *m, bool depth, uint32_t va, uint32_t pitch,
                           uint32_t bpp, uint32_t format, uint32_t height,
-                          const Resident *keep, bool &declined, bool swizzled = false)
+                          const Resident *keep, bool &declined, bool swizzled,
+                          const Scale &scale)
 {
     declined = false;
     uint32_t width = pitch / bpp;
@@ -1398,6 +1714,10 @@ static Resident *resident(Ma2MetalRenderer *m, bool depth, uint32_t va, uint32_t
         Resident &r = *surface;
         if (r.depth != depth || r.va != va || r.pitch != pitch || r.format != format ||
             r.swizzled != swizzled) continue;
+        if (r.scale != scale) {
+            ++m->rescales;
+            break;
+        }
         if (r.height >= height) {
             if (r.stale && !load(m, r)) return nullptr;
             return &r;
@@ -1439,7 +1759,11 @@ static Resident *resident(Ma2MetalRenderer *m, bool depth, uint32_t va, uint32_t
     r->depth = depth;
     r->swizzled = swizzled;
     r->serial = ++m->resident_ids;
-    r->texture = surface_texture(m, depth, format, texture_extent(width), texture_extent(height));
+    r->scale = scale;
+    r->texture = surface_texture(m, depth, format,
+                                 texture_extent((uint32_t)std::ceil(scale.fx(width))),
+                                 texture_extent((uint32_t)std::ceil(scale.fy(height))),
+                                 !scale.unit());
     if (!r->texture || !load(m, *r)) return nullptr;
     m->surfaces.push_back(std::move(r));
     return m->surfaces.back().get();
@@ -1454,7 +1778,8 @@ static bool match_attachments(Ma2MetalRenderer *m, Resident *color, Resident *de
     for (Resident *r : {color, depth}) {
         if (r->texture.width == w && r->texture.height == h) continue;
         if (!finish(m, WaitResize) || !write_back(m, *r, WaitResize)) return false;
-        r->texture = surface_texture(m, r->depth, r->format, (uint32_t)w, (uint32_t)h);
+        r->texture = surface_texture(m, r->depth, r->format, (uint32_t)w, (uint32_t)h,
+                                     !r->scale.unit());
         if (!r->texture || !load(m, *r)) return false;
     }
     return true;
@@ -1502,7 +1827,8 @@ static void set_visibility(Ma2MetalRenderer *m, bool counted)
             uint64_t &busy = m->visibility_busy[slot / kVisibilityHalf];
             busy = std::max(busy, current_serial(m));
             static_cast<uint64_t *>(m->visibility.contents)[slot] = 0;
-            m->visibility_pending.push_back({slot, current_serial(m)});
+            const Resident *pass = m->pass_color ? m->pass_color : m->pass_depth;
+            m->visibility_pending.push_back({slot, current_serial(m), pass ? pass->scale.area() : 1.0});
             m->visibility_slot = (int)slot;
             m->visibility_counting = false;
         }
@@ -1944,7 +2270,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             "loads=%llu/%llu writebacks=%llu/%llu textures=%llu hit/%llu miss %.1fMB "
             "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu reports=%llu async "
             "present=%llu gpu/%llu cpu/%llu shown flips=%llu gpu-busy=%.1fms "
-            "passes=%llu render/%llu blit/%llu compute waits:%s declines:%s\n",
+            "passes=%llu render/%llu blit/%llu compute scene=%ux%u rescaled=%llu "
+            "waits:%s declines:%s\n",
             (unsigned long long)total, (unsigned long long)m->submissions,
             (unsigned long long)m->waits,
             (unsigned long long)m->clear_accepted, (unsigned long long)m->clear_declined,
@@ -1960,7 +2287,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)(m->presenter ? m->presenter->drawn.load() : 0),
             (unsigned long long)m->flips, gpu_busy * 1000.0,
             (unsigned long long)m->render_passes, (unsigned long long)m->blit_passes,
-            (unsigned long long)m->compute_passes, waits,
+            (unsigned long long)m->compute_passes, m->scene.x(kPresentWidth),
+            m->scene.y(kPresentHeight), (unsigned long long)m->rescales, waits,
             used ? declines : " none");
     if (m->special)
         fprintf(stderr,
@@ -2074,17 +2402,20 @@ static int clear_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, uint32_t mask,
     Resident *target = nullptr, *depth = nullptr;
     if (color_write) {
         target = resident(m, false, s->color_va, color_pitch(s, g), s->bpp, cformat, g.height,
-                          nullptr, declined, g.swizzled);
+                          nullptr, declined, g.swizzled,
+                          surface_scale(m, g.width, g.height, g.swizzled));
         if (!target) return declined && !m->failed ? 0 : 1;
     }
     if (depth_write || stencil_write) {
         uint32_t bpp, pitch;
         depth_pitch(s, g, bpp, pitch);
-        depth = resident(m, true, s->depth_va, pitch, bpp, zformat, g.height, target, declined);
+        depth = resident(m, true, s->depth_va, pitch, bpp, zformat, g.height, target, declined,
+                         false, target ? target->scale : surface_scale(m, pitch / bpp, g.height, false));
         if (!depth) return declined && !m->failed ? 0 : 1;
     }
 
     if (!begin_pass(m, target, depth)) return 1;
+    const Scale &scale = (target ? target : depth)->scale;
     // A reused pass may carry a depth attachment this clear does not touch.
     MTLPixelFormat depth_format = m->pass_depth ? m->pass_depth->texture.pixelFormat
                                                 : MTLPixelFormatInvalid;
@@ -2117,8 +2448,11 @@ static int clear_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, uint32_t mask,
     [m->encoder setRenderPipelineState:state];
     if (z_state) [m->encoder setDepthStencilState:z_state];
     if (stencil_write) [m->encoder setStencilReferenceValue:s->stencil_clear & 255u];
-    MTLViewport viewport = {(double)g.x, (double)g.y, (double)g.w, (double)g.h, 0, 1};
-    MTLScissorRect scissor = {g.x, g.y, g.w, g.h};
+    // Host pixels [x(g.x), x(g.x + g.w)) are exactly the guest rectangle's.
+    uint32_t hx = scale.x(g.x), hy = scale.y(g.y);
+    uint32_t hw = scale.x(g.x + g.w) - hx, hh = scale.y(g.y + g.h) - hy;
+    MTLViewport viewport = {(double)hx, (double)hy, (double)hw, (double)hh, 0, 1};
+    MTLScissorRect scissor = {hx, hy, hw, hh};
     [m->encoder setViewport:viewport];
     [m->encoder setScissorRect:scissor];
     [m->encoder setCullMode:MTLCullModeNone];
@@ -2413,7 +2747,7 @@ static void evict_textures(Ma2MetalRenderer *m)
  * dword's little-endian bytes are BGRA8's B,G,R,A, as LIN_A8R8G8B8 decodes. */
 static bool encode_depth_pack(Ma2MetalRenderer *m, Resident &source, SurfaceCopy &copy)
 {
-    uint32_t w = copy.width, h = copy.height;
+    uint32_t w = copy.pixel_width, h = copy.pixel_height;
     size_t pixels = (size_t)w * h;
     if (!copy.depth) {
         copy.depth = [m->device newBufferWithLength:pixels * 4 options:MTLResourceStorageModePrivate];
@@ -2507,6 +2841,14 @@ static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
         copy.offset = t.offset; copy.width = t.width; copy.height = t.height;
         copy.pitch = t.pitch; copy.color = t.color;
     }
+    // The copy keeps the source's host pixels; samplers address it normalised.
+    uint32_t pixel_width = source->scale.x(t.width), pixel_height = source->scale.y(t.height);
+    if (copy.pixel_width != pixel_width || copy.pixel_height != pixel_height) {
+        copy.texture = nil;
+        copy.depth = copy.stencil = copy.packed = nil;
+        copy.pixel_width = pixel_width;
+        copy.pixel_height = pixel_height;
+    }
     if (copy.texture && copy.source == source->serial && copy.version == source->version) {
         ++m->surface_copy_hits;
         out = copy.texture;
@@ -2515,7 +2857,7 @@ static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
     if (!copy.texture) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                        width:t.width height:t.height mipmapped:NO];
+                                        width:pixel_width height:pixel_height mipmapped:NO];
         desc.usage = MTLTextureUsageShaderRead;
         desc.storageMode = MTLStorageModePrivate;
         if (t.color == 0x1E || t.color == 0x07)
@@ -2533,7 +2875,7 @@ static int resolve_resident(Ma2MetalRenderer *m, const TextureUpload &upload,
         id<MTLBlitCommandEncoder> blit = blit_encoder(m);
         if (!blit) return -1;
         [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
+                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(pixel_width, pixel_height, 1)
                     toTexture:copy.texture destinationSlice:0 destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
@@ -3232,13 +3574,15 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
     }
     bool declined = false;
     Resident *target = resident(m, false, s->color_va, color_pitch(s, g), s->bpp, cformat, g.height,
-                                nullptr, declined, g.swizzled);
+                                nullptr, declined, g.swizzled,
+                                surface_scale(m, g.width, g.height, g.swizzled));
     if (!target) return declined && !m->failed ? decline(m, DeclineSurface) : 1;
     Resident *depth = nullptr;
     if (needs_depth) {
         uint32_t bpp, pitch;
         depth_pitch(s, g, bpp, pitch);
-        depth = resident(m, true, s->depth_va, pitch, bpp, zformat, g.height, target, declined);
+        depth = resident(m, true, s->depth_va, pitch, bpp, zformat, g.height, target, declined,
+                         false, target->scale);
         if (!depth) return declined && !m->failed ? decline(m, DeclineAlias) : 1;
     }
     __strong id<MTLBuffer> vertex_buffer = nil, index_buffer = nil;
@@ -3298,8 +3642,12 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
         }
     }
     if (s->depth_test) [encoder setFragmentBytes:&viewport length:sizeof(viewport) atIndex:0];
-    MTLViewport metal_viewport = {0, 0, (double)g.width, (double)g.height, 0, 1};
-    MTLScissorRect scissor = {g.x, g.y, g.w, g.h};
+    // Guest coordinates (Viewport) map onto the target's host pixels; the
+    // scissor covers exactly the host pixels of the guest clip rectangle.
+    const Scale &scale = target->scale;
+    MTLViewport metal_viewport = {0, 0, scale.fx(g.width), scale.fy(g.height), 0, 1};
+    uint32_t hx = scale.x(g.x), hy = scale.y(g.y);
+    MTLScissorRect scissor = {hx, hy, scale.x(g.x + g.w) - hx, scale.y(g.y + g.h) - hy};
     [encoder setViewport:metal_viewport];
     [encoder setScissorRect:scissor];
     [encoder setDepthClipMode:s->z_clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
@@ -3520,11 +3868,31 @@ static void invalidate_callback(void *context, uint32_t va)
     });
 }
 
+/* Scene surfaces' scale from the host's render extent. Surfaces at another
+ * scale are replaced as they are next drawn. */
+static void update_scene_scale(Ma2MetalRenderer *m)
+{
+    Scale scale;
+    unsigned width = 0, height = 0;
+    if (m->render_extent) m->render_extent(kPresentWidth, kPresentHeight, &width, &height);
+    if (width >= kPresentWidth && height >= kPresentHeight &&
+        width <= kMaxPixelExtent && height <= kMaxPixelExtent) {
+        unsigned gx = std::gcd(width, (unsigned)kPresentWidth);
+        unsigned gy = std::gcd(height, (unsigned)kPresentHeight);
+        scale = {width / gx, kPresentWidth / gx, height / gy, kPresentHeight / gy};
+    }
+    if (scale == m->scene) return;
+    m->scene = scale;
+    fprintf(stderr, "[NV2A-METAL] scene surfaces render at %ux%u (guest %ux%u)\n",
+            scale.x(kPresentWidth), scale.y(kPresentHeight), kPresentWidth, kPresentHeight);
+}
+
 /* The end of a frame: submit it, and wait only if the GPU is
  * kFramesInFlight frames behind. */
 static void flip_callback(void *context, uint32_t, uint32_t)
 {
     Ma2MetalRenderer *m = static_cast<Ma2MetalRenderer *>(context);
+    update_scene_scale(m);
     ++m->epoch;
     ++m->flips;
     if (m->memo.size() > 16384) m->memo.clear();
@@ -3637,10 +4005,14 @@ static bool present_gpu(Ma2MetalRenderer *m, uint32_t va, uint32_t pitch)
         }
     }
     PresentSlot &target = p->slots[slot];  // Writing: this thread's alone
+    // The scanout's host pixels: a scaled frame reaches the window whole.
+    uint32_t width = source->scale.x(kPresentWidth), height = source->scale.y(kPresentHeight);
+    if (target.texture && (target.texture.width != width || target.texture.height != height))
+        target.texture = nil;
     if (!target.texture) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                        width:kPresentWidth height:kPresentHeight mipmapped:NO];
+                                        width:width height:height mipmapped:NO];
         desc.usage = MTLTextureUsageShaderRead;
         desc.storageMode = MTLStorageModePrivate;
         target.texture = [m->device newTextureWithDescriptor:desc];
@@ -3657,7 +4029,7 @@ static bool present_gpu(Ma2MetalRenderer *m, uint32_t va, uint32_t pitch)
     }
     [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0
              sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(kPresentWidth, kPresentHeight, 1)
+               sourceSize:MTLSizeMake(width, height, 1)
                 toTexture:target.texture destinationSlice:0 destinationLevel:0
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
@@ -3716,8 +4088,10 @@ static int visibility_report_callback(void *context, void *report, uint32_t cpu_
         r.base = (uint64_t)cpu_count + m->visibility_resolved;
         r.guest = static_cast<uint8_t *>(report);
         r.slots.reserve(m->visibility_pending.size());
+        r.areas.reserve(m->visibility_pending.size());
         for (const VisibilitySlot &v : m->visibility_pending) {
             r.slots.push_back(v.slot);
+            r.areas.push_back(v.area);
             uint64_t &busy = m->visibility_busy[v.slot / kVisibilityHalf];
             busy = std::max(busy, r.serial);
         }
@@ -3812,6 +4186,15 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             id<MTLFunction> pack_depth = [m->library newFunctionWithName:@"ma2_pack_depth"];
             if (pack_depth)
                 m->pack_depth = [m->device newComputePipelineStateWithFunction:pack_depth error:&error];
+            auto kernel = [&](NSString *name) -> id<MTLComputePipelineState> {
+                id<MTLFunction> function = [m->library newFunctionWithName:name];
+                return function ? [m->device newComputePipelineStateWithFunction:function error:&error] : nil;
+            };
+            m->upscale_word = kernel(@"ma2_upscale_word");
+            m->upscale_byte = kernel(@"ma2_upscale_byte");
+            m->reduce_word = kernel(@"ma2_reduce_word");
+            m->reduce_byte = kernel(@"ma2_reduce_byte");
+            m->reduce_color = kernel(@"ma2_reduce_color");
             m->pipelines = [[NSMutableDictionary alloc] init];
             m->samplers = [[NSMutableDictionary alloc] init];
             m->depth_states = [[NSMutableDictionary alloc] init];
@@ -3837,7 +4220,9 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
             m->white_sampler = [m->device newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
             if (!m->vertex || !m->color || !m->color_depth || !m->shaded ||
                 !m->shaded_depth || !m->clear_vertex || !m->clear_color || !m->clear_depth ||
-                !m->clear || !m->pack_depth || !m->pipelines || !m->samplers || !m->depth_states ||
+                !m->clear || !m->pack_depth || !m->upscale_word || !m->upscale_byte ||
+                !m->reduce_word || !m->reduce_byte || !m->reduce_color ||
+                !m->pipelines || !m->samplers || !m->depth_states ||
                 !m->visibility || !m->white || !m->white_cube ||
                 !m->white_volume || !m->white_sampler) {
                 fail(m, Failure::Shader, "entry points or renderer resources", error, false);
@@ -3887,6 +4272,14 @@ extern "C" void ma2_metal_backend(Ma2MetalRenderer *m, Nv2aBackend *backend)
     backend->present = present_gpu_callback;
 }
 
+extern "C" void ma2_metal_set_render_extent(Ma2MetalRenderer *m,
+                                            void (*extent)(unsigned, unsigned, unsigned *, unsigned *))
+{
+    if (!m) return;
+    m->render_extent = extent;
+    update_scene_scale(m);
+}
+
 extern "C" int ma2_metal_attach_presenter(Ma2MetalRenderer *m, void *layer, void (*frame_ready)(void))
 {
     if (!m || !layer || m->failed || m->presenter) return 0;
@@ -3911,7 +4304,11 @@ extern "C" int ma2_metal_attach_presenter(Ma2MetalRenderer *m, void *layer, void
         nearest.minFilter = nearest.magFilter = MTLSamplerMinMagFilterNearest;
         nearest.sAddressMode = nearest.tAddressMode = MTLSamplerAddressModeClampToEdge;
         p->sampler = [m->device newSamplerStateWithDescriptor:nearest];
-        if (!p->queue || !p->vertex || !p->fragment || !p->sampler) {
+        MTLSamplerDescriptor *linear = [[MTLSamplerDescriptor alloc] init];
+        linear.minFilter = linear.magFilter = MTLSamplerMinMagFilterLinear;
+        linear.sAddressMode = linear.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        p->linear = [m->device newSamplerStateWithDescriptor:linear];
+        if (!p->queue || !p->vertex || !p->fragment || !p->sampler || !p->linear) {
             fprintf(stderr, "[NV2A-METAL] host presentation unavailable%s%s\n",
                     error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
             return 0;
@@ -3970,14 +4367,16 @@ extern "C" int ma2_metal_draw_layer(void *context, void *layer)
         id<MTLCommandBuffer> command = [p.queue commandBuffer];
         id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
         if (!command || !encoder) return -1;
-        double scale = std::min(size.width / kPresentWidth, size.height / kPresentHeight);
-        double w = std::floor(kPresentWidth * scale), h = std::floor(kPresentHeight * scale);
+        double fw = (double)frame.width, fh = (double)frame.height;
+        bool guest = frame.width == kPresentWidth && frame.height == kPresentHeight;
+        double scale = std::min(size.width / fw, size.height / fh);
+        double w = std::floor(fw * scale), h = std::floor(fh * scale);
         MTLViewport viewport = {std::floor((size.width - w) / 2), std::floor((size.height - h) / 2),
                                 w, h, 0, 1};
         [encoder setViewport:viewport];
         [encoder setRenderPipelineState:p.pipeline];
         [encoder setFragmentTexture:frame atIndex:0];
-        [encoder setFragmentSamplerState:p.sampler atIndex:0];
+        [encoder setFragmentSamplerState:guest ? p.sampler : p.linear atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
         [command presentDrawable:drawable];

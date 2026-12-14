@@ -34,6 +34,17 @@ void ma2_metal_backend(Ma2MetalRenderer *, Nv2aBackend *);
 const char *ma2_metal_last_error(const Ma2MetalRenderer *);
 int ma2_metal_destroy(Ma2MetalRenderer *);
 
+/* Render resolution. extent gives the host pixels of a guest scene surface
+ * (pc_display_render_extent's contract); it is read now and at every flip.
+ * Colour surfaces at least 640 guest pixels wide, and their depth buffers,
+ * are drawn at that size: guest coordinates are scaled, write-backs reduce
+ * colour by averaging and depth by its nearest sample, and visibility counts
+ * are reported in guest pixels. Without one every surface stays at guest
+ * resolution. Call on the executor thread, or before it starts. */
+void ma2_metal_set_render_extent(Ma2MetalRenderer *,
+                                 void (*extent)(unsigned width, unsigned height,
+                                                unsigned *pixel_width, unsigned *pixel_height));
+
 /* Host-owned presentation. Attach on the guest thread before the executor
  * starts, with the window's CAMetalLayer and a callback that any thread may
  * call when a newer frame is ready; returns 0 (presenting through the CPU)

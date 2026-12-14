@@ -41,7 +41,7 @@ static int s_running, s_close_requested, s_mouse_captured;
 static SDL_Window *s_window;
 static SDL_Renderer *s_renderer;
 static SDL_Texture *s_texture;
-static unsigned s_texture_w, s_texture_h;
+static unsigned s_texture_w, s_texture_h, s_logical_w;
 static XboxFramebufferFormat s_texture_format;
 static Uint32 s_owned_sdl, s_frame_event;
 static char s_title[128] = "Xbox Recomp";
@@ -479,14 +479,27 @@ int xbox_FramebufferHostPump(unsigned timeout_ms)
             fprintf(stderr, "[FB] SDL texture creation failed: %s\n", SDL_GetError());
             return -1;
         }
-        if (SDL_SetTextureBlendMode(s_texture, SDL_BLENDMODE_NONE) != 0 ||
-            SDL_RenderSetLogicalSize(s_renderer, (int)frame.width, (int)frame.height) != 0) {
+        if (SDL_SetTextureBlendMode(s_texture, SDL_BLENDMODE_NONE) != 0) {
             fprintf(stderr, "[FB] SDL texture setup failed: %s\n", SDL_GetError());
             SDL_DestroyTexture(s_texture);
             s_texture = NULL;
             return -1;
         }
         s_texture_w = frame.width; s_texture_h = frame.height; s_texture_format = frame.format;
+        s_logical_w = 0;
+    }
+    /* A game drawing for a wider display keeps its guest extent: the frame
+     * is shown stretched to the display aspect, as the GPU presenter shows
+     * its scaled frames. */
+    unsigned logical_w = (unsigned)(frame.height *
+        pc_display_aspect((float)frame.width / (float)frame.height) + 0.5f);
+    if (logical_w < frame.width) logical_w = frame.width;
+    if (logical_w != s_logical_w) {
+        if (SDL_RenderSetLogicalSize(s_renderer, (int)logical_w, (int)frame.height) != 0) {
+            fprintf(stderr, "[FB] SDL logical size failed: %s\n", SDL_GetError());
+            return -1;
+        }
+        s_logical_w = logical_w;
     }
     if (SDL_UpdateTexture(s_texture, NULL, frame.pixels, (int)frame.pitch) != 0 ||
         SDL_RenderClear(s_renderer) != 0 ||
@@ -524,7 +537,7 @@ void xbox_FramebufferHostClose(void)
     if (s_renderer) SDL_DestroyRenderer(s_renderer);
     if (s_window) SDL_DestroyWindow(s_window);
     s_texture = NULL; s_renderer = NULL; s_window = NULL;
-    s_texture_w = s_texture_h = 0;
+    s_texture_w = s_texture_h = s_logical_w = 0;
     s_ui_script = NULL;
     s_ui_started = 0;
     s_ui_live = NULL;
