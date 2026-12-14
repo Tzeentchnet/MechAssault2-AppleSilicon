@@ -117,8 +117,33 @@ Where we are (2026-12-12, branch `apple-silicon/bringup`):
     draws, 605 variants compiled (36 s of background compile in total, none
     failed), 0.04% of draws on the generic shader. The pushbuffer thread
     (~4.2 ms of draw work a frame) is now the mission's limit.
-  - [ ] Keep compiled variants across launches (`MTLBinaryArchive`), so a
-    new state does not draw with the slower generic shader first.
+  - [x] **Keep compiled variants across launches** (2026-12-14). The
+    renderer keeps a list of every vertex program (as NV2A words) and
+    fragment variant (`PipelineRecipe` + `FragmentSpec`) it has compiled in
+    `~/Library/Caches/MechAssault2/metal-shaders.bin`
+    (`ma2_metal_open_cache`). At launch, before the executor starts, all of
+    them begin compiling in the background, so later draws find them ready.
+    The file is saved at most every ten seconds while it changes (the guest
+    still has no clean shutdown) and at destroy. It is written whole and
+    renamed into place. A changed combiner shader source, a bad checksum or
+    a malformed record makes the renderer ignore the file and replace it.
+    `RECOMP_METAL_CACHE=0` turns it off; `metal_backend_shader_cache` checks
+    that a second renderer draws specialised at its first draw, and that a
+    damaged file is replaced.
+    First mission at 1080p: without the file, 1,084 generic draws and 626
+    variants + 393 programs compiled on demand. With it: all 1,019
+    compiled 62 ms after launch, 5 generic draws (states new to that run,
+    then added), program compile time 145 -> 15 ms. Frame rate is
+    unchanged (97.7 vs 99.5 FPS median, within run-to-run variation).
+    *Why not `MTLBinaryArchive`:* Metal's per-app shader cache already
+    keeps the compiled code (a warm launch compiles 626 variants in
+    ~60 ms). An archive only helps on a first launch, if it ships with the
+    app. We cannot ship one, since the shaders come from the user's disc.
+    Apple's header advises against updating archives at runtime, and they
+    go stale with OS updates just like the system cache. Archives do work
+    with source-compiled libraries and specialised functions
+    (`MTLPipelineOptionFailOnBinaryArchiveMiss` found all 40 test
+    pipelines), so this stays an option.
 
 Why declines matter: each declined draw falls back to the CPU rasterizer. That
 needs a full GPU sync, a write-back to guest memory and a reload, so one
@@ -254,10 +279,11 @@ per-frame sync, uploads and vertex work (Phase 3).
   - [ ] Triangle decomposition in `draw_impl` is the next pushbuffer cost
     (write indices straight into the upload ring; strips could draw as
     Metal strips).
-- [ ] **Pipeline-state cache keyed by a compact state hash.** Keep it in
-  memory, and also on disk with `MTLBinaryArchive`, so a second launch does
-  not compile shaders mid-frame. recompose ships persistent SPIR-V and
-  pipeline caches next to the executable for the same reason.
+- [x] **Pipeline-state cache keyed by a compact state hash.** In memory,
+  and on disk as a list of states that compiles at launch (Phase 3's
+  shader cache; Metal's own cache keeps the code). recompose ships
+  persistent SPIR-V and pipeline caches next to the executable for the
+  same reason.
 
 ## Phase 4: Textures and uploads
 
