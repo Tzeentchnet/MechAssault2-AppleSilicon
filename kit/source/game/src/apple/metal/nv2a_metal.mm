@@ -30,9 +30,12 @@ extern "C" {
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /*
@@ -440,6 +443,38 @@ struct SpecialCache {
     std::atomic<uint64_t> compiled{0}, failed{0}, compile_us{0};
 };
 
+/* Everything a draw pipeline is built from apart from its functions: it
+ * names the pipeline, and with a FragmentSpec it is a record of the shader
+ * cache. program is 1 for a generated vertex function (program_hash). */
+struct PipelineRecipe {
+    uint32_t depth_test, blend_enable, blend_src, blend_dst, blend_equation, color_mask;
+    uint32_t cformat, depth_format, write_depth, program;
+    uint64_t program_hash;
+};
+static_assert(sizeof(PipelineRecipe) == 48, "PipelineRecipe is stored without padding");
+
+/* The shader cache (ma2_metal_open_cache): the vertex programs and fragment
+ * variants compiled so far, kept on disk so a later launch compiles them
+ * before its first draws. Metal's own per-app cache keeps their compiled
+ * code, which makes those compiles quick; this keeps the list. The serial
+ * queue owns the lists and the file. */
+struct ShaderStore {
+    __strong dispatch_queue_t queue = nil;
+    int directory = -1;
+    uint64_t shader_hash = 0;
+    std::vector<std::vector<uint32_t>> programs;  // count, context_write, words
+    std::unordered_set<uint64_t> program_hashes;
+    std::vector<std::pair<PipelineRecipe, FragmentSpec>> variants;
+    std::unordered_set<uint64_t> variant_hashes;
+    bool write_failed = false;
+    std::atomic<bool> dirty{false};
+    std::atomic<int64_t> warming{0};  // prewarm compiles not yet finished
+    ~ShaderStore()
+    {
+        if (directory >= 0) close(directory);
+    }
+};
+
 /* Uniforms of a generated vertex function (ProgramConstants in MSL). */
 struct ProgramConstants {
     Float4 c[NV2A_VSH_CONSTANTS];
@@ -583,6 +618,8 @@ struct Ma2MetalRenderer {
     // 2 compiled before the first draw that needs one.
     int specialise = 1;
     std::shared_ptr<SpecialCache> special;
+    std::shared_ptr<ShaderStore> store;
+    std::chrono::steady_clock::time_point store_saved;
     uint64_t special_draws = 0, generic_draws = 0;
     bool program_attempt = false;  // declines count as program declines
     uint64_t program_accepted = 0, program_declined = 0;
@@ -1944,25 +1981,24 @@ static MTLColorWriteMask surface_write_mask(uint32_t format, MTLColorWriteMask m
 
 /* The descriptor of a draw pipeline with the given fragment function; nil if
  * the blend state has no Metal equivalent. */
-static MTLRenderPipelineDescriptor *describe_pipeline(const Nv2aGpuState *s, MTLPixelFormat depth,
+static MTLRenderPipelineDescriptor *describe_pipeline(const PipelineRecipe &r,
                                                       id<MTLFunction> vertex,
                                                       id<MTLFunction> fragment)
 {
-    uint32_t cformat = s->format & 15u;
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
     desc.vertexFunction = vertex;
     desc.fragmentFunction = fragment;
-    attachment_formats(desc, depth);
+    attachment_formats(desc, (MTLPixelFormat)r.depth_format);
     MTLRenderPipelineColorAttachmentDescriptor *attachment = desc.colorAttachments[0];
     attachment.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    attachment.writeMask = surface_write_mask(cformat, color_write_mask(s->color_mask));
-    attachment.blendingEnabled = s->blend_enable != 0;
-    if (s->blend_enable) {
+    attachment.writeMask = surface_write_mask(r.cformat, color_write_mask(r.color_mask));
+    attachment.blendingEnabled = r.blend_enable != 0;
+    if (r.blend_enable) {
         MTLBlendFactor sr, sa, dr, da;
         MTLBlendOperation op;
-        if (!blend_factor(s->blend_src, sr, sa, false) ||
-            !blend_factor(s->blend_dst, dr, da, true) ||
-            !blend_operation(s->blend_equation, op)) return nil;
+        if (!blend_factor(r.blend_src, sr, sa, false) ||
+            !blend_factor(r.blend_dst, dr, da, true) ||
+            !blend_operation(r.blend_equation, op)) return nil;
         attachment.sourceRGBBlendFactor = sr;
         attachment.sourceAlphaBlendFactor = sa;
         attachment.destinationRGBBlendFactor = dr;
@@ -2008,34 +2044,95 @@ static bool same_spec(const FragmentSpec &a, const FragmentSpec &b)
     return memcmp(&a, &b, sizeof(a)) == 0;
 }
 
-/* The specialised pipeline for spec under the generic pipeline's key, or
- * nil while it compiles (or if it failed): the caller then draws with the
- * generic one. */
-static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, NSString *key,
-                                                   const FragmentSpec &spec,
-                                                   const Nv2aGpuState *s, MTLPixelFormat depth,
-                                                   id<MTLFunction> vertex, bool write_depth)
+static PipelineRecipe pipeline_recipe(const Nv2aGpuState *s, MTLPixelFormat depth, bool program,
+                                      uint64_t program_hash, bool write_depth)
 {
-    const char *text = key.UTF8String;
-    size_t length = strlen(text);
-    uint64_t hash = hash_bytes(&spec, sizeof(spec), hash_bytes(text, length, 0x6d61327370656331ull));
-    auto found = m->special->entries.find(hash);
-    if (found != m->special->entries.end()) {
-        SpecialPipeline &entry = *found->second;
-        if (entry.state.load(std::memory_order_acquire) != SpecialPipeline::Ready ||
-            !same_spec(entry.spec, spec) || entry.key != text) return nil;
-        return entry.pipeline;
-    }
-    if (m->special->entries.size() >= 4096) m->special->entries.clear();
-    std::shared_ptr<SpecialPipeline> entry = std::make_shared<SpecialPipeline>();
-    entry->spec = spec;
-    entry->key.assign(text, length);
-    m->special->entries.emplace(hash, entry);
-    MTLRenderPipelineDescriptor *desc = describe_pipeline(s, depth, vertex, nil);
+    PipelineRecipe r = {};
+    r.depth_test = s->depth_test != 0;
+    r.blend_enable = s->blend_enable != 0;
+    r.blend_src = s->blend_src;
+    r.blend_dst = s->blend_dst;
+    r.blend_equation = s->blend_equation;
+    r.color_mask = s->color_mask;
+    r.cformat = s->format & 15u;
+    r.depth_format = (uint32_t)depth;
+    r.write_depth = write_depth;
+    r.program = program;
+    r.program_hash = program ? program_hash : 0;
+    return r;
+}
+
+/* The key of the generic pipeline in the pipeline cache. */
+static NSString *pipeline_key(const PipelineRecipe &r, bool shaded)
+{
+    return [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u:%c%llx",
+        r.depth_test, r.blend_enable, r.blend_src, r.blend_dst, r.blend_equation,
+        r.color_mask, shaded, (unsigned long)r.depth_format, r.cformat,
+        r.program ? 'p' : 'f', (unsigned long long)r.program_hash];
+}
+
+static uint64_t special_hash(const char *key, size_t length, const FragmentSpec &spec)
+{
+    return hash_bytes(&spec, sizeof(spec), hash_bytes(key, length, 0x6d61327370656331ull));
+}
+
+static constexpr size_t kSpecialEntries = 16384;
+static constexpr size_t kStoredPrograms = 2048, kStoredVariants = 4096;
+
+static uint64_t variant_hash(const PipelineRecipe &r, const FragmentSpec &spec)
+{
+    return hash_bytes(&spec, sizeof(spec), hash_bytes(&r, sizeof(r), 0x6d61327661726e74ull));
+}
+
+/* Record a compiled variant in the shader cache. Any thread. */
+static void store_variant(const std::shared_ptr<ShaderStore> &store, const PipelineRecipe &r,
+                          const FragmentSpec &spec)
+{
+    std::shared_ptr<ShaderStore> s = store;
+    std::pair<PipelineRecipe, FragmentSpec> record(r, spec);
+    uint64_t hash = variant_hash(r, spec);
+    dispatch_async(s->queue, ^{
+        if (s->variants.size() >= kStoredVariants || !s->variant_hashes.insert(hash).second) return;
+        s->variants.push_back(record);
+        s->dirty.store(true, std::memory_order_relaxed);
+    });
+}
+
+/* What compiling a fragment variant needs. Completion handlers keep it, so
+ * it holds nothing of the renderer itself. */
+struct VariantCompiler {
+    __strong id<MTLDevice> device = nil;
+    __strong id<MTLLibrary> library = nil;
+    std::shared_ptr<SpecialCache> cache;
+    std::shared_ptr<ShaderStore> store;
+    bool sync = false;
+};
+
+static VariantCompiler variant_compiler(const Ma2MetalRenderer *m)
+{
+    VariantCompiler c;
+    c.device = m->device;
+    c.library = m->library;
+    c.cache = m->special;
+    c.store = m->store;
+    c.sync = m->specialise == 2;
+    return c;
+}
+
+/* Compile entry's specialised pipeline for r with vertex, in the background
+ * unless c.sync, then call finished (if given) on whichever thread
+ * completed it. */
+static void compile_variant(const VariantCompiler &c, const std::shared_ptr<SpecialPipeline> &entry,
+                            const PipelineRecipe &r, id<MTLFunction> vertex,
+                            void (^finished)(void) = nil)
+{
+    MTLRenderPipelineDescriptor *desc = describe_pipeline(r, vertex, nil);
     if (!desc) {
         entry->state.store(SpecialPipeline::Failed, std::memory_order_release);
-        return nil;
+        if (finished) finished();
+        return;
     }
+    const FragmentSpec &spec = entry->spec;
     MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
     [values setConstantValue:spec.control type:MTLDataTypeUInt4 atIndex:0];
     [values setConstantValue:spec.final_words type:MTLDataTypeUInt4 atIndex:1];
@@ -2045,39 +2142,44 @@ static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, NSString
     [values setConstantValue:&spec.depth_clip type:MTLDataTypeUInt atIndex:5];
     for (unsigned i = 0; i < 8; ++i)
         [values setConstantValue:spec.programs[i] type:MTLDataTypeUInt4 atIndex:6 + i];
-    NSString *name = write_depth ? @"ma2_shaded_depth" : @"ma2_shaded";
-    std::shared_ptr<SpecialCache> cache = m->special;
+    NSString *name = r.write_depth ? @"ma2_shaded_depth" : @"ma2_shaded";
+    std::shared_ptr<SpecialCache> cache = c.cache;
+    std::shared_ptr<ShaderStore> store = c.store;
+    std::shared_ptr<SpecialPipeline> target = entry;
+    PipelineRecipe recipe = r;
     auto start = std::chrono::steady_clock::now();
     void (^done)(id<MTLRenderPipelineState>, NSError *) =
         ^(id<MTLRenderPipelineState> result, NSError *error) {
             auto elapsed = std::chrono::steady_clock::now() - start;
             cache->compile_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
             if (result) {
-                entry->pipeline = result;
+                target->pipeline = result;
                 ++cache->compiled;
-                entry->state.store(SpecialPipeline::Ready, std::memory_order_release);
-                return;
+                if (store) store_variant(store, recipe, target->spec);
+                target->state.store(SpecialPipeline::Ready, std::memory_order_release);
+            } else {
+                // The generic pipeline keeps drawing this state.
+                if (cache->failed++ < 4)
+                    fprintf(stderr, "[NV2A-METAL] fragment variant failed: %s\n",
+                            error ? error.localizedDescription.UTF8String : "no function");
+                target->state.store(SpecialPipeline::Failed, std::memory_order_release);
             }
-            // The generic pipeline keeps drawing this state.
-            if (cache->failed++ < 4)
-                fprintf(stderr, "[NV2A-METAL] fragment variant failed: %s\n",
-                        error ? error.localizedDescription.UTF8String : "no function");
-            entry->state.store(SpecialPipeline::Failed, std::memory_order_release);
+            if (finished) finished();
         };
-    if (m->specialise == 2) {
+    if (c.sync) {
         NSError *error = nil;
-        id<MTLFunction> function = [m->library newFunctionWithName:name constantValues:values error:&error];
+        id<MTLFunction> function = [c.library newFunctionWithName:name constantValues:values error:&error];
         id<MTLRenderPipelineState> result = nil;
         if (function) {
             desc.fragmentFunction = function;
-            result = [m->device newRenderPipelineStateWithDescriptor:desc error:&error];
+            result = [c.device newRenderPipelineStateWithDescriptor:desc error:&error];
         }
         done(result, error);
-        return result;
+        return;
     }
-    id<MTLDevice> device = m->device;
-    [m->library newFunctionWithName:name constantValues:values
-                  completionHandler:^(id<MTLFunction> function, NSError *error) {
+    id<MTLDevice> device = c.device;
+    [c.library newFunctionWithName:name constantValues:values
+                 completionHandler:^(id<MTLFunction> function, NSError *error) {
         if (!function) {
             done(nil, error);
             return;
@@ -2088,7 +2190,32 @@ static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, NSString
             done(result, failure);
         }];
     }];
-    return nil;
+}
+
+/* The specialised pipeline for spec under the generic pipeline's key, or
+ * nil while it compiles (or if it failed): the caller then draws with the
+ * generic one. */
+static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, NSString *key,
+                                                   const PipelineRecipe &r, const FragmentSpec &spec,
+                                                   id<MTLFunction> vertex)
+{
+    const char *text = key.UTF8String;
+    size_t length = strlen(text);
+    uint64_t hash = special_hash(text, length, spec);
+    auto found = m->special->entries.find(hash);
+    if (found != m->special->entries.end()) {
+        SpecialPipeline &entry = *found->second;
+        if (entry.state.load(std::memory_order_acquire) != SpecialPipeline::Ready ||
+            !same_spec(entry.spec, spec) || entry.key != text) return nil;
+        return entry.pipeline;
+    }
+    if (m->special->entries.size() >= kSpecialEntries) m->special->entries.clear();
+    std::shared_ptr<SpecialPipeline> entry = std::make_shared<SpecialPipeline>();
+    entry->spec = spec;
+    entry->key.assign(text, length);
+    m->special->entries.emplace(hash, entry);
+    compile_variant(variant_compiler(m), entry, r, vertex);
+    return entry->state.load(std::memory_order_acquire) == SpecialPipeline::Ready ? entry->pipeline : nil;
 }
 
 /* program is a generated vertex function (with its hash), or nil for the
@@ -2100,18 +2227,14 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
                                            const FragmentSpec *spec = nullptr)
 {
     bool shaded = s->use_rc || s->textured;
-    uint32_t cformat = s->format & 15u;
-    NSString *key = [NSString stringWithFormat:@"d%u:%u:%u:%u:%u:%u:%u:%lu:%u:%c%llx",
-        s->depth_test != 0, s->blend_enable != 0, s->blend_src, s->blend_dst,
-        s->blend_equation, s->color_mask, shaded, (unsigned long)depth, cformat,
-        program ? 'p' : 'f', program ? (unsigned long long)program_hash : 0ull];
-    id<MTLFunction> vertex = program ? program : m->vertex;
     // Without exact_depth the hardware writes the interpolated depth as a
     // float; with it the shader rounds it to the guest's integer value.
     bool write_depth = s->depth_test && m->exact_depth;
+    PipelineRecipe r = pipeline_recipe(s, depth, program != nil, program_hash, write_depth);
+    NSString *key = pipeline_key(r, shaded);
+    id<MTLFunction> vertex = program ? program : m->vertex;
     if (shaded && spec && m->special) {
-        id<MTLRenderPipelineState> special = special_pipeline(m, key, *spec, s, depth, vertex,
-                                                              write_depth);
+        id<MTLRenderPipelineState> special = special_pipeline(m, key, r, *spec, vertex);
         if (special) {
             ++m->special_draws;
             return special;
@@ -2125,7 +2248,7 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
 #ifdef MA2_METAL_TESTING
     if (write_depth) ++m->depth_write_pipelines;
 #endif
-    MTLRenderPipelineDescriptor *desc = describe_pipeline(s, depth, vertex, fragment);
+    MTLRenderPipelineDescriptor *desc = describe_pipeline(r, vertex, fragment);
     return desc ? make_pipeline(m, key, desc) : nil;
 }
 
@@ -3373,12 +3496,35 @@ static bool plan_fetch(const ProgramDraw &d, uint32_t inputs,
     return true;
 }
 
+static uint64_t program_hash(const Nv2aVshProgram *program)
+{
+    return hash_bytes(program->words, (size_t)program->count * sizeof(program->words[0]),
+                      program->count | (program->context_write ? 1ull << 32 : 0));
+}
+
+/* Record a compiled vertex program in the shader cache. Any thread. */
+static void store_program(const std::shared_ptr<ShaderStore> &store, uint64_t hash,
+                          const std::shared_ptr<std::vector<uint32_t>> &record)
+{
+    std::shared_ptr<ShaderStore> s = store;
+    std::shared_ptr<std::vector<uint32_t>> words = record;
+    dispatch_async(s->queue, ^{
+        if (s->programs.size() >= kStoredPrograms || !s->program_hashes.insert(hash).second) return;
+        s->programs.push_back(*words);
+        s->dirty.store(true, std::memory_order_relaxed);
+    });
+}
+
+/* Compile program's MSL translation into entry, then call ready (if given)
+ * with its function, or nil if it failed, on whichever thread completed it. */
 static void compile_program(Ma2MetalRenderer *m, const Nv2aVshProgram *program,
-                            const std::shared_ptr<VertexProgram> &entry)
+                            const std::shared_ptr<VertexProgram> &entry,
+                            void (^ready)(id<MTLFunction>) = nil)
 {
     std::string source;
     if (!ma2_metal_vsh_source(program, source)) {
         entry->state.store(VertexProgram::Failed, std::memory_order_release);
+        if (ready) ready(nil);
         return;
     }
     entry->inputs = ma2_metal_vsh_inputs(program);
@@ -3386,6 +3532,18 @@ static void compile_program(Ma2MetalRenderer *m, const Nv2aVshProgram *program,
                                             encoding:NSUTF8StringEncoding];
     std::shared_ptr<ProgramCache> cache = m->programs;
     std::shared_ptr<VertexProgram> target = entry;
+    std::shared_ptr<ShaderStore> store = m->store;
+    std::shared_ptr<std::vector<uint32_t>> record;
+    uint64_t hash = 0;
+    if (store) {
+        hash = program_hash(program);
+        record = std::make_shared<std::vector<uint32_t>>();
+        record->reserve(2 + (size_t)program->count * 4);
+        record->push_back(program->count);
+        record->push_back(program->context_write != 0);
+        for (uint32_t i = 0; i < program->count; ++i)
+            record->insert(record->end(), program->words[i], program->words[i] + 4);
+    }
     auto start = std::chrono::steady_clock::now();
     void (^done)(id<MTLLibrary>, NSError *) = ^(id<MTLLibrary> library, NSError *error) {
         id<MTLFunction> function = library ? [library newFunctionWithName:@"ma2_program_vertex"] : nil;
@@ -3394,14 +3552,16 @@ static void compile_program(Ma2MetalRenderer *m, const Nv2aVshProgram *program,
         if (function) {
             target->function = function;
             ++cache->compiled;
+            if (store) store_program(store, hash, record);
             target->state.store(VertexProgram::Ready, std::memory_order_release);
-            return;
+        } else {
+            // A generator bug, not a renderer failure: the CPU keeps this program.
+            if (cache->failed++ < 4)
+                fprintf(stderr, "[NV2A-METAL] vertex program compile failed: %s\n",
+                        error ? error.localizedDescription.UTF8String : "no entry point");
+            target->state.store(VertexProgram::Failed, std::memory_order_release);
         }
-        // A generator bug, not a renderer failure: the CPU keeps this program.
-        if (cache->failed++ < 4)
-            fprintf(stderr, "[NV2A-METAL] vertex program compile failed: %s\n",
-                    error ? error.localizedDescription.UTF8String : "no entry point");
-        target->state.store(VertexProgram::Failed, std::memory_order_release);
+        if (ready) ready(function);
     };
     if (!text) {
         done(nil, nil);
@@ -3420,8 +3580,7 @@ static std::shared_ptr<VertexProgram> vertex_program(Ma2MetalRenderer *m,
                                                      const Nv2aVshProgram *program,
                                                      uint64_t &hash)
 {
-    hash = hash_bytes(program->words, (size_t)program->count * sizeof(program->words[0]),
-                      program->count | (program->context_write ? 1ull << 32 : 0));
+    hash = program_hash(program);
     if (m->last_program && hash == m->last_program_hash) return m->last_program;
     std::shared_ptr<VertexProgram> entry;
     bool created = false;
@@ -3441,6 +3600,313 @@ static std::shared_ptr<VertexProgram> vertex_program(Ma2MetalRenderer *m,
     m->last_program_hash = hash;
     m->last_program = entry;
     return entry;
+}
+
+// ---------------------------------------------------------------------------
+// Shader cache on disk
+
+static const char kStoreFile[] = "metal-shaders.bin";
+static const char kStoreTemp[] = "metal-shaders.tmp";
+static const char kStoreMagic[8] = {'M', 'A', '2', 'S', 'H', 'D', 'R', 'S'};
+static constexpr uint32_t kStoreVersion = 1;
+static constexpr off_t kStoreBytes = 64 << 20;
+
+/* The file: this header, then each program (count, context_write, then
+ * count instructions of four words), then each variant (PipelineRecipe,
+ * FragmentSpec), all native-endian. */
+struct StoreHeader {
+    char magic[8];
+    uint32_t version, recipe_size, spec_size, programs, variants, reserved;
+    uint64_t shader_hash, payload_hash;
+};
+static_assert(sizeof(StoreHeader) == 48, "StoreHeader is stored without padding");
+
+/* Variants compile from the combiner shader's source, so a change to it
+ * retires the file. Programs are stored as NV2A words and translated again
+ * on load, and a FragmentSpec from older rules is harmless: no draw asks
+ * for it. */
+static uint64_t shader_source_hash()
+{
+    return hash_bytes(ma2_metal_shader_source, strlen(ma2_metal_shader_source),
+                      hash_bytes(ma2_metal_prelude_source, strlen(ma2_metal_prelude_source),
+                                 kStoreVersion));
+}
+
+static bool write_all(int fd, const void *data, size_t n)
+{
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    while (n) {
+        ssize_t done = write(fd, p, n);
+        if (done < 0 && errno == EINTR) continue;
+        if (done <= 0) return false;
+        p += done;
+        n -= (size_t)done;
+    }
+    return true;
+}
+
+/* Write the lists, replacing the file whole. On the store's queue. */
+static void save_store(ShaderStore &s)
+{
+    if (!s.dirty.exchange(false, std::memory_order_relaxed)) return;
+    std::vector<uint8_t> payload;
+    auto put = [&](const void *data, size_t n) {
+        const uint8_t *p = static_cast<const uint8_t *>(data);
+        payload.insert(payload.end(), p, p + n);
+    };
+    StoreHeader header = {};
+    memcpy(header.magic, kStoreMagic, sizeof(header.magic));
+    header.version = kStoreVersion;
+    header.recipe_size = sizeof(PipelineRecipe);
+    header.spec_size = sizeof(FragmentSpec);
+    header.shader_hash = s.shader_hash;
+    for (const std::vector<uint32_t> &program : s.programs)
+        put(program.data(), program.size() * sizeof(uint32_t));
+    header.programs = (uint32_t)s.programs.size();
+    for (const auto &variant : s.variants) {
+        // Useless without its vertex program, which a later save may add.
+        if (variant.first.program && !s.program_hashes.count(variant.first.program_hash)) continue;
+        put(&variant.first, sizeof(variant.first));
+        put(&variant.second, sizeof(variant.second));
+        ++header.variants;
+    }
+    header.payload_hash = hash_bytes(payload.data(), payload.size(), kStoreVersion);
+    int fd = openat(s.directory, kStoreTemp,
+                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && write_all(fd, &header, sizeof(header)) &&
+              write_all(fd, payload.data(), payload.size());
+    int saved_errno = errno;
+    if (fd >= 0 && close(fd) != 0 && ok) {
+        ok = false;
+        saved_errno = errno;
+    }
+    if (ok && renameat(s.directory, kStoreTemp, s.directory, kStoreFile) != 0) {
+        ok = false;
+        saved_errno = errno;
+    }
+    if (ok) return;
+    unlinkat(s.directory, kStoreTemp, 0);
+    s.dirty.store(true, std::memory_order_relaxed);  // the next save tries again
+    if (!s.write_failed) {
+        s.write_failed = true;
+        fprintf(stderr, "[NV2A-METAL] shader cache: cannot write %s: %s\n", kStoreFile,
+                strerror(saved_errno));
+    }
+}
+
+/* Read the lists a previous launch saved. A missing file is an empty
+ * cache; a damaged or outdated one is ignored and replaced at the next
+ * save. Before the store is shared. */
+static void load_store(ShaderStore &s)
+{
+    int fd = openat(s.directory, kStoreFile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat status;
+    std::vector<uint8_t> data;
+    bool ok = fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
+              status.st_uid == geteuid() && status.st_size >= (off_t)sizeof(StoreHeader) &&
+              status.st_size <= kStoreBytes;
+    if (ok) {
+        data.resize((size_t)status.st_size);
+        size_t got = 0;
+        while (got < data.size()) {
+            ssize_t n = read(fd, data.data() + got, data.size() - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        ok = got == data.size();
+    }
+    close(fd);
+    const char *problem = ok ? nullptr : "unreadable";
+    StoreHeader header = {};
+    const uint8_t *p = nullptr;
+    size_t left = 0;
+    if (ok) {
+        memcpy(&header, data.data(), sizeof(header));
+        p = data.data() + sizeof(header);
+        left = data.size() - sizeof(header);
+        if (memcmp(header.magic, kStoreMagic, sizeof(header.magic)) != 0 ||
+            header.version != kStoreVersion || header.recipe_size != sizeof(PipelineRecipe) ||
+            header.spec_size != sizeof(FragmentSpec) || header.shader_hash != s.shader_hash)
+            problem = "from another build";
+        else if (hash_bytes(p, left, kStoreVersion) != header.payload_hash)
+            problem = "damaged";
+    }
+    for (uint32_t i = 0; !problem && i < header.programs; ++i) {
+        uint32_t head[2];
+        if (left < sizeof(head)) {
+            problem = "damaged";
+            break;
+        }
+        memcpy(head, p, sizeof(head));
+        size_t bytes = (size_t)head[0] * 16;
+        if (head[0] == 0 || head[0] > NV2A_VSH_SLOTS || head[1] > 1 ||
+            left - sizeof(head) < bytes) {
+            problem = "damaged";
+            break;
+        }
+        std::vector<uint32_t> record(2 + (size_t)head[0] * 4);
+        memcpy(record.data(), p, sizeof(head) + bytes);
+        p += sizeof(head) + bytes;
+        left -= sizeof(head) + bytes;
+        // As program_hash() hashes an Nv2aVshProgram's words.
+        uint64_t hash = hash_bytes(record.data() + 2, bytes,
+                                   head[0] | (head[1] ? 1ull << 32 : 0));
+        if (s.programs.size() < kStoredPrograms && s.program_hashes.insert(hash).second)
+            s.programs.push_back(std::move(record));
+    }
+    for (uint32_t i = 0; !problem && i < header.variants; ++i) {
+        std::pair<PipelineRecipe, FragmentSpec> variant;
+        if (left < sizeof(variant.first) + sizeof(variant.second)) {
+            problem = "damaged";
+            break;
+        }
+        memcpy(&variant.first, p, sizeof(variant.first));
+        memcpy(&variant.second, p + sizeof(variant.first), sizeof(variant.second));
+        p += sizeof(variant.first) + sizeof(variant.second);
+        left -= sizeof(variant.first) + sizeof(variant.second);
+        const PipelineRecipe &r = variant.first;
+        if ((r.depth_format != MTLPixelFormatInvalid && r.depth_format != MTLPixelFormatDepth32Float &&
+             r.depth_format != MTLPixelFormatDepth32Float_Stencil8) ||
+            r.depth_test > 1 || r.blend_enable > 1 || r.write_depth > 1 || r.program > 1 ||
+            (!r.program && r.program_hash) ||
+            (r.program && !s.program_hashes.count(r.program_hash))) {
+            problem = "damaged";
+            break;
+        }
+        if (s.variants.size() < kStoredVariants &&
+            s.variant_hashes.insert(variant_hash(variant.first, variant.second)).second)
+            s.variants.push_back(variant);
+    }
+    if (!problem && left) problem = "damaged";
+    if (!problem) return;
+    s.programs.clear();
+    s.program_hashes.clear();
+    s.variants.clear();
+    s.variant_hashes.clear();
+    fprintf(stderr, "[NV2A-METAL] shader cache: ignoring %s (%s)\n", kStoreFile, problem);
+}
+
+/* Start compiling every stored program and variant the draws of this
+ * renderer could ask for, so they are ready before those draws. Before the
+ * executor starts: entries go into the executor-thread maps now, and only
+ * completion handlers touch them later. */
+static void prewarm(Ma2MetalRenderer *m)
+{
+    std::shared_ptr<ShaderStore> store = m->store;
+    // Copies: completed compiles may append to the store's lists meanwhile.
+    const std::vector<std::vector<uint32_t>> stored_programs = store->programs;
+    const std::vector<std::pair<PipelineRecipe, FragmentSpec>> stored_variants = store->variants;
+    using Waiting = std::vector<std::pair<std::shared_ptr<SpecialPipeline>, PipelineRecipe>>;
+    std::unordered_map<uint64_t, std::shared_ptr<Waiting>> waiting;  // by program hash
+    Waiting fixed;
+    VariantCompiler compiler = variant_compiler(m);
+    // Variants whose vertex program this does not compile: the draws
+    // compile them as before.
+    auto forget = [&](const Waiting &list) {
+        for (const auto &item : list) {
+            const SpecialPipeline &entry = *item.first;
+            m->special->entries.erase(special_hash(entry.key.data(), entry.key.size(), entry.spec));
+        }
+    };
+    auto start = std::chrono::steady_clock::now();
+    void (^finished)(void) = ^{
+        if (store->warming.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        fprintf(stderr, "[NV2A-METAL] shader cache: compiled in %.1f ms\n",
+                std::chrono::duration<double, std::milli>(elapsed).count());
+    };
+    // Held until every compile has started, so early completions cannot
+    // report the end.
+    store->warming.store(1, std::memory_order_relaxed);
+    size_t programs = 0, variants = 0;
+    if (m->special) {
+        for (const auto &variant : stored_variants) {
+            const PipelineRecipe &r = variant.first;
+            // Only draws in the same depth mode, and with GPU vertex programs, use it.
+            if (r.write_depth != (r.depth_test && m->exact_depth) || (r.program && !m->programs))
+                continue;
+            NSString *key = pipeline_key(r, true);
+            const char *text = key.UTF8String;
+            size_t length = strlen(text);
+            uint64_t hash = special_hash(text, length, variant.second);
+            if (m->special->entries.count(hash)) continue;
+            std::shared_ptr<SpecialPipeline> entry = std::make_shared<SpecialPipeline>();
+            entry->spec = variant.second;
+            entry->key.assign(text, length);
+            m->special->entries.emplace(hash, entry);
+            if (!r.program) {
+                fixed.emplace_back(entry, r);
+                continue;
+            }
+            std::shared_ptr<Waiting> &list = waiting[r.program_hash];
+            if (!list) list = std::make_shared<Waiting>();
+            list->emplace_back(entry, r);
+        }
+    }
+    for (const auto &item : fixed) {
+        store->warming.fetch_add(1, std::memory_order_relaxed);
+        compile_variant(compiler, item.first, item.second, m->vertex, finished);
+        ++variants;
+    }
+    for (size_t i = 0; m->programs && i < stored_programs.size(); ++i) {
+        const std::vector<uint32_t> &record = stored_programs[i];
+        std::unique_ptr<Nv2aVshProgram> program(new Nv2aVshProgram());
+        program->count = record[0];
+        program->context_write = record[1];
+        memcpy(program->words, record.data() + 2, (size_t)record[0] * 16);
+        uint64_t hash = program_hash(program.get());
+        std::shared_ptr<Waiting> dependents;
+        auto found = waiting.find(hash);
+        if (found != waiting.end()) {
+            dependents = found->second;
+            waiting.erase(found);
+        }
+        std::shared_ptr<VertexProgram> entry;
+        {
+            std::lock_guard<std::mutex> guard(m->programs->lock);
+            if (!m->programs->entries.count(hash)) {
+                entry = std::make_shared<VertexProgram>();
+                m->programs->entries.emplace(hash, entry);
+            }
+        }
+        if (!entry) {
+            if (dependents) forget(*dependents);
+            continue;
+        }
+        store->warming.fetch_add(1 + (dependents ? dependents->size() : 0), std::memory_order_relaxed);
+        ++programs;
+        variants += dependents ? dependents->size() : 0;
+        compile_program(m, program.get(), entry, ^(id<MTLFunction> function) {
+            for (size_t j = 0; dependents && j < dependents->size(); ++j) {
+                const auto &item = (*dependents)[j];
+                if (function) {
+                    compile_variant(compiler, item.first, item.second, function, finished);
+                } else {
+                    item.first->state.store(SpecialPipeline::Failed, std::memory_order_release);
+                    finished();
+                }
+            }
+            finished();
+        });
+    }
+    for (const auto &item : waiting) forget(*item.second);
+    fprintf(stderr, "[NV2A-METAL] shader cache: compiling %zu vertex programs and %zu fragment "
+            "variants from %s\n", programs, variants, kStoreFile);
+    finished();
+}
+
+/* Save soon after new shaders compile, at most every ten seconds: the
+ * guest may not get to a clean shutdown. Executor thread. */
+static void save_store_later(Ma2MetalRenderer *m)
+{
+    if (!m->store || !m->store->dirty.load(std::memory_order_relaxed)) return;
+    auto now = std::chrono::steady_clock::now();
+    if (now - m->store_saved < std::chrono::seconds(10)) return;
+    m->store_saved = now;
+    std::shared_ptr<ShaderStore> store = m->store;
+    dispatch_async(store->queue, ^{ save_store(*store); });
 }
 
 /* Draw CPU-transformed vertices v, or with program set, run the batch's
@@ -3896,6 +4362,7 @@ static void flip_callback(void *context, uint32_t, uint32_t)
     ++m->epoch;
     ++m->flips;
     if (m->memo.size() > 16384) m->memo.clear();
+    save_store_later(m);
     guarded(m, "frame", [&] {
         commit(m);
         if (m->submissions > m->completed &&
@@ -4272,6 +4739,33 @@ extern "C" void ma2_metal_backend(Ma2MetalRenderer *m, Nv2aBackend *backend)
     backend->present = present_gpu_callback;
 }
 
+extern "C" int ma2_metal_open_cache(Ma2MetalRenderer *m, const char *directory)
+{
+    if (!m || m->failed || m->store || !directory || (!m->programs && !m->special)) return 0;
+    const char *mode = getenv("RECOMP_METAL_CACHE");
+    if (mode && strcmp(mode, "0") == 0) return 0;
+    @autoreleasepool {
+        int fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat status;
+        if (fd < 0 || fstat(fd, &status) != 0 || !S_ISDIR(status.st_mode) ||
+            status.st_uid != geteuid()) {
+            fprintf(stderr, "[NV2A-METAL] shader cache: cannot open its directory\n");
+            if (fd >= 0) close(fd);
+            return 0;
+        }
+        std::shared_ptr<ShaderStore> store = std::make_shared<ShaderStore>();
+        store->directory = fd;
+        store->queue = dispatch_queue_create("ma2.metal.shader-cache", DISPATCH_QUEUE_SERIAL);
+        store->shader_hash = shader_source_hash();
+        if (!store->queue) return 0;
+        load_store(*store);
+        m->store = store;
+        m->store_saved = std::chrono::steady_clock::now();
+        prewarm(m);
+        return 1;
+    }
+}
+
 extern "C" void ma2_metal_set_render_extent(Ma2MetalRenderer *m,
                                             void (*extent)(unsigned, unsigned, unsigned *, unsigned *))
 {
@@ -4414,6 +4908,11 @@ extern "C" int ma2_metal_destroy(Ma2MetalRenderer *m)
         }
         if (m->presenter && m->presenter->last) [m->presenter->last waitUntilCompleted];
     }
+    if (m->store) {
+        // Compiles still running are not waited for: the next launch has them.
+        std::shared_ptr<ShaderStore> store = m->store;
+        dispatch_sync(store->queue, ^{ save_store(*store); });
+    }
     int ok = !m->failed;
     if (m->console_fd >= 0 && close(m->console_fd) != 0) ok = 0;
     if (m->log_fd >= 0 && close(m->log_fd) != 0) ok = 0;
@@ -4475,6 +4974,30 @@ extern "C" uint64_t ma2_metal_test_special_draws(const Ma2MetalRenderer *m)
 extern "C" uint64_t ma2_metal_test_generic_draws(const Ma2MetalRenderer *m)
 {
     return m ? m->generic_draws : 0;
+}
+
+extern "C" int ma2_metal_test_wait_cache(Ma2MetalRenderer *m)
+{
+    if (!m || !m->store) return 0;
+    for (int i = 0; i < 30000; ++i) {
+        if (m->store->warming.load(std::memory_order_acquire) == 0) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+extern "C" void ma2_metal_test_cache_size(Ma2MetalRenderer *m, uint64_t *programs, uint64_t *variants)
+{
+    *programs = *variants = 0;
+    if (!m || !m->store) return;
+    std::shared_ptr<ShaderStore> store = m->store;
+    __block uint64_t p = 0, v = 0;
+    dispatch_sync(store->queue, ^{
+        p = store->programs.size();
+        v = store->variants.size();
+    });
+    *programs = p;
+    *variants = v;
 }
 
 extern "C" void *ma2_metal_test_layer(Ma2MetalRenderer *m, unsigned width, unsigned height)

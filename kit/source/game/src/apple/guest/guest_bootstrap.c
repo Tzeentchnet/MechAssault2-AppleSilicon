@@ -402,6 +402,8 @@ int ma2_guest_initialize(Ma2HostWorker *worker, void *argument)
         const char *selection = getenv("RECOMP_PB_BACKEND");
         if (!selection || strcmp(selection, "metal") == 0) {
             guest->metal = ma2_metal_create(guest->log->console_fd, guest->log->file_fd);
+            /* Optional: without it shaders compile on first use. */
+            (void)ma2_metal_open_cache(guest->metal, guest->paths->caches);
             Nv2aBackend backend;
             ma2_metal_backend(guest->metal, &backend);
             ma2_metal_set_render_extent(guest->metal, pc_display_render_extent);

@@ -34,6 +34,17 @@ void ma2_metal_backend(Ma2MetalRenderer *, Nv2aBackend *);
 const char *ma2_metal_last_error(const Ma2MetalRenderer *);
 int ma2_metal_destroy(Ma2MetalRenderer *);
 
+/* Shader cache. directory is a private per-user folder (the host's Caches
+ * folder): metal-shaders.bin there lists the vertex programs and fragment
+ * variants compiled so far, and every one of them starts compiling in the
+ * background now, so they are usually ready before the first draw that
+ * needs them. New ones are added and the file saved at most every ten
+ * seconds, and at destroy. Metal's own per-app cache keeps the compiled
+ * code. Returns 0 when there is no cache: RECOMP_METAL_CACHE=0, an
+ * unusable directory, or nothing to compile. Call before the executor
+ * starts. */
+int ma2_metal_open_cache(Ma2MetalRenderer *, const char *directory);
+
 /* Render resolution. extent gives the host pixels of a guest scene surface
  * (pc_display_render_extent's contract); it is read now and at every flip.
  * Colour surfaces at least 640 guest pixels wide, and their depth buffers,
@@ -74,6 +85,10 @@ void ma2_metal_test_sync_programs(Ma2MetalRenderer *, int sync);
 /* Shaded draws with a specialised fragment function, and with the generic one. */
 uint64_t ma2_metal_test_special_draws(const Ma2MetalRenderer *);
 uint64_t ma2_metal_test_generic_draws(const Ma2MetalRenderer *);
+/* Wait (up to 30 s) until the shader cache's compiles finish; 0 on timeout
+ * or without a cache. Then the cache's lists, as the next save writes them. */
+int ma2_metal_test_wait_cache(Ma2MetalRenderer *);
+void ma2_metal_test_cache_size(Ma2MetalRenderer *, uint64_t *programs, uint64_t *variants);
 /* An offscreen CAMetalLayer on the renderer's device, kept by the renderer. */
 void *ma2_metal_test_layer(Ma2MetalRenderer *, unsigned width, unsigned height);
 /* Frames copied for host presentation, and frames drawn into a layer. */

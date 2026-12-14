@@ -17,9 +17,11 @@ extern "C" {
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <limits>
 #include <vector>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern "C" void nv2a_pb_exec_method(uint32_t, uint32_t, uint32_t);
@@ -2691,6 +2693,116 @@ static bool textured_failure_test(Ma2MetalRenderer *renderer, int error_fd)
     return true;
 }
 
+/* The shader cache: a renderer opening the cache a previous one saved
+ * compiles that one's vertex programs and fragment variants before its
+ * first draws, so even with background compiles those draws use them. A
+ * damaged file is ignored and then replaced. */
+static Ma2MetalRenderer *cache_renderer(const char *directory, bool sync)
+{
+    setenv("RECOMP_METAL_SPECIALISE", sync ? "sync" : "1", 1);
+    setenv("RECOMP_METAL_VERTEX_PROGRAMS", sync ? "sync" : "1", 1);
+    Ma2MetalRenderer *renderer = ma2_metal_create(-1, -1);
+    Nv2aBackend backend;
+    ma2_metal_backend(renderer, &backend);
+    if (!renderer || !ma2_metal_open_cache(renderer, directory) ||
+        !ma2_metal_test_wait_cache(renderer) || !nv2a_backend_register(&backend)) {
+        std::fprintf(stderr, "FAIL cache_renderer: cannot open the cache\n");
+        if (renderer) ma2_metal_destroy(renderer);
+        return nullptr;
+    }
+    return renderer;
+}
+
+/* A combiner draw with the fixed vertex function and one with a vertex
+ * program: two fragment variants, one of them needing the program. */
+static bool cache_draws(Ma2MetalRenderer *renderer, const Nv2aVshProgram &program, bool expect_gpu)
+{
+    Nv2aGpuState s = fixture_state();
+    Nv2aVshOutput v[3];
+    fixture_vertices(v);
+    CHECK(nv2a_dispatch_draw(&s, v, 3, 5, fixture_texel));
+    Nv2aGpuState p = program_state();
+    p.use_rc = 1;
+    Nv2aGpuRawVertex raw[4];
+    program_inputs(raw);
+    float constants[NV2A_VSH_CONSTANTS][4];
+    program_constants(constants);
+    const uint32_t indices[4] = {0, 1, 2, 3};
+    uint64_t before = ma2_metal_test_program_draws(renderer);
+    int gpu = nv2a_dispatch_draw_program_indexed(&p, raw, 4, indices, 4, 6, nullptr, &program,
+                                                 constants, p.fog_enable, p.fog_mode, p.fog_params);
+    if (expect_gpu) CHECK(gpu && ma2_metal_test_program_draws(renderer) == before + 1);
+    nv2a_dispatch_sync_all();
+    return true;
+}
+
+static bool shader_cache_tests(Nv2aBackend &main_backend)
+{
+    const char *temp = std::getenv("TMPDIR");
+    std::string pattern = std::string(temp && *temp ? temp : "/tmp") + "/ma2-shader-cache-XXXXXX";
+    std::vector<char> directory(pattern.begin(), pattern.end());
+    directory.push_back('\0');
+    CHECK(mkdtemp(directory.data()));
+    std::string file = std::string(directory.data()) + "/metal-shaders.bin";
+    Nv2aVshProgram program = make_program({mac_op(2, TV(3), TC(10), TR(0))});
+    uint64_t programs = 0, variants = 0;
+    bool ok = [&]() -> bool {
+        // First launch: everything compiles on first use, and destroy saves it.
+        Ma2MetalRenderer *first = cache_renderer(directory.data(), true);
+        CHECK(first);
+        ma2_metal_test_cache_size(first, &programs, &variants);
+        CHECK(programs == 0 && variants == 0);
+        CHECK(cache_draws(first, program, true));
+        CHECK(ma2_metal_test_special_draws(first) == 2 && ma2_metal_test_generic_draws(first) == 0);
+        ma2_metal_test_cache_size(first, &programs, &variants);
+        CHECK(programs == 1 && variants == 2);
+        CHECK(nv2a_backend_register(&main_backend) && ma2_metal_destroy(first));
+        struct stat status;
+        CHECK(stat(file.c_str(), &status) == 0 && (status.st_mode & 0777) == 0600);
+
+        // Next launch, compiling in the background: the cache compiled both
+        // variants before the first draws, the second only after its vertex
+        // program. (The program alone proves nothing here: Metal returns a
+        // library this process already compiled at once.)
+        Ma2MetalRenderer *second = cache_renderer(directory.data(), false);
+        CHECK(second);
+        ma2_metal_test_cache_size(second, &programs, &variants);
+        CHECK(programs == 1 && variants == 2);
+        CHECK(cache_draws(second, program, true));
+        uint64_t special = ma2_metal_test_special_draws(second);
+        uint64_t generic = ma2_metal_test_generic_draws(second);
+        if (special != 2 || generic != 0)
+            std::fprintf(stderr, "cached draws: %llu special, %llu generic\n",
+                         (unsigned long long)special, (unsigned long long)generic);
+        CHECK(special == 2 && generic == 0);
+        CHECK(nv2a_backend_register(&main_backend) && ma2_metal_destroy(second));
+
+        // A damaged file is ignored, then replaced by the next save.
+        FILE *f = std::fopen(file.c_str(), "r+b");
+        CHECK(f);
+        CHECK(std::fseek(f, -1, SEEK_END) == 0);
+        int last = std::fgetc(f);
+        CHECK(last != EOF && std::fseek(f, -1, SEEK_END) == 0);
+        std::fputc(last ^ 0x5a, f);
+        CHECK(std::fclose(f) == 0);
+        Ma2MetalRenderer *third = cache_renderer(directory.data(), true);
+        CHECK(third);
+        ma2_metal_test_cache_size(third, &programs, &variants);
+        CHECK(programs == 0 && variants == 0);
+        CHECK(cache_draws(third, program, true));
+        CHECK(nv2a_backend_register(&main_backend) && ma2_metal_destroy(third));
+        Ma2MetalRenderer *fourth = cache_renderer(directory.data(), true);
+        CHECK(fourth);
+        ma2_metal_test_cache_size(fourth, &programs, &variants);
+        CHECK(programs == 1 && variants == 2);
+        CHECK(nv2a_backend_register(&main_backend) && ma2_metal_destroy(fourth));
+        return true;
+    }();
+    unlink(file.c_str());
+    rmdir(directory.data());
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     int errors[2];
@@ -2759,6 +2871,10 @@ int main(int argc, char **argv)
     else if (argc == 2 && std::strcmp(argv[1], "async") == 0) {
         expect_failure = false;
         ok = async_report_tests(renderer) && gpu_present_tests(renderer);
+    }
+    else if (argc == 2 && std::strcmp(argv[1], "shader-cache") == 0) {
+        expect_failure = false;
+        ok = shader_cache_tests(backend) && !nv2a_dispatch_failed();
     }
     else if (argc == 2 && std::strcmp(argv[1], "scaled") == 0) {
         expect_failure = false;

@@ -109,11 +109,13 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     add_test(NAME metal_backend_linear_then_swizzled COMMAND metal_backend_test linear-then-swizzled)
     add_test(NAME metal_backend_swizzled_then_linear COMMAND metal_backend_test swizzled-then-linear)
     add_test(NAME metal_backend_scaled COMMAND metal_backend_test scaled)
+    add_test(NAME metal_backend_shader_cache COMMAND metal_backend_test shader-cache)
     set_tests_properties(metal_backend metal_backend_interop_failure
         metal_backend_color_failure metal_backend_depth_readback_failure metal_backend_clean_shutdown
         metal_backend_textures metal_backend_textures_generic metal_backend_vertex_programs metal_backend_textured_failure
         metal_backend_async metal_backend_hardware_depth metal_backend_alias_clear metal_backend_alias_draw
-        metal_backend_linear_then_swizzled metal_backend_swizzled_then_linear metal_backend_scaled PROPERTIES
+        metal_backend_linear_then_swizzled metal_backend_swizzled_then_linear metal_backend_scaled
+        metal_backend_shader_cache PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 90)
 endif()
 
