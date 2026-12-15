@@ -165,6 +165,11 @@ decline per frame can cost more than the rest of the frame.
     earlier sessions' logs). The probe then waits out `--startup-limit`
     (default 1200 s): pass `--startup-limit 120` and rerun. Not yet
     diagnosed.
+  - One cold launch (2026-12-14, 1 of 3 that day with a fresh home)
+    stopped flipping about 220 s in, during the opening sequence: the
+    guest stayed alive with its kernel calls nearly idle, the pushbuffer
+    had no work (`flips=0`), and no error was logged. `--mission` then
+    reports no player control. Not yet diagnosed; rerun.
 - [x] **Startup time.** Solved: the game draws **~7 s** after launch. The
   "17-minute startup" was the probe waiting for `runtime-private.log`, which is
   only written with `MA2_PRIVATE_DIAGNOSTICS=1`.
@@ -187,6 +192,15 @@ decline per frame can cost more than the rest of the frame.
     verdict from the measurement's own log lines: unique FPS, intervals,
     declined draws and CPU presents, audio underruns (`[SDL2]` line under
     `RECOMP_AUDIO_STATS`, which the probe sets) and a running guest.
+  - [x] `--round-trip N` (with `--mission`) then quits from the pause menu
+    to the Main Hub, measures the hub idle for N s, re-enters the mission
+    and measures N s more, each window with its own verdict. A transitions
+    verdict covers the whole run: any pipeline build over 4 ms on the
+    pushbuffer thread (a shader compile in the frame path) fails it, and
+    each transition's intervals over 50 ms and texture misses over 4 ms
+    are listed. The probe tells the scenes apart by look components: the
+    title menu, the mission, the hub and the mission again each get a new
+    one.
 - [ ] **Fixed benchmark scenes.** Pick three and keep them:
   1. main menu idle,
   2. first mission, first 60 s after the HUD appears (`--mission`; done),
@@ -501,8 +515,31 @@ per-frame sync, uploads and vertex work (Phase 3).
   |---|---|---|---|---|---|
   | cold | 43,311 | 0 | 0 ms | 239.5 | 18.2 ms |
   | warm | 40,781 | 1 | 3.9 ms | 225.4 | 17.1 ms |
-- [ ] The same 30 FPS bar in the menu, plus menu → mission → menu transitions
-  without hitches from shader compiles.
+- [x] The same 30 FPS bar in the menu, plus menu → mission → menu transitions
+  without hitches from shader compiles (2026-12-14). `perf_probe.sh
+  --mission --active --seconds 60 --round-trip 60` at 1920×1080 goes from
+  the title menu into the first mission, quits to the Main Hub and
+  re-enters the mission. Every window passes the bar, cold (a fresh home:
+  no shader cache, no save) and warm (the cold run's home again):
+
+  | Sample | Mission | Main Hub (idle) | Mission again | Max interval |
+  |---|---|---|---|---|
+  | cold | 194.9 FPS | 267.5 FPS | 224.2 FPS | 41.8 ms |
+  | warm | 210.2 FPS | 267.6 FPS | 216.2 FPS | 17.1 ms |
+
+  No window had declined draws, CPU presents, audio underruns or repeated
+  frames over 5 ms. Neither run built a pipeline or missed a texture for
+  over 4 ms on the pushbuffer thread at any point, launch and transitions
+  included. The title menu itself was measured at 138 FPS (Phase 7 above).
+  - [ ] Loads still stall the frame. Cold: up to 449 ms at boot, 206 ms
+    loading the mission, 309 ms quitting to the hub, 202 ms re-entering.
+    Warm: 193, 491 and 178 ms. Each falls on a scene load, with almost no
+    texture misses around it, except the warm quit (97 misses in that
+    report). Neither the 5 s counters nor a 10 s `sample` across that quit
+    can split out one frame, so whether the renderer adds to these is not
+    known yet. Next step if they matter: log the pushbuffer thread's busy
+    time and texture misses for each interval over 50 ms. The bar covers
+    play in a scene, so they do not fail it.
 - [ ] Regression gates: CPU/Metal parity, input, movie skip, memory/MMIO,
   audio, privacy, and Windows.
 
