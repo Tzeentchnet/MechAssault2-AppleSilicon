@@ -176,8 +176,17 @@ decline per frame can cost more than the rest of the frame.
     Return until `RECOMP_BOT_DIAG` reports the player's look component
     (about 290 s after launch: the opening cinematic does not skip), then
     measures. `--dump-every N` saves frames to check the scene.
-  - [ ] Add p50/p99 frame time (needs per-frame timestamps, not the 5 s
-    `[PERF]` average).
+  - [x] p50/p99 frame time: `[PERF-PACING]` reports each 5 s window's
+    median, p95, p99 and max, and counts intervals over 36 ms and 50 ms.
+    Percentiles do not add up across windows; those counts do, so the
+    probe checks p99 ≤ 36 ms over a whole run as "at most 1% of intervals
+    over 36 ms". `--active` plays during the measurement (walks forward
+    and back, turns the camera, fires every 2 s; it stays near the fight,
+    where a mission draws ~500 times a frame), and `summary.txt` ends with
+    an acceptance
+    verdict from the measurement's own log lines: unique FPS, intervals,
+    declined draws and CPU presents, audio underruns (`[SDL2]` line under
+    `RECOMP_AUDIO_STATS`, which the probe sets) and a running guest.
 - [ ] **Fixed benchmark scenes.** Pick three and keep them:
   1. main menu idle,
   2. first mission, first 60 s after the HUD appears (`--mission`; done),
@@ -300,6 +309,20 @@ per-frame sync, uploads and vertex work (Phase 3).
   shader cache; Metal's own cache keeps the code). recompose ships
   persistent SPIR-V and pipeline caches next to the executable for the
   same reason.
+- [x] **No pipeline builds on the pushbuffer thread for new vertex
+  programs** (2026-12-14). The 180 s active samples (Phase 7) showed every
+  interval over 50 ms right after a *generic* pipeline was built for a new
+  vertex program: `newRenderPipelineStateWithDescriptor:` linking the
+  generic combiner against a new vertex function took 82-124 ms, on the
+  thread, while the specialised variant compiled in the background anyway.
+  That build now runs in the background too, and until it is ready the draw
+  declines as `program_pending`, so the CPU transforms its vertices for the
+  fixed vertex function (as while the program itself compiles; the GPU
+  still rasterises). `pipeline-builds=` on the `vertex programs` line counts
+  those draws. With `RECOMP_PERF`, `[NV2A-METAL] slow ...` lines name any
+  synchronous pipeline build or texture-cache miss over 4 ms; afterwards
+  only texture misses remain (up to ~19 ms for a 512×512 DXT with mips,
+  decoded a texel at a time: Phase 4).
 
 ## Phase 4: Textures and uploads
 
@@ -381,6 +404,13 @@ per-frame sync, uploads and vertex work (Phase 3).
   (`mmio_decode_a64.h`), lock contention, and per-method state hashing.
 - [ ] **Audio cost.** Measure the APU/DSP thread in missions; it must not
   steal the P-core time the guest and pushbuffer threads need.
+  - The first cold 180 s active sample with input (2026-12-14) had 39 audio
+    underruns in bursts that match no frame hitch. The APU ran at 94% of
+    real time in those 5 s windows: GP DSP 2.8 s of 5 s, the APU thread
+    waiting 1.9 s on the DSP join, up to 44 voices in combat. Normally the
+    producer runs ahead (queue full, constant backpressure), so an empty
+    queue is a real stall. The SDL backend now counts underruns
+    (`[SDL2] queued=... underruns=...` under `RECOMP_AUDIO_STATS`).
 - [ ] **Compiler settings for the generated guest code:** `-O2`/`-O3`,
   `-mcpu=apple-m1`, and LTO for the runtime. Check that no debug or trace
   `getenv` checks run on hot paths. Cache env lookups once at startup.
@@ -420,6 +450,25 @@ per-frame sync, uploads and vertex work (Phase 3).
   - no interval > 50 ms,
   - no stale frames, fallback, audio underrun, crash, hang or frozen
     simulation.
+
+  Both pass at 1920×1080 in the first mission (2026-12-14), measured with
+  `perf_probe.sh --mission --active --seconds 180` (cold: a fresh home, so
+  no shader or game cache; warm: the cold run's home again):
+
+  | Sample | Unique FPS | Over 36 ms | Max | Worst 5 s p99 | Draws/frame |
+  |---|---|---|---|---|---|
+  | cold | 181.5 | 0 | 35.7 ms | 10.3 ms | ~480 |
+  | warm | 182.0 | 0 | 21.7 ms | 11.0 ms | ~490 |
+
+  Neither had declined draws or clears, CPU presents, audio underruns or
+  dropped blocks, and the player kept control throughout. Before the
+  background pipeline builds (Phase 3) the cold sample failed with 4
+  intervals over 50 ms (max 132 ms) and the warm one with 36 (max 411 ms).
+  Not yet covered: audible audio (probes use SDL's dummy driver, which
+  still plays in real time), a check that frame contents change (frozen
+  simulation, stale frames; frame dumps would add their own waits), and
+  the audio stall seen once (Phase 6, Audio cost). Texture-cache misses
+  still cost up to ~17 ms on the thread (Phase 4).
 - [ ] The same 30 FPS bar in the menu, plus menu → mission → menu transitions
   without hitches from shader compiles.
 - [ ] Regression gates: CPU/Metal parity, input, movie skip, memory/MMIO,
