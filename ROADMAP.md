@@ -321,8 +321,9 @@ per-frame sync, uploads and vertex work (Phase 3).
   still rasterises). `pipeline-builds=` on the `vertex programs` line counts
   those draws. With `RECOMP_PERF`, `[NV2A-METAL] slow ...` lines name any
   synchronous pipeline build or texture-cache miss over 4 ms; afterwards
-  only texture misses remain (up to ~19 ms for a 512×512 DXT with mips,
-  decoded a texel at a time: Phase 4).
+  only texture misses remained (up to ~19 ms for a 512×512 DXT with mips,
+  decoded a texel at a time), and row decoding (Phase 4) brought those
+  under 4 ms.
 
 ## Phase 4: Textures and uploads
 
@@ -331,13 +332,26 @@ per-frame sync, uploads and vertex work (Phase 3).
   them. Watch for `[NV2A-METAL] texture writeback` lines (none in the first
   mission).
 
-- [ ] **Faster texture-cache misses.** Decoding currently runs one texel at a
-  time.
-  - Unswizzle by rows and tiles with a Morton lookup table (the toolkit's D3D11
-    path already does Morton unswizzle), or unswizzle in a compute shader.
-  - Upload DXT1/3/5 straight as `BC1`/`BC2`/`BC3`. Apple Silicon Macs support
-    BC formats, so no CPU decompression.
-  - Expand palettes and odd formats in a compute kernel.
+- [x] **Faster texture-cache misses** (2026-12-14). A miss used to call the
+  executor's texel callback once per texel. When the callback is the
+  executor's own guest-memory decoder (`nv2a_pb_guest_texel()`), Metal now
+  decodes whole rows with `nv2a_texture_decode_row`, as the D3D11 backend
+  does. Swizzled rows step the Morton masks, and DXT rows decode each block
+  row once. Every texel keeps its value: DXT rows now use the same
+  arithmetic as the per-texel decode in the non-canonical expansion too, and
+  `metal_backend_textures` compares rows against per-texel decoding over
+  43 layouts. Swizzled volumes stay per texel. `RECOMP_METAL_TEXTURE_ROWS=0`
+  turns it off.
+  A/B on the same build, cold 180 s active samples at 1920×1080: per texel,
+  47 of 894 misses took over 4 ms (worst 10.5 ms, all 512×512 DXT); with
+  rows, none of 877 did. Both passed with a worst interval of 26.5 and
+  27.9 ms, so misses were not the worst frame in either run.
+  - [ ] Still possible: upload DXT1/3/5 straight as `BC1`/`BC2`/`BC3` (as
+    D3D11 does; 4–8× less memory and no decode). Hardware BC decoding
+    rounds differently from the CPU decoder (bit replication vs
+    `v*255/31`), so the CPU fallback and the GPU would disagree by a level
+    or so; weigh that before doing it.
+  - Expand palettes and odd formats in a compute kernel, if a scene needs it.
 - [ ] **Cheaper cache invalidation.** Hash on upload, track dirty pages for
   guest writes, and skip re-hashing large static textures every frame.
 - [ ] **Upload rings for vertices, indices, constants and staging**, with
@@ -468,7 +482,9 @@ per-frame sync, uploads and vertex work (Phase 3).
   still plays in real time), a check that frame contents change (frozen
   simulation, stale frames; frame dumps would add their own waits), and
   the audio stall seen once (Phase 6, Audio cost). Texture-cache misses
-  still cost up to ~17 ms on the thread (Phase 4).
+  now stay under 4 ms (Phase 4): the cold sample with row decoding
+  (2026-12-14) passed at 260.2 unique FPS, max 27.9 ms, worst 5 s p99
+  9.1 ms, with no slow work logged.
 - [ ] The same 30 FPS bar in the menu, plus menu → mission → menu transitions
   without hitches from shader compiles.
 - [ ] Regression gates: CPU/Metal parity, input, movie skip, memory/MMIO,
