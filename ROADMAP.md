@@ -479,12 +479,28 @@ per-frame sync, uploads and vertex work (Phase 3).
   background pipeline builds (Phase 3) the cold sample failed with 4
   intervals over 50 ms (max 132 ms) and the warm one with 36 (max 411 ms).
   Not yet covered: audible audio (probes use SDL's dummy driver, which
-  still plays in real time), a check that frame contents change (frozen
-  simulation, stale frames; frame dumps would add their own waits), and
-  the audio stall seen once (Phase 6, Audio cost). Texture-cache misses
-  now stay under 4 ms (Phase 4): the cold sample with row decoding
-  (2026-12-14) passed at 260.2 unique FPS, max 27.9 ms, worst 5 s p99
-  9.1 ms, with no slow work logged.
+  still plays in real time) and the audio stall seen once (Phase 6, Audio
+  cost). Texture-cache misses now stay under 4 ms (Phase 4): the cold
+  sample with row decoding (2026-12-14) passed at 260.2 unique FPS, max
+  27.9 ms, worst 5 s p99 9.1 ms, with no slow work logged.
+
+  Frame contents are checked too (2026-12-14), without frame dumps or
+  waits. With `RECOMP_PERF` (or `RECOMP_METAL_FINGERPRINT=1`; `=0` turns it
+  off) each GPU present copy is followed by a compute pass that reads a
+  128×72 grid of the frame into a buffer per present slot. The completion
+  handler hashes it and counts a repeat when it matches the frame
+  presented just before. `[NV2A-METAL] frame content:` lines give the
+  totals and the longest run of repeats since the last line. With
+  `--active` the verdict needs content FPS (flips less repeats) ≥ 29.5 and
+  no frame repeated for over 50 ms; idle runs only report it, as a still
+  menu may legitimately repeat. Static menu and loading screens before
+  control repeated 32,724 frames, so the check sees real repeats. Active
+  play at 1920×1080:
+
+  | Sample | Frames | Repeats | Longest repeat | Content FPS | Max interval |
+  |---|---|---|---|---|---|
+  | cold | 43,311 | 0 | 0 ms | 239.5 | 18.2 ms |
+  | warm | 40,781 | 1 | 3.9 ms | 225.4 | 17.1 ms |
 - [ ] The same 30 FPS bar in the menu, plus menu → mission → menu transitions
   without hitches from shader compiles.
 - [ ] Regression gates: CPU/Metal parity, input, movie skip, memory/MMIO,
