@@ -459,6 +459,18 @@ struct SpecialPipeline {
     PipelineKey key = {};  // the generic pipeline's key, to rule out collisions
 };
 
+/* A generic pipeline for a generated vertex program, built in the
+ * background: linking the generic combiner against a new vertex function
+ * takes ~80-120 ms, a visible hitch on the pushbuffer thread. Until it is
+ * ready the draw declines, and the CPU transforms its vertices for the
+ * fixed vertex function, as while the program itself compiles. */
+struct GenericPipeline {
+    enum State : int { Pending, Ready, Failed };
+    std::atomic<int> state{Pending};
+    __strong id<MTLRenderPipelineState> pipeline = nil;
+    __strong NSError *error = nil;
+};
+
 /* Executor-thread map; completion handlers touch only their entry and the
  * atomic counters. */
 struct SpecialCache {
@@ -569,6 +581,8 @@ struct Ma2MetalRenderer {
     std::vector<uint32_t> draw_indices;  // draw_impl's index list
     // Draw pipelines by key; clear pipelines by name.
     std::unordered_map<PipelineKey, __strong id<MTLRenderPipelineState>, PipelineKeyHash> draw_pipelines;
+    std::unordered_map<PipelineKey, std::shared_ptr<GenericPipeline>, PipelineKeyHash> generic_builds;
+    uint64_t generic_deferred = 0;  // draws declined while their generic pipeline builds
     __strong NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *pipelines = nil;
     std::unordered_map<uint64_t, __strong id<MTLSamplerState>> samplers;
     std::unordered_map<uint64_t, __strong id<MTLDepthStencilState>> depth_states;
@@ -1973,6 +1987,27 @@ static MTLColorWriteMask color_write_mask(uint32_t mask)
     return (MTLColorWriteMask)result;
 }
 
+/* RECOMP_PERF: log work on the pushbuffer thread that takes over 4 ms,
+ * the stalls a frame-pacing hitch is made of. */
+struct SlowWork {
+    const Ma2MetalRenderer *m;
+    std::chrono::steady_clock::time_point start;
+    char what[160] = {};
+    explicit SlowWork(const Ma2MetalRenderer *renderer)
+        : m(renderer), start(m->perf ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point()) {}
+    ~SlowWork()
+    {
+        static unsigned printed;
+        if (!m->perf || !what[0] || printed >= 400) return;
+        double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        if (ms < 4.0) return;
+        ++printed;
+        fprintf(stderr, "[NV2A-METAL] slow %s %.1f ms\n", what, ms);
+    }
+};
+
 static id<MTLRenderPipelineState> new_pipeline(Ma2MetalRenderer *m, MTLRenderPipelineDescriptor *desc)
 {
     NSError *error = nil;
@@ -2233,13 +2268,55 @@ static id<MTLRenderPipelineState> special_pipeline(Ma2MetalRenderer *m, const Pi
     return entry->state.load(std::memory_order_acquire) == SpecialPipeline::Ready ? entry->pipeline : nil;
 }
 
+/* The generic pipeline for key, building it in the background on first
+ * use. nil with building set while it builds; nil alone if it failed. */
+static id<MTLRenderPipelineState> background_pipeline(Ma2MetalRenderer *m, const PipelineKey &key,
+                                                      MTLRenderPipelineDescriptor *desc,
+                                                      bool &building)
+{
+    auto found = m->generic_builds.find(key);
+    if (found == m->generic_builds.end()) {
+        if (!desc) return nil;
+        std::shared_ptr<GenericPipeline> entry = std::make_shared<GenericPipeline>();
+        m->generic_builds.emplace(key, entry);
+        [m->device newRenderPipelineStateWithDescriptor:desc
+                                      completionHandler:^(id<MTLRenderPipelineState> result,
+                                                          NSError *error) {
+            entry->pipeline = result;
+            entry->error = error;
+            entry->state.store(result ? GenericPipeline::Ready : GenericPipeline::Failed,
+                               std::memory_order_release);
+        }];
+        building = true;
+        return nil;
+    }
+    std::shared_ptr<GenericPipeline> entry = found->second;
+    int state = entry->state.load(std::memory_order_acquire);
+    if (state == GenericPipeline::Pending) {
+        building = true;
+        return nil;
+    }
+    m->generic_builds.erase(found);
+    if (state == GenericPipeline::Failed) {
+        fail(m, Failure::Pipeline, "render pipeline", entry->error);
+        return nil;
+    }
+    if (m->draw_pipelines.size() >= 4096) m->draw_pipelines.clear();
+    m->draw_pipelines.emplace(key, entry->pipeline);
+    return entry->pipeline;
+}
+
 /* program is a generated vertex function (with its hash), or nil for the
  * fixed function that takes CPU-transformed vertices. spec, for a shaded
- * draw, selects a specialised fragment function once one has compiled. */
+ * draw, selects a specialised fragment function once one has compiled.
+ * Given building, a shaded program draw's generic pipeline builds in the
+ * background (unless programs compile synchronously): nil with building
+ * set means decline until it is ready. */
 static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuState *s,
                                            MTLPixelFormat depth,
                                            id<MTLFunction> program = nil, uint64_t program_hash = 0,
-                                           const FragmentSpec *spec = nullptr)
+                                           const FragmentSpec *spec = nullptr,
+                                           bool *building = nullptr)
 {
     bool shaded = s->use_rc || s->textured;
     // Without exact_depth the hardware writes the interpolated depth as a
@@ -2263,6 +2340,13 @@ static id<MTLRenderPipelineState> pipeline(Ma2MetalRenderer *m, const Nv2aGpuSta
 #ifdef MA2_METAL_TESTING
     if (write_depth) ++m->depth_write_pipelines;
 #endif
+    if (program && shaded && building && !m->sync_programs) {
+        if (m->generic_builds.count(key)) return background_pipeline(m, key, nil, *building);
+        return background_pipeline(m, key, describe_pipeline(r, vertex, fragment), *building);
+    }
+    SlowWork slow(m);
+    snprintf(slow.what, sizeof slow.what, "generic pipeline program=%016llx shaded=%d",
+             (unsigned long long)program_hash, (int)shaded);
     MTLRenderPipelineDescriptor *desc = describe_pipeline(r, vertex, fragment);
     id<MTLRenderPipelineState> result = desc ? new_pipeline(m, desc) : nil;
     if (!result) return nil;
@@ -2450,12 +2534,14 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
                                      kDeclineNames[i], (unsigned long long)m->program_declines[i]);
     fprintf(stderr,
             "[NV2A-METAL] vertex programs: draws=%llu gpu/%llu cpu gpu-fetch=%llu %.1fMB "
-            "compiled=%llu failed=%llu compile=%.1fms cpu-transform reasons:%s\n",
+            "compiled=%llu failed=%llu compile=%.1fms pipeline-builds=%llu "
+            "cpu-transform reasons:%s\n",
             (unsigned long long)m->program_accepted, (unsigned long long)m->program_declined,
             (unsigned long long)m->fetch_accepted, m->fetch_bytes / 1048576.0,
             (unsigned long long)m->programs->compiled.load(),
             (unsigned long long)m->programs->failed.load(),
-            m->programs->compile_us.load() / 1000.0, used ? declines : " none");
+            m->programs->compile_us.load() / 1000.0,
+            (unsigned long long)m->generic_deferred, used ? declines : " none");
 }
 
 // ---------------------------------------------------------------------------
@@ -3093,6 +3179,10 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
         }
     }
     ++m->texture_misses;
+    SlowWork slow(m);
+    snprintf(slow.what, sizeof slow.what, "texture miss fmt%02x %ux%ux%u levels=%zu%s",
+             t.color, t.width, t.height, upload.volume ? t.depth : 1, upload.levels.size(),
+             upload.cube ? " cube" : "");
     // Faces are consecutive in guest RAM; the texel callback takes a face's
     // byte offset. Slices follow Metal's +X, -X, +Y, -Y, +Z, -Z order.
     const uint32_t faces = upload.cube ? 6 : 1;
@@ -4118,9 +4208,14 @@ static int draw_impl(Ma2MetalRenderer *m, const Nv2aGpuState *s, const Nv2aVshOu
                                              : MTLPixelFormatInvalid;
     FragmentSpec spec = {};
     if (shaded) spec = fragment_spec(guest);
+    bool building = false;
     id<MTLRenderPipelineState> state = pipeline(m, s, depth_format,
                                                 program ? code->function : nil, program_hash,
-                                                shaded ? &spec : nullptr);
+                                                shaded ? &spec : nullptr, &building);
+    if (!state && building && !m->failed) {
+        if (!m->fetch_retry) ++m->generic_deferred;
+        return decline(m, DeclineProgramPending);
+    }
     id<MTLDepthStencilState> z_state = pass_depth ? depth_state(m, test) : nil;
     if (!state || (pass_depth && !z_state)) {
         if (!m->failed) fail(m, Failure::Pipeline, "triangle pipeline");
@@ -5014,6 +5109,11 @@ extern "C" uint64_t ma2_metal_test_special_draws(const Ma2MetalRenderer *m)
 extern "C" uint64_t ma2_metal_test_generic_draws(const Ma2MetalRenderer *m)
 {
     return m ? m->generic_draws : 0;
+}
+
+extern "C" uint64_t ma2_metal_test_generic_deferred(const Ma2MetalRenderer *m)
+{
+    return m ? m->generic_deferred : 0;
 }
 
 extern "C" int ma2_metal_test_wait_cache(Ma2MetalRenderer *m)

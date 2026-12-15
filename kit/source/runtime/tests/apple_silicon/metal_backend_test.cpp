@@ -2693,6 +2693,53 @@ static bool textured_failure_test(Ma2MetalRenderer *renderer, int error_fd)
     return true;
 }
 
+/* Without specialised variants, a combiner draw's generic pipeline for a
+ * new vertex program builds in the background: the draw declines (the CPU
+ * transforms its vertices) until the pipeline is ready, then runs on the
+ * GPU and matches the interpreter. */
+static bool background_pipeline_tests(Nv2aBackend &main_backend)
+{
+    const char *specialise = std::getenv("RECOMP_METAL_SPECIALISE");
+    std::string saved = specialise ? specialise : "";
+    setenv("RECOMP_METAL_SPECIALISE", "0", 1);
+    setenv("RECOMP_METAL_VERTEX_PROGRAMS", "1", 1);
+    Ma2MetalRenderer *renderer = ma2_metal_create(-1, -1);
+    setenv("RECOMP_METAL_VERTEX_PROGRAMS", "sync", 1);
+    if (specialise) setenv("RECOMP_METAL_SPECIALISE", saved.c_str(), 1);
+    else unsetenv("RECOMP_METAL_SPECIALISE");
+    CHECK(renderer);
+    Nv2aBackend backend;
+    ma2_metal_backend(renderer, &backend);
+    bool ok = nv2a_backend_register(&backend) && [&]() -> bool {
+        Nv2aVshProgram fresh = make_program({mac_op(2, TV(3), TC(10), TR(0))});
+        Nv2aGpuState s = program_state();
+        s.use_rc = 1;
+        s.rc.control = 1;
+        s.rc.final0 = 0x13040500u;
+        s.rc.final1 = 0x00001400u;
+        Nv2aGpuRawVertex raw[4];
+        program_inputs(raw);
+        float constants[NV2A_VSH_CONSTANTS][4];
+        program_constants(constants);
+        const uint32_t indices[4] = {0, 1, 2, 3};
+        int accepted = 0;
+        for (int tries = 0; tries < 1000 && !accepted; ++tries) {
+            accepted = nv2a_dispatch_draw_program_indexed(&s, raw, 4, indices, 4, 6, nullptr, &fresh,
+                                                          constants, s.fog_enable, s.fog_mode,
+                                                          s.fog_params);
+            if (!accepted) usleep(10000);
+        }
+        CHECK(accepted && !nv2a_dispatch_failed());
+        CHECK(ma2_metal_test_generic_deferred(renderer) >= 1);
+        ma2_metal_test_sync_programs(renderer, 1);
+        CHECK(program_parity(renderer, "background generic pipeline", fresh, true, &s));
+        return true;
+    }();
+    nv2a_dispatch_sync_all();
+    if (!nv2a_backend_register(&main_backend) || !ma2_metal_destroy(renderer)) ok = false;
+    return ok;
+}
+
 /* The shader cache: a renderer opening the cache a previous one saved
  * compiles that one's vertex programs and fragment variants before its
  * first draws, so even with background compiles those draws use them. A
@@ -2862,7 +2909,8 @@ int main(int argc, char **argv)
     }
     else if (argc == 2 && std::strcmp(argv[1], "vertex-programs") == 0) {
         expect_failure = false;
-        ok = vertex_program_tests(renderer) && vertex_fetch_tests(renderer);
+        ok = vertex_program_tests(renderer) && vertex_fetch_tests(renderer) &&
+             background_pipeline_tests(backend);
     }
     else if (hardware_depth) {
         expect_failure = false;

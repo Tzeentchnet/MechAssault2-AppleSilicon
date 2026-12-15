@@ -85,6 +85,8 @@ void ma2_metal_test_sync_programs(Ma2MetalRenderer *, int sync);
 /* Shaded draws with a specialised fragment function, and with the generic one. */
 uint64_t ma2_metal_test_special_draws(const Ma2MetalRenderer *);
 uint64_t ma2_metal_test_generic_draws(const Ma2MetalRenderer *);
+/* Draws declined while their generic pipeline built in the background. */
+uint64_t ma2_metal_test_generic_deferred(const Ma2MetalRenderer *);
 /* Wait (up to 30 s) until the shader cache's compiles finish; 0 on timeout
  * or without a cache. Then the cache's lists, as the next save writes them. */
 int ma2_metal_test_wait_cache(Ma2MetalRenderer *);
