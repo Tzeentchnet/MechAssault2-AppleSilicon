@@ -2148,6 +2148,16 @@ static bool scaled_tests(Ma2MetalRenderer *renderer)
     return true;
 }
 
+/* Texels equal to within 1 per channel: MetalFX may round edge texels. */
+static bool near_texel(uint32_t a, uint32_t b)
+{
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        int d = (int)((a >> shift) & 0xff) - (int)((b >> shift) & 0xff);
+        if (d < -1 || d > 1) return false;
+    }
+    return true;
+}
+
 /* A scaled 640x480 scanout reaches the window whole, at 16:9: a 4:3 layer
  * shows it letterboxed. */
 static bool scaled_present_tests(Ma2MetalRenderer *renderer)
@@ -2169,6 +2179,81 @@ static bool scaled_present_tests(Ma2MetalRenderer *renderer)
     CHECK(ma2_metal_test_drawn_texel(renderer, 32, 2) == 0xff000000u);
     CHECK(ma2_metal_test_drawn_texel(renderer, 32, 45) == 0xff000000u);
     CHECK(ma2_metal_test_drawn_texel(renderer, 0, 24) == 0xff00ff00u);
+    // A downscale stretches linearly: no MetalFX.
+    uint64_t upscales = 0, builds = 0;
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 0 && builds == 0);
+
+    // 1920x1080 into a larger 2400x1600 layer goes through MetalFX: 2400x1350,
+    // 125 rows of bars above and below.
+    pb(0x1d90, 0xffff0000u); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    void *large = ma2_metal_test_layer(renderer, 2400, 1600);
+    CHECK(large && ma2_metal_draw_layer(renderer, large) == 1);
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 1 && builds == 1);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1200, 800) == 0xffff0000u);
+    CHECK(near_texel(ma2_metal_test_drawn_texel(renderer, 0, 125), 0xffff0000u));
+    CHECK(near_texel(ma2_metal_test_drawn_texel(renderer, 2399, 1474), 0xffff0000u));
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1200, 124) == 0xff000000u);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1200, 1475) == 0xff000000u);
+
+    // The same sizes reuse the scaler; a resized layer rebuilds it.
+    pb(0x1d90, 0xff0000ffu); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    CHECK(ma2_metal_draw_layer(renderer, large) == 1);
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 2 && builds == 1);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1200, 800) == 0xff0000ffu);
+    pb(0x1d90, 0xff00ff00u); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    void *wide = ma2_metal_test_layer(renderer, 3000, 1800);
+    CHECK(wide && ma2_metal_draw_layer(renderer, wide) == 1);
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 3 && builds == 2);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1500, 900) == 0xff00ff00u);
+
+    // RECOMP_METAL_UPSCALE=linear: the same frame stretched linearly.
+    ma2_metal_test_set_upscale(renderer, 0);
+    pb(0x1d90, 0xffffff00u); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    CHECK(ma2_metal_draw_layer(renderer, wide) == 1);
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 3 && builds == 2);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1500, 900) == 0xffffff00u);
+    ma2_metal_test_set_upscale(renderer, 1);
+
+    // A guest-resolution 640x480 frame keeps the nearest path.
+    scale_scene = false;
+    pb(0x1d90, 0xff00ffffu); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    pb(0x1d90, 0xff00ffffu); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    CHECK(ma2_metal_draw_layer(renderer, wide) == 1);
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 3 && builds == 2);
+    // 640x480 into 3000x1800: 2400x1800, 300 columns of bars on each side.
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1500, 900) == 0xff00ffffu);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 299, 900) == 0xff000000u);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 300, 900) == 0xff00ffffu);
+
+    // Frames that are not upscaled free the scaler: the next 1080p frame
+    // builds it again.
+    scale_scene = true;
+    pb(0x1d90, 0xffff00ffu); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    pb(0x1d90, 0xffff00ffu); pb(0x1d94, 0xf0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    CHECK(ma2_metal_draw_layer(renderer, wide) == 1);
+    ma2_metal_test_upscale_counts(renderer, &upscales, &builds);
+    CHECK(upscales == 4 && builds == 3);
+    CHECK(ma2_metal_test_drawn_texel(renderer, 1500, 900) == 0xffff00ffu);
     CHECK(!nv2a_dispatch_failed());
     return true;
 }

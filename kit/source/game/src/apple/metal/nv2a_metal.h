@@ -99,6 +99,10 @@ uint64_t ma2_metal_test_gpu_presents(const Ma2MetalRenderer *);
  * before; 0 when the check is off. */
 int ma2_metal_test_frame_content(Ma2MetalRenderer *, uint64_t *frames, uint64_t *repeats);
 uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *);
+/* Layer draws that went through the MetalFX scaler, and scaler (re)builds. */
+void ma2_metal_test_upscale_counts(const Ma2MetalRenderer *, uint64_t *upscales, uint64_t *builds);
+/* Turn MetalFX upscaling on or off, as RECOMP_METAL_UPSCALE does at attach. */
+void ma2_metal_test_set_upscale(Ma2MetalRenderer *, int metalfx);
 /* The texel at (x, y) of the drawable last drawn by draw_layer. */
 uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *, unsigned x, unsigned y);
 /* One texture level as a texture-cache miss decodes it (width * height * depth

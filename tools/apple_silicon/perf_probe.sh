@@ -283,8 +283,13 @@ accept_verdict() {
             if (f[i] == "draw") draw_d = f[i + 3]
             if (f[i] == "present") { cpu = f[i + 3]; shown = f[i + 5] }
             if (f[i] == "flips") flips = f[i + 1]
+            if (f[i] == "window-gpu") window_ms = f[i + 1] + 0
+            if (f[i] == "upscaled") upscaled = f[i + 1]
         }
-        if (!ops++) { clear0 = clear_d; draw0 = draw_d; cpu0 = cpu; shown0 = shown; flips0 = flips }
+        if (!ops++) {
+            clear0 = clear_d; draw0 = draw_d; cpu0 = cpu; shown0 = shown; flips0 = flips
+            window0 = window_ms; upscaled0 = upscaled
+        }
     }
     # Frame-content check: cumulative frames and repeats (frames identical
     # to the one before). The longest repeat is per report; skip the first
@@ -310,6 +315,10 @@ accept_verdict() {
         printf "  frames=%d windows=%d unique_fps=%.2f", frames, windows, fps
         if (ops > 1) printf " (operations: %d flips, %d shown)", span, shown - shown0
         printf "\n"
+        # Window draws (MetalFX upscaling included): GPU ms per drawn frame.
+        if (ops > 1 && shown > shown0)
+            printf "  window: %.3f ms GPU per drawn frame, %d of %d drawn upscaled by MetalFX\n",
+                (window_ms - window0) / (shown - shown0), upscaled - upscaled0, shown - shown0
         if (fps < 29.5) { print "  FAIL unique FPS below 29.5"; fail++ }
         limit = int(frames / 100)
         printf "  intervals: over 36 ms %d (limit %d, 1%%), over 50 ms %d, max %.1f ms, worst window p99 %.1f ms\n",

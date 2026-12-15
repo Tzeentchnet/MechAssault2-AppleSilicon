@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "nv2a_metal.h"
@@ -356,6 +357,19 @@ struct Presenter {
     __strong id<MTLTexture> last_drawable = nil;
 #endif
 
+    /* MetalFX spatial upscaling (RECOMP_METAL_UPSCALE=metalfx, the default):
+     * a render-size frame drawn into a larger viewport is upscaled into
+     * `upscaled` (the viewport's size) and drawn 1:1. The scaler and its
+     * output are rebuilt when either size changes. Main thread only. */
+    bool metalfx = false;
+    __strong id<MTLFXSpatialScaler> scaler = nil;
+    __strong id<MTLTexture> upscaled = nil;
+    uint64_t scaler_builds = 0;
+    std::atomic<uint64_t> upscales{0};
+    /* RECOMP_PERF: GPU time of the window draws (scaler included), in ns. */
+    bool timing = false;
+    std::atomic<uint64_t> window_gpu_ns{0};
+
     /* Frame-content check (RECOMP_PERF or RECOMP_METAL_FINGERPRINT=1): after
      * each present copy a compute pass samples the frame into its slot's
      * buffer, and the completion handler hashes it, so frames whose content
@@ -373,7 +387,8 @@ struct Presenter {
 /* Draws the newest frame letterboxed into the window at its own aspect, as
  * SDL's logical size does. A guest-resolution frame uses nearest filtering,
  * like SDL's default scale quality; a frame rendered at the render size is
- * fitted to the window with linear filtering. */
+ * fitted to the window with linear filtering, or, when it grows, upscaled by
+ * MetalFX and drawn 1:1 (nearest). */
 const char *const kPresentSource = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -2525,6 +2540,7 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             "loads=%llu/%llu writebacks=%llu/%llu textures=%llu hit/%llu miss %.1fMB "
             "rtt=%llu blit/%llu reuse surfaces=%zu deferred=%llu reports=%llu async "
             "present=%llu gpu/%llu cpu/%llu shown flips=%llu gpu-busy=%.1fms "
+            "window-gpu=%.1fms upscaled=%llu "
             "passes=%llu render/%llu blit/%llu compute scene=%ux%u rescaled=%llu "
             "waits:%s declines:%s\n",
             (unsigned long long)total, (unsigned long long)m->submissions,
@@ -2541,6 +2557,8 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)m->present_fallbacks,
             (unsigned long long)(m->presenter ? m->presenter->drawn.load() : 0),
             (unsigned long long)m->flips, gpu_busy * 1000.0,
+            m->presenter ? m->presenter->window_gpu_ns.load() / 1e6 : 0.0,
+            (unsigned long long)(m->presenter ? m->presenter->upscales.load() : 0),
             (unsigned long long)m->render_passes, (unsigned long long)m->blit_passes,
             (unsigned long long)m->compute_passes, m->scene.x(kPresentWidth),
             m->scene.y(kPresentHeight), (unsigned long long)m->rescales, waits,
@@ -5062,10 +5080,72 @@ extern "C" int ma2_metal_attach_presenter(Ma2MetalRenderer *m, void *layer, void
                 fprintf(stderr, "[NV2A-METAL] frame-content check unavailable%s%s\n",
                         error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
         }
+        const char *upscale = getenv("RECOMP_METAL_UPSCALE");
+        if (upscale && strcmp(upscale, "linear") != 0 && strcmp(upscale, "metalfx") != 0)
+            fprintf(stderr, "[NV2A-METAL] RECOMP_METAL_UPSCALE=%s: expected metalfx or linear\n",
+                    upscale);
+        p->metalfx = !(upscale && strcmp(upscale, "linear") == 0);
+        if (p->metalfx && ![MTLFXSpatialScalerDescriptor supportsDevice:m->device]) {
+            fprintf(stderr, "[NV2A-METAL] MetalFX spatial upscaling unsupported on this device; "
+                            "frames are stretched linearly\n");
+            p->metalfx = false;
+        }
+        p->timing = m->perf;
         p->frame_ready = frame_ready;
         m->presenter = std::move(p);
         return 1;
     }
+}
+
+/* The MetalFX scaler and output texture for frame -> width x height, built
+ * or rebuilt as needed; false keeps the linear stretch (and turns MetalFX
+ * off when it cannot work at all). Main thread. */
+static bool prepare_upscale(Presenter &p, id<MTLTexture> frame, NSUInteger width, NSUInteger height)
+{
+    id<MTLFXSpatialScaler> s = p.scaler;
+    if (s && s.inputWidth == frame.width && s.inputHeight == frame.height &&
+        s.outputWidth == width && s.outputHeight == height)
+        return true;
+    p.scaler = nil;
+    p.upscaled = nil;
+    auto start = std::chrono::steady_clock::now();
+    MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+    desc.inputWidth = frame.width;
+    desc.inputHeight = frame.height;
+    desc.outputWidth = width;
+    desc.outputHeight = height;
+    desc.colorTextureFormat = frame.pixelFormat;
+    desc.outputTextureFormat = frame.pixelFormat;
+    // The frame holds display-encoded (sRGB-curve) values in a UNORM format.
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+    s = [desc newSpatialScalerWithDevice:p.device];
+    if (!s || (s.colorTextureUsage & ~frame.usage)) {
+        fprintf(stderr, "[NV2A-METAL] MetalFX spatial scaler %s; frames are stretched linearly\n",
+                s ? "needs another present texture usage" : "creation failed");
+        p.metalfx = false;
+        return false;
+    }
+    MTLTextureDescriptor *out = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:frame.pixelFormat width:width height:height mipmapped:NO];
+    out.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
+    out.storageMode = MTLStorageModePrivate;
+    p.upscaled = [p.device newTextureWithDescriptor:out];
+    if (!p.upscaled) {
+        fprintf(stderr, "[NV2A-METAL] MetalFX output %lux%lu unavailable; stretching linearly\n",
+                (unsigned long)width, (unsigned long)height);
+        p.metalfx = false;
+        return false;
+    }
+    s.inputContentWidth = frame.width;
+    s.inputContentHeight = frame.height;
+    s.outputTexture = p.upscaled;
+    p.scaler = s;
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (p.scaler_builds++ == 0)
+        fprintf(stderr, "[NV2A-METAL] MetalFX spatial upscaling %lux%lu -> %lux%lu (built in %.1f ms)\n",
+                (unsigned long)frame.width, (unsigned long)frame.height,
+                (unsigned long)width, (unsigned long)height, ms);
+    return true;
 }
 
 extern "C" int ma2_metal_draw_layer(void *context, void *layer)
@@ -5114,21 +5194,41 @@ extern "C" int ma2_metal_draw_layer(void *context, void *layer)
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         id<MTLCommandBuffer> command = [p.queue commandBuffer];
-        id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
-        if (!command || !encoder) return -1;
+        if (!command) return -1;
         double fw = (double)frame.width, fh = (double)frame.height;
         bool guest = frame.width == kPresentWidth && frame.height == kPresentHeight;
         double scale = std::min(size.width / fw, size.height / fh);
         double w = std::floor(fw * scale), h = std::floor(fh * scale);
         MTLViewport viewport = {std::floor((size.width - w) / 2), std::floor((size.height - h) / 2),
                                 w, h, 0, 1};
+        // A render-size frame that grows goes through MetalFX, then 1:1.
+        bool upscale = p.metalfx && !guest && (w > fw || h > fh) &&
+                       prepare_upscale(p, frame, (NSUInteger)w, (NSUInteger)h);
+        if (upscale) {
+            p.scaler.colorTexture = frame;
+            [p.scaler encodeToCommandBuffer:command];
+            frame = p.upscaled;
+            ++p.upscales;
+        } else if (p.scaler) {
+            p.scaler = nil;  // the window shrank: free the output texture
+            p.upscaled = nil;
+        }
+        id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) return -1;
         [encoder setViewport:viewport];
         [encoder setRenderPipelineState:p.pipeline];
         [encoder setFragmentTexture:frame atIndex:0];
-        [encoder setFragmentSamplerState:guest ? p.sampler : p.linear atIndex:0];
+        [encoder setFragmentSamplerState:guest || upscale ? p.sampler : p.linear atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
         [command presentDrawable:drawable];
+        if (p.timing) {
+            std::shared_ptr<Presenter> shared = m->presenter;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+                double gpu = buffer.GPUEndTime - buffer.GPUStartTime;
+                if (gpu > 0) shared->window_gpu_ns += (uint64_t)(gpu * 1e9);
+            }];
+        }
         [command commit];
         p.last = command;
 #ifdef MA2_METAL_TESTING
@@ -5291,6 +5391,18 @@ extern "C" int ma2_metal_test_frame_content(Ma2MetalRenderer *m, uint64_t *frame
 extern "C" uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *m)
 {
     return m && m->presenter ? m->presenter->drawn.load() : 0;
+}
+
+extern "C" void ma2_metal_test_upscale_counts(const Ma2MetalRenderer *m, uint64_t *upscales,
+                                              uint64_t *builds)
+{
+    *upscales = m && m->presenter ? m->presenter->upscales.load() : 0;
+    *builds = m && m->presenter ? m->presenter->scaler_builds : 0;
+}
+
+extern "C" void ma2_metal_test_set_upscale(Ma2MetalRenderer *m, int metalfx)
+{
+    if (m && m->presenter) m->presenter->metalfx = metalfx != 0;
 }
 
 extern "C" uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *m, unsigned x, unsigned y)

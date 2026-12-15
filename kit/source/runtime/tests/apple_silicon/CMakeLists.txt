@@ -81,6 +81,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     find_library(MA2_TEST_METAL_FRAMEWORK Metal REQUIRED)
     find_library(MA2_TEST_FOUNDATION_FRAMEWORK Foundation REQUIRED)
     find_library(MA2_TEST_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+    find_library(MA2_TEST_METALFX_FRAMEWORK MetalFX REQUIRED)
     set(MA2_TEST_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../game/src/apple/metal")
     add_executable(metal_backend_test metal_backend_test.cpp generated_stubs.c
         "${MA2_TEST_METAL_DIR}/nv2a_metal.mm" "${MA2_TEST_METAL_DIR}/nv2a_metal_memory.c"
@@ -92,7 +93,7 @@ if(APPLE AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
     target_include_directories(metal_backend_test PRIVATE "${MA2_TEST_METAL_DIR}" ../../src)
     target_link_libraries(metal_backend_test PRIVATE xboxrecomp SDL2::SDL2
         "${MA2_TEST_METAL_FRAMEWORK}" "${MA2_TEST_FOUNDATION_FRAMEWORK}"
-        "${MA2_TEST_QUARTZCORE_FRAMEWORK}")
+        "${MA2_TEST_QUARTZCORE_FRAMEWORK}" "${MA2_TEST_METALFX_FRAMEWORK}")
     add_test(NAME metal_backend COMMAND metal_backend_test)
     add_test(NAME metal_backend_interop_failure COMMAND metal_backend_test interop-failure)
     add_test(NAME metal_backend_color_failure COMMAND metal_backend_test color-failure)

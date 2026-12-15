@@ -48,8 +48,9 @@ elseif(APPLE)
     find_library(MA2_FOUNDATION_FRAMEWORK Foundation REQUIRED)
     find_library(MA2_METAL_FRAMEWORK Metal REQUIRED)
     find_library(MA2_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+    find_library(MA2_METALFX_FRAMEWORK MetalFX REQUIRED)
     foreach(_framework IN ITEMS MA2_APPKIT_FRAMEWORK MA2_FOUNDATION_FRAMEWORK
-        MA2_METAL_FRAMEWORK MA2_QUARTZCORE_FRAMEWORK)
+        MA2_METAL_FRAMEWORK MA2_QUARTZCORE_FRAMEWORK MA2_METALFX_FRAMEWORK)
         if(NOT EXISTS "${${_framework}}")
             message(FATAL_ERROR "Required macOS framework ${_framework} was not found")
         endif()
@@ -294,7 +295,8 @@ else()
     target_compile_options(ma2_apple_metal PRIVATE
         $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc> -Wall -Wextra -Wpedantic)
     target_link_libraries(ma2_apple_metal PUBLIC
-        "${MA2_METAL_FRAMEWORK}" "${MA2_FOUNDATION_FRAMEWORK}" "${MA2_QUARTZCORE_FRAMEWORK}")
+        "${MA2_METAL_FRAMEWORK}" "${MA2_FOUNDATION_FRAMEWORK}" "${MA2_QUARTZCORE_FRAMEWORK}"
+        "${MA2_METALFX_FRAMEWORK}")
 
     set(MA2_PORTABLE_GAME_SOURCES
         src/audio_lifetime.c

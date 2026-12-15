@@ -3,6 +3,7 @@
 #include <SDL.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -131,6 +132,15 @@ static int test_options(void)
     CHECK(settings.width == 960 && settings.height == 540 && settings.safe_start && settings.smoke);
     CHECK(ma2_host_parse_options(2, help, &settings) == MA2_OPTIONS_HELP);
     CHECK(ma2_host_parse_options(2, bad, &settings) == MA2_OPTIONS_ERROR);
+    // RECOMP_WINDOW_WIDTH/HEIGHT size the window in points; bad values keep the default.
+    CHECK(setenv("RECOMP_WINDOW_WIDTH", "1600", 1) == 0 && setenv("RECOMP_WINDOW_HEIGHT", "900", 1) == 0);
+    CHECK(ma2_host_parse_options(1, defaults, &settings) == MA2_OPTIONS_RUN);
+    CHECK(settings.width == 1600 && settings.height == 900);
+    CHECK(setenv("RECOMP_WINDOW_WIDTH", "9000", 1) == 0 && setenv("RECOMP_WINDOW_HEIGHT", "90x", 1) == 0);
+    CHECK(ma2_host_parse_options(1, defaults, &settings) == MA2_OPTIONS_RUN);
+    CHECK(settings.width == 960 && settings.height == 540);
+    unsetenv("RECOMP_WINDOW_WIDTH");
+    unsetenv("RECOMP_WINDOW_HEIGHT");
     return 0;
 }
 
