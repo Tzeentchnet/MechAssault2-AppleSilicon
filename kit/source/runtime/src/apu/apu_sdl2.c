@@ -35,6 +35,9 @@ static Uint32 pending_bytes;
 static Uint32 stall_start;
 static int stall_pending;
 static unsigned submitted;
+/* RECOMP_AUDIO_STATS counters, as the XAudio2 backend reports them. */
+static unsigned underruns, backpressure, dropped;
+static Uint32 stats_last;
 
 static int read_option(const char *name, int fallback, int min, int max,
                        int multiple)
@@ -102,7 +105,8 @@ int xa2_init(void)
     initialized = 1;
     failed = started = stall_pending = 0;
     pending_bytes = 0;
-    submitted = 0;
+    submitted = underruns = backpressure = dropped = 0;
+    stats_last = SDL_GetTicks();
     fprintf(stderr, "[SDL2] audio initialized: %s, 48000 Hz stereo s16, "
                     "%d x %d frames\n",
             SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "unknown",
@@ -164,8 +168,14 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     bytes = (Uint32)num_samples * BYTES_PER_FRAME;
     pending_bytes = bytes;
     queued = SDL_GetQueuedAudioSize(device);
-    if (queued > queue_limit() - bytes)
+    if (queued > queue_limit() - bytes) {
+        backpressure++;
         return 0;
+    }
+    /* Once playing, an empty queue means the device has taken every block:
+     * it plays silence unless this one reaches it before its next pull. */
+    if (started && !queued)
+        underruns++;
     if (SDL_QueueAudio(device, samples, bytes) != 0) {
         fprintf(stderr, "[SDL2] audio queue failed: %s\n", SDL_GetError());
         failed = 1;
@@ -176,6 +186,15 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     if (!started && ++submitted >= 2) {
         SDL_PauseAudioDevice(device, 0);
         started = 1;
+    }
+    if (getenv("RECOMP_AUDIO_STATS")) {
+        Uint32 now = SDL_GetTicks();
+        if (now - stats_last >= 5000) {
+            fprintf(stderr, "[SDL2] queued=%u underruns=%u backpressure=%u dropped=%u\n",
+                    (unsigned)(SDL_GetQueuedAudioSize(device) / BYTES_PER_FRAME),
+                    underruns, backpressure, dropped);
+            stats_last = now;
+        }
     }
     return 1;
 }
@@ -201,6 +220,7 @@ int xa2_wait_for_space(int milliseconds)
             stall_pending = 1;
         } else if (now - stall_start >= STALL_MS) {
             fprintf(stderr, "[SDL2] audio queue stalled; dropping block\n");
+            dropped++;
             return -1;
         }
         if (now - start >= timeout)

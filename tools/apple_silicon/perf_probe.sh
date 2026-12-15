@@ -6,7 +6,7 @@
 #                 --out <empty-or-new-directory> [--seconds 60] \
 #                 [--key-at 25] [--key-at 30] [--mission] [--tap-every 6] \
 #                 [--control-limit 300] [--settle 5] [--dump-every 0] \
-#                 [--sample 10] [--startup-limit 1200]
+#                 [--active] [--sample 10] [--startup-limit 1200]
 #
 # Enables MA2_PRIVATE_DIAGNOSTICS=1: the runtime log it writes holds retail
 # paths and generated symbols, so keep --out private and never share it.
@@ -21,11 +21,22 @@
 # second unlocked look component (the player's, replacing the menu's), waits
 # --settle seconds, then measures. --dump-every N writes every Nth flip as a
 # BMP under --out (it costs time: use it to check the scene, not to measure).
+# --active plays during the measurement, with the guest's default keyboard
+# layout: on an 8-second cycle it walks forward (numpad 8) then back
+# (numpad 2) and turns the camera right (L) then left (J), so the player
+# stays near the fight instead of wandering into lighter scenes, and it
+# fires (the right trigger, key 3) every 2 s.
+#
+# summary.txt ends with an acceptance verdict computed only from log lines
+# written during the measurement: unique (flipped) FPS >= 29.5, at most 1%
+# of frame intervals over 36 ms (p99 <= 36 ms), none over 50 ms, no declined
+# draws or clears, no CPU presentation, no audio underruns or dropped blocks,
+# the guest alive and still reporting at the end. Run with --seconds 180.
 set -u
 zmodload zsh/datetime
 
 guest="" game_dir="" out="" seconds=60 sample_secs=0 startup_limit=1200
-mission=0 tap_every=6 control_limit=300 settle=5 dump_every=0
+mission=0 tap_every=6 control_limit=300 settle=5 dump_every=0 active=0
 typeset -a key_at
 while (( $# )); do
     case $1 in
@@ -41,7 +52,8 @@ while (( $# )); do
         --control-limit) control_limit=$2; shift 2 ;;
         --settle) settle=$2; shift 2 ;;
         --dump-every) dump_every=$2; shift 2 ;;
-        -h|--help) sed -n 2,25p "$0"; exit 0 ;;
+        --active) active=1; shift ;;
+        -h|--help) sed -n 2,34p "$0"; exit 0 ;;
         *) print -u2 "unknown argument: $1"; exit 2 ;;
     esac
 done
@@ -59,7 +71,7 @@ print "low power mode: $(pmset -g | awk '/lowpowermode/ {print $2}')" >> "$out/l
 live="$out/ui-live.txt"
 : > "$live"
 typeset -a extra_env
-(( ${#key_at} || mission )) &&
+(( ${#key_at} || mission || active )) &&
     extra_env+=(RECOMP_KEYBOARD=1 RECOMP_INPUT_LATCH=1 RECOMP_UI_LIVE="$live")
 (( mission )) && extra_env+=(RECOMP_BOT_DIAG=1)
 (( dump_every > 0 )) &&
@@ -67,11 +79,19 @@ typeset -a extra_env
 
 start=$EPOCHSECONDS
 env HOME="$out/home" MA2_GAME_DIR="$game_dir" MA2_PRIVATE_DIAGNOSTICS=1 RECOMP_PERF=1 \
+    RECOMP_AUDIO_STATS=1 \
     "${extra_env[@]}" "$guest" --safe-start > "$out/stdout.log" 2>&1 &
 pid=$!
 print "guest pid $pid"
 
+player=""
+stop_player() {
+    [[ -n $player ]] || return
+    kill $player 2>/dev/null; wait $player 2>/dev/null; player=""
+    print -l 'key=104up' 'key=98up' 'key=51up' 'key=74up' 'key=76up' >> "$live"
+}
 stop_guest() {
+    stop_player
     kill -TERM $pid 2>/dev/null
     for i in {1..20}; do kill -0 $pid 2>/dev/null || return; sleep 0.5; done
     kill -KILL $pid 2>/dev/null
@@ -133,6 +153,29 @@ if [[ -n $first_perf ]]; then
         elapsed=0
     fi
     measure_from=$(grep -c '^\[PERF\] [0-9.]* fps' "$log")
+    # Every verdict below reads only the log lines after this one.
+    measure_line=$(wc -l < "$log")
+    measure_start=$EPOCHSECONDS
+    if (( active )); then
+        # Decimal key codes: the guest reads them with strtoul base 0, so a
+        # hex code would swallow the "d" of "down".
+        {
+            for (( t = 0; ; t++ )); do
+                (( t % 2 == 0 )) && print 'key=51down' >> "$live"
+                case $(( t % 8 )) in
+                    0) print -l 'key=98up' 'key=104down' 'key=76down' >> "$live" ;;
+                    2) print 'key=76up' >> "$live" ;;
+                    4) print -l 'key=104up' 'key=98down' 'key=74down' >> "$live" ;;
+                    6) print 'key=74up' >> "$live" ;;
+                esac
+                sleep 0.5
+                (( t % 2 == 0 )) && print 'key=51up' >> "$live"
+                sleep 0.5
+            done
+        } &
+        player=$!
+        print "active play from +$(( EPOCHSECONDS - start ))s" >> "$out/keys.log"
+    fi
     rest=$(( seconds - elapsed ))
     if (( sample_secs > 0 && rest > sample_secs )); then
         sleep $(( rest - sample_secs ))
@@ -141,9 +184,88 @@ if [[ -n $first_perf ]]; then
         (( rest > 0 )) && sleep $rest
     fi
 fi
+measured=$(( EPOCHSECONDS - ${measure_start:-$EPOCHSECONDS} ))
 alive=0; kill -0 $pid 2>/dev/null && alive=1
+stop_player
+# The measurement's log, taken before shutdown adds its own lines.
+window="$out/measured.log"
+if [[ -f $log && -n ${measure_line:-} ]]; then
+    tail -n +$(( measure_line + 1 )) "$log" > "$window"
+else
+    : > "$window"
+fi
 stop_guest
 wait $pid 2>/dev/null; exit_status=$?
+
+# Pass/fail for the 30 FPS acceptance bar over one measurement's log.
+accept_verdict() {
+    awk -v measured=$2 -v alive=$3 '
+    function field(line, name,   at) {
+        at = index(line, name)
+        if (!at) { missing[name]; return 0 }
+        return substr(line, at + length(name)) + 0
+    }
+    /^\[PERF\] [0-9.]+ fps/ { windows++; fps_sum += $2 }
+    /^\[PERF-PACING\]/ {
+        frames += $2
+        over36 += field($0, "over 36 ms ")
+        over50 += field($0, "over 50 ms ")
+        m = field($0, "max "); if (m > worst) worst = m
+        p = field($0, "p99 "); if (p > worst_p99) worst_p99 = p
+    }
+    /^\[NV2A-METAL\] operations=/ {
+        n = split($0, f, /[ =\/]+/)
+        for (i = 1; i < n; i++) {
+            if (f[i] == "clear") clear_d = f[i + 3]
+            if (f[i] == "draw") draw_d = f[i + 3]
+            if (f[i] == "present") { cpu = f[i + 3]; shown = f[i + 5] }
+            if (f[i] == "flips") flips = f[i + 1]
+        }
+        if (!ops++) { clear0 = clear_d; draw0 = draw_d; cpu0 = cpu; shown0 = shown; flips0 = flips }
+    }
+    /^\[SDL2\] queued=/ {
+        u = field($0, "underruns="); d = field($0, "dropped=")
+        if (!audio++) { under0 = u; drop0 = d }
+        under = u; drop = d
+    }
+    /^\[SDL2\] audio (queue stalled|device stopped|queue failed)/ { audio_fail++ }
+    /^\[FB\] GPU presentation failed|^\[NV2A\] registered backend .* failed/ { present_fail++ }
+    END {
+        fail = 0
+        # The operations line comes every few seconds: its first and last
+        # bracket most of the measurement.
+        span = ops > 1 ? flips - flips0 : 0
+        fps = windows ? fps_sum / windows : 0
+        printf "  frames=%d windows=%d unique_fps=%.2f", frames, windows, fps
+        if (ops > 1) printf " (operations: %d flips, %d shown)", span, shown - shown0
+        printf "\n"
+        if (fps < 29.5) { print "  FAIL unique FPS below 29.5"; fail++ }
+        limit = int(frames / 100)
+        printf "  intervals: over 36 ms %d (limit %d, 1%%), over 50 ms %d, max %.1f ms, worst window p99 %.1f ms\n",
+            over36, limit, over50, worst, worst_p99
+        if (("over 36 ms " in missing) || ("over 50 ms " in missing)) {
+            print "  FAIL the guest predates the over-36/over-50 ms pacing counts"; fail++
+        }
+        if (!frames || over36 > limit) { print "  FAIL p99 over 36 ms"; fail++ }
+        if (over50) { print "  FAIL an interval over 50 ms"; fail++ }
+        if (ops < 2) { print "  FAIL fewer than two Metal reports"; fail++ }
+        else {
+            printf "  fallback: %d declined clears, %d declined draws, %d CPU presents\n",
+                clear_d - clear0, draw_d - draw0, cpu - cpu0
+            if (clear_d - clear0 || draw_d - draw0 || cpu - cpu0) { print "  FAIL fallback"; fail++ }
+        }
+        if (audio < 2) { print "  FAIL fewer than two audio reports"; fail++ }
+        else {
+            printf "  audio: %d underruns, %d dropped blocks, %d failures\n",
+                under - under0, drop - drop0, audio_fail
+            if (under - under0 || drop - drop0 || audio_fail) { print "  FAIL audio"; fail++ }
+        }
+        if (present_fail) { printf "  FAIL %d presentation failures\n", present_fail; fail++ }
+        if (!alive) { print "  FAIL guest not running at the end"; fail++ }
+        if (windows < int(measured / 5) - 1) { printf "  FAIL only %d reports in %ds (hang?)\n", windows, measured; fail++ }
+        print fail ? "  verdict: FAIL" : "  verdict: PASS"
+    }' "$1"
+}
 
 {
     print "startup_seconds=$startup"
@@ -164,6 +286,10 @@ wait $pid 2>/dev/null; exit_status=$?
         grep -E '^\[NV2A-METAL\] (texture )?decline ' "$log" | sort | uniq -c | sort -rn | head -15
         print "last GPU line:"
         grep '^\[PERF\] [0-9.]* fps' "$log" | tail -1
+        rejected=$(grep -c '^\[FB\] invalid SDL diagnostic action' "$window")
+        (( rejected )) && print "WARNING: the guest rejected $rejected input actions"
+        print "acceptance (measured ${measured}s; keys: $( (( active )) && print active || print idle)):"
+        accept_verdict "$window" $measured $alive
     else
         print "no runtime log at $log"
     fi

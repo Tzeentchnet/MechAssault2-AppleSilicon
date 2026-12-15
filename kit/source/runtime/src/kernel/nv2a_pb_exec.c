@@ -99,7 +99,7 @@ static struct {
     double start, draw_ms, vertex_ms, parallel_ms;
     uint32_t frames, draws, parallel_jobs;
     float frame_intervals[32768];
-    unsigned interval_count,over_16_ms,over_33_ms;
+    unsigned interval_count,over_16_ms,over_33_ms,over_36_ms,over_50_ms;
     double longest_interval;
     /* Visibility-test traffic: how often the title counts, resets and reads. */
     uint32_t zpass_draws, zpass_toggles, report_clears, report_gets, report_nonzero;
@@ -299,6 +299,10 @@ static void perf_frame(void)
             s_perf.frame_intervals[s_perf.interval_count++]=(float)interval;
         if(interval>1000.0/60)s_perf.over_16_ms++;
         if(interval>1000.0/30)s_perf.over_33_ms++;
+        /* The acceptance gate: p99 <= 36 ms and no interval over 50 ms.
+         * Counts add up across reports where percentiles do not. */
+        if(interval>36.0)s_perf.over_36_ms++;
+        if(interval>50.0)s_perf.over_50_ms++;
         if(interval>s_perf.longest_interval)s_perf.longest_interval=interval;
     }
     previous_flip=now;
@@ -316,10 +320,10 @@ static void perf_frame(void)
             unsigned n=s_perf.interval_count;
             qsort(s_perf.frame_intervals,n,sizeof(*s_perf.frame_intervals),compare_frame_interval);
             fprintf(stderr,"[PERF-PACING] %u frames; median %.3f ms; p95 %.3f ms; p99 %.3f ms; "
-                "max %.3f ms; over 16.7 ms %u; over 33.3 ms %u\n",n,
+                "max %.3f ms; over 16.7 ms %u; over 33.3 ms %u; over 36 ms %u; over 50 ms %u\n",n,
                 s_perf.frame_intervals[n/2],s_perf.frame_intervals[(n-1)*95/100],
                 s_perf.frame_intervals[(n-1)*99/100],s_perf.longest_interval,
-                s_perf.over_16_ms,s_perf.over_33_ms);
+                s_perf.over_16_ms,s_perf.over_33_ms,s_perf.over_36_ms,s_perf.over_50_ms);
         }
         /* Keep the existing PERF/PERF-PACING pair adjacent for the capture
          * reader. Extra recognized-tag evidence follows that complete pair. */
