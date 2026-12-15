@@ -439,6 +439,42 @@ per-frame sync, uploads and vertex work (Phase 3).
     producer runs ahead (queue full, constant backpressure), so an empty
     queue is a real stall. The SDL backend now counts underruns
     (`[SDL2] queued=... underruns=...` under `RECOMP_AUDIO_STATS`).
+  - Cause found (2026-12-15): on macOS the APU and DSP threads ran at
+    default QoS. The Windows path raises both to MMCSS Pro Audio, but
+    `dsp_thread_set_prio` was a no-op off Windows, and `pc_cpu_topo` is not
+    installed on the Apple build, so `plan=high` changed nothing. Every
+    mission run since underruns were counted had 5–200 over the whole run,
+    in bursts; menus and boots had none. The probe counts only the measured
+    window, so a run failed whenever a burst fell inside it (2 of 3 180 s
+    acceptance attempts on 2026-12-14; a 60 s linear-upscale run on
+    2026-12-15). The GP work per frame is constant, yet in burst windows
+    the APU thread's longest DSP join wait had a median of 14 ms (25–38 ms
+    at worst) against ~2 ms in quiet ones: the DSP thread was not getting a
+    core in time.
+  - Fix (uncommitted): `QOS_CLASS_USER_INTERACTIVE` for the APU thread and
+    the DSP thread (`plan=high`; `plan=low` asks for default QoS),
+    `RECOMP_APU_QOS=0` keeps host default scheduling. First mission, whole
+    run (~340 s), same 60 s active settings:
+
+    | Run | Underruns | Burst windows (5 s) | DSP join max (p90 / worst) |
+    |---|---|---|---|
+    | Default QoS, MetalFX | 77 | 7 of 66 | 14.4 / 35.4 ms |
+    | Default QoS, linear | 98 | 13 of 66 | 25.1 / 38.2 ms |
+    | QoS, run 1 | 5 | 2 of 67 | 9.7 / 11.5 ms |
+    | QoS, run 2 | 0 | 0 of 67 | 10.2 / 13.3 ms |
+
+    Both QoS runs passed with 0 underruns in the measured window.
+    180 s acceptance samples (default window): with QoS, cold PASS (209 FPS
+    median, max 18.5 ms, 0 underruns) and warm PASS (168 FPS, max 29.1 ms,
+    0 underruns). One more cold run with QoS failed on two ~90 ms stalls of
+    the whole process (max 91.0 ms), each with a 3-underrun burst while the
+    DSP join wait stayed under 16 ms; not reproduced, cause unknown. A cold
+    run with `RECOMP_APU_QOS=0` passed too (186 FPS, max 16.3 ms,
+    0 underruns over the whole run), so QoS lowers the odds of bursts
+    rather than being the only difference: bursts in 2 of 5 runs with QoS
+    (5 and 6 underruns), 7 of 9 without (up to 200). Next: the same check
+    for the guest and pushbuffer threads (Thread placement, above), and log
+    which thread stalls in a >50 ms interval.
 - [ ] **Compiler settings for the generated guest code:** `-O2`/`-O3`,
   `-mcpu=apple-m1`, and LTO for the runtime. Check that no debug or trace
   `getenv` checks run on hot paths. Cache env lookups once at startup.
@@ -551,6 +587,38 @@ per-frame sync, uploads and vertex work (Phase 3).
 - [ ] User-selectable anisotropic filtering (the guest's own level is
   honoured since Phase 2) and FSR or other upscaling shader profiles, as in
   blinx2-recomp.
+  - MetalFX spatial upscaling of the window draw (2026-12-15): when the
+    1920×1080 frame goes into a larger letterboxed drawable,
+    `MTLFXSpatialScaler` scales it before a 1:1 draw;
+    `RECOMP_METAL_UPSCALE=metalfx|linear` (default metalfx). Downscale, equal
+    size and the 640×480 path keep the linear stretch. Probes with a
+    1600×900 pt window (3200×1800 drawable), 60 frames drawn a second in
+    every run:
+
+    | Run | FPS median | Window GPU a drawn frame | Frame waits |
+    |---|---|---|---|
+    | Title menu, MetalFX | 339 | 1.75 ms | – |
+    | Title menu, linear | 362 | 0.34 ms | – |
+    | First mission (active 60 s), MetalFX | 155 | 2.14 ms | 12,416 |
+    | First mission (active 60 s), linear | 188 | 0.29 ms | 6,227 |
+
+    MetalFX costs ~1.9 ms more GPU a drawn frame, about 11% of the GPU at
+    60 Hz, twice the 0.95 ms a standalone benchmark gave at 3420×1924: here it
+    shares the GPU with the scene. The two mission stretches were alike
+    (~350 vs ~360 draws, 4.9 vs 4.7 ms scene GPU a frame), so the extra GPU
+    work doubled the waits for frames in flight and cut the median FPS by
+    about 18%, still ~5× the 30 FPS bar. Both runs had 0 declines, 0 CPU
+    presents, 0 repeated frames and no interval over 36 ms. The MetalFX run
+    passed; the linear run failed only on 4 audio underruns, from the
+    audio threads' default macOS QoS (Phase 6, Audio cost), not the
+    presenter. Two later MetalFX runs with the QoS fix: 146 FPS median at
+    ~370 draws a frame, window 1.66–1.72 ms GPU a drawn frame, both PASS.
+    One of them drew ~117 window frames a second instead of 60, and so did
+    the later 180 s samples (~119), as if the display ran at 120 Hz; that
+    doubles the scaler's work. Not explained yet.
+    Left: compare the window image itself (needs a drawable readback or
+    Screen Recording), and an optional 1280×720 render-scale profile for
+    weaker Macs.
 - [ ] An optional in-game FPS overlay key (Gladius uses F9 for FPS and F10 for
   the frame cap).
 
