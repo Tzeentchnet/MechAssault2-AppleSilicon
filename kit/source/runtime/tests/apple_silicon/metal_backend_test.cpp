@@ -1048,6 +1048,12 @@ static bool texture_decoder_tests(Ma2MetalRenderer *renderer)
     std::memset(pixels, 0, 64);
     std::memcpy(pixels, endpoints, sizeof(endpoints));
     CHECK(expect_texture_draw(renderer, s, v, decoded_guest_texel, 0xffff0000u));
+    // The executor's own decoder: the miss decodes rows from guest RAM.
+    const uint16_t green[] = {0x07e0, 0xf800};
+    std::memcpy(pixels, green, sizeof(green));
+    uint64_t misses = ma2_metal_test_texture_misses(renderer);
+    CHECK(expect_texture_draw(renderer, s, v, nv2a_pb_guest_texel(), 0xff00ff00u));
+    CHECK(ma2_metal_test_texture_misses(renderer) == misses + 1);
 
     t.color = 0x0b; t.palette = palette;
     std::memset(pixels, 0, 64);
@@ -1056,6 +1062,93 @@ static bool texture_decoder_tests(Ma2MetalRenderer *renderer)
     std::memset(memory(palette, 1024), 0, 1024);
     std::memcpy(memory(palette, 1024) + 7 * 4, &color, 4);
     CHECK(expect_texture_draw(renderer, s, v, decoded_guest_texel, color));
+    return true;
+}
+
+/* A texture-cache miss decodes the executor's guest textures a row at a
+ * time: every layout must give the texels the per-texel decoder gives. */
+static bool texture_row_tests()
+{
+    constexpr uint32_t source = 0x00200000, palette = 0x0021f000, span = 0x10000;
+    uint8_t *bytes = memory(source, span);
+    uint8_t *colors = memory(palette, 1024);
+    CHECK(bytes && colors);
+    uint32_t seed = 0x2545f491u;
+    auto next = [&seed] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (uint32_t i = 0; i < span; ++i) bytes[i] = (uint8_t)next();
+    for (uint32_t i = 0; i < 1024; ++i) colors[i] = (uint8_t)next();
+    // DXT1 blocks in both colour modes: c0 > c1 and c0 <= c1.
+    for (uint32_t i = 0; i < span; i += 16) {
+        uint16_t c0 = (uint16_t)next(), c1 = (uint16_t)next();
+        if (i & 16) std::swap(c0, c1);
+        std::memcpy(bytes + i, &c0, 2); std::memcpy(bytes + i + 2, &c1, 2);
+    }
+    // DXT5 alpha in both modes: a0 > a1 and a0 <= a1.
+    for (uint32_t i = 0; i < span; i += 32) bytes[i] = (uint8_t)std::min<int>(bytes[i], bytes[i + 1]);
+
+    struct Case { uint32_t color, width, height, depth, face; bool whole; };
+    const Case cases[] = {
+        // Linear, odd extents.
+        {0x10, 5, 3, 1, 0, true}, {0x11, 5, 3, 1, 0, true}, {0x12, 7, 5, 1, 0, true},
+        {0x13, 9, 2, 1, 0, true}, {0x16, 3, 3, 1, 0, true}, {0x17, 5, 4, 1, 0, true},
+        {0x1b, 6, 2, 1, 0, true}, {0x1c, 5, 3, 1, 0, true}, {0x1d, 5, 3, 1, 0, true},
+        {0x1e, 7, 5, 1, 0, true}, {0x1f, 3, 7, 1, 0, true}, {0x20, 5, 3, 1, 0, true},
+        {0x24, 6, 3, 1, 0, true}, {0x25, 6, 3, 1, 0, true}, {0x3f, 4, 3, 1, 0, true},
+        {0x40, 4, 3, 1, 0, true}, {0x41, 4, 3, 1, 0, true},
+        // Swizzled, square and not, with a face offset.
+        {0x00, 8, 8, 1, 0, true}, {0x01, 16, 4, 1, 0, true}, {0x02, 4, 16, 1, 0, true},
+        {0x03, 8, 8, 1, 0, true}, {0x04, 8, 2, 1, 0, true}, {0x05, 1, 8, 1, 0, true},
+        {0x06, 32, 16, 1, 0x200, true}, {0x07, 8, 8, 1, 0, true}, {0x0b, 16, 16, 1, 0, true},
+        {0x19, 8, 8, 1, 0, true}, {0x1a, 8, 4, 1, 0, true}, {0x28, 8, 8, 1, 0, true},
+        {0x29, 4, 8, 1, 0, true}, {0x3a, 8, 8, 1, 0, true},
+        // DXT, whole and partial blocks, a face offset and volumes.
+        {0x0c, 16, 8, 1, 0, true}, {0x0c, 2, 2, 1, 0, true}, {0x0c, 1, 1, 1, 0, true},
+        {0x0c, 8, 4, 1, 0x80, true}, {0x0e, 8, 16, 1, 0, true}, {0x0e, 2, 1, 1, 0, true},
+        {0x0f, 16, 16, 1, 0, true}, {0x0f, 4, 2, 1, 0, true},
+        {0x0c, 8, 8, 4, 0, true}, {0x0f, 8, 4, 3, 0, true},
+        // Swizzled volumes stay per texel.
+        {0x06, 4, 4, 4, 0, false}, {0x1a, 8, 4, 2, 0, false},
+    };
+    for (const Case &c : cases) {
+        Nv2aGpuTexture t{};
+        t.offset = source; t.color = c.color; t.width = c.width; t.height = c.height;
+        t.depth = c.depth; t.dimensionality = c.depth > 1 ? 3 : 2; t.levels = 1;
+        t.addr_u = t.addr_v = t.addr_w = 1; t.valid = 1;
+        t.palette = c.color == 0x0b ? palette : 0;
+        uint32_t row = (c.color == 0x24 || c.color == 0x25) ? (c.width + 1) & ~1u : c.width;
+        t.pitch = row * nv2a_texture_texel_bytes(c.color) + 8;
+        size_t count = (size_t)c.width * c.height * c.depth;
+        std::vector<uint32_t> rows(count, 0x5a5a5a5au), texels(count, 0xa5a5a5a5u);
+        uint32_t whole = 0, none = 0;
+        bool row_ok = ma2_metal_test_decode_level(&t, c.face, nv2a_pb_guest_texel(), 1,
+                                                  rows.data(), &whole);
+        bool texel_ok = ma2_metal_test_decode_level(&t, c.face, nv2a_pb_guest_texel(), 0,
+                                                    texels.data(), &none);
+        if (!row_ok || !texel_ok || rows != texels || none != 0 ||
+            whole != (c.whole ? c.height * c.depth : 0)) {
+            std::fprintf(stderr, "row decode fmt%02x %ux%ux%u face %x: ok %d/%d whole %u\n",
+                         c.color, c.width, c.height, c.depth, c.face, row_ok, texel_ok, whole);
+            for (size_t i = 0; i < count; ++i)
+                if (rows[i] != texels[i]) {
+                    std::fprintf(stderr, "  texel %zu: rows %08x, per texel %08x\n",
+                                 i, rows[i], texels[i]);
+                    break;
+                }
+            return false;
+        }
+    }
+    // A format neither decodes fails both ways; another decoder is never
+    // bypassed by reading guest RAM.
+    Nv2aGpuTexture t{};
+    t.offset = source; t.color = 0x2e; t.width = 4; t.height = 2; t.depth = 1; t.pitch = 16;
+    t.dimensionality = 2; t.levels = 1; t.valid = 1;
+    uint32_t out[8] = {}, whole = 0;
+    CHECK(!ma2_metal_test_decode_level(&t, 0, nv2a_pb_guest_texel(), 1, out, &whole));
+    CHECK(!ma2_metal_test_decode_level(&t, 0, nv2a_pb_guest_texel(), 0, out, &whole));
+    t.offset = 1; t.color = 0x06;
+    std::memset(fixture_texel_calls, 0, sizeof(fixture_texel_calls));
+    CHECK(ma2_metal_test_decode_level(&t, 0, fixture_texel, 1, out, &whole));
+    CHECK(whole == 0 && fixture_texel_calls[1] == 8);
     return true;
 }
 
@@ -2893,7 +2986,8 @@ int main(int argc, char **argv)
         expect_failure = false;
         ok = texture_tests(renderer) && texture_stage_tests(renderer) &&
              texture_combiner_tests(renderer) && texture_sampler_tests(renderer) &&
-             texture_decoder_tests(renderer) && textured_alpha_depth_tests(renderer) &&
+             texture_decoder_tests(renderer) && texture_row_tests() &&
+             textured_alpha_depth_tests(renderer) &&
              texture_decline_tests(renderer) && volume_texture_tests(renderer) &&
              render_to_texture_tests(renderer) && alias_tests(renderer) &&
              swizzled_target_tests(renderer) &&

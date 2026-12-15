@@ -644,6 +644,9 @@ struct Ma2MetalRenderer {
     uint64_t declines[DeclineCount] = {};
     uint64_t color_loads = 0, depth_loads = 0, color_writebacks = 0, depth_writebacks = 0;
     uint64_t texture_hits = 0, texture_misses = 0;
+    // Texture misses decode the executor's guest textures a row at a time;
+    // RECOMP_METAL_TEXTURE_ROWS=0 calls the texel callback for every texel.
+    bool row_decode = true;
 
     // GPU vertex programs (draw_program_indexed).
     __strong MTLCompileOptions *compile_options = nil;
@@ -3144,6 +3147,30 @@ static void sample_texture_writeback(Ma2MetalRenderer *m, const Nv2aGpuTexture &
     }
 }
 
+/* One level of a texture (every slice) as BGRA8, whose little-endian texels
+ * are the decoder's ARGB dwords. With memory (the executor's own decoder, so
+ * guest RAM is the source), rows nv2a_texture_decode_row handles are decoded
+ * whole, to the same values; the rest go through texel one by one. False when
+ * a texel does not decode, as the per-texel path would find. */
+static bool decode_level(const Nv2aGpuTexture &d, uint32_t face_offset, Nv2aGpuTexel texel,
+                         const uint8_t *memory, uint32_t *out, uint32_t *whole_rows = nullptr)
+{
+    size_t image = (size_t)d.width * d.height;
+    for (uint32_t z = 0; z < d.depth; ++z)
+        for (uint32_t y = 0; y < d.height; ++y) {
+            uint32_t *row = out + image * z + (size_t)y * d.width;
+            int whole = memory ? nv2a_texture_decode_row(memory, &d, face_offset, y, z, row) : -1;
+            if (whole == 1) {
+                if (whole_rows) ++*whole_rows;
+                continue;
+            }
+            if (whole == 0) return false;
+            for (uint32_t x = 0; x < d.width; ++x)
+                if (!texel(&d, face_offset, x, y, z, &row[x])) return false;
+        }
+    return true;
+}
+
 static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
                            Nv2aGpuTexel texel, __strong id<MTLTexture> &out)
 {
@@ -3179,10 +3206,12 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
         }
     }
     ++m->texture_misses;
+    const uint8_t *memory = m->row_decode && texel == nv2a_pb_guest_texel()
+        ? ma2_metal_guest_memory() : nullptr;
     SlowWork slow(m);
-    snprintf(slow.what, sizeof slow.what, "texture miss fmt%02x %ux%ux%u levels=%zu%s",
+    snprintf(slow.what, sizeof slow.what, "texture miss fmt%02x %ux%ux%u levels=%zu%s%s",
              t.color, t.width, t.height, upload.volume ? t.depth : 1, upload.levels.size(),
-             upload.cube ? " cube" : "");
+             upload.cube ? " cube" : "", memory ? " rows" : "");
     // Faces are consecutive in guest RAM; the texel callback takes a face's
     // byte offset. Slices follow Metal's +X, -X, +Y, -Y, +Z, -Z order.
     const uint32_t faces = upload.cube ? 6 : 1;
@@ -3193,13 +3222,8 @@ static int resolve_texture(Ma2MetalRenderer *m, const TextureUpload &upload,
             const Nv2aGpuTexture &d = upload.levels[level].descriptor;
             std::vector<uint32_t> &out = pixels[face * count + level];
             uint32_t face_offset = (uint32_t)(upload.face_stride * face);
-            size_t image = (size_t)d.width * d.height;
-            out.resize(image * d.depth);
-            for (uint32_t z = 0; z < d.depth; ++z)
-                for (uint32_t y = 0; y < d.height; ++y)
-                    for (uint32_t x = 0; x < d.width; ++x)
-                        if (!texel(&d, face_offset, x, y, z, &out[image * z + (size_t)y * d.width + x]))
-                            return 0;
+            out.resize((size_t)d.width * d.height * d.depth);
+            if (!decode_level(d, face_offset, texel, memory, out.data())) return 0;
         }
     MTLTextureDescriptor *desc = upload.volume ? [[MTLTextureDescriptor alloc] init] : upload.cube
         ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -4733,6 +4757,8 @@ extern "C" Ma2MetalRenderer *ma2_metal_create(int console_fd, int log_fd)
         // fragment shader; =sync compiles each variant before its first draw.
         if (const char *mode = getenv("RECOMP_METAL_SPECIALISE"))
             m->specialise = strcmp(mode, "0") == 0 ? 0 : strcmp(mode, "sync") == 0 ? 2 : 1;
+        if (const char *mode = getenv("RECOMP_METAL_TEXTURE_ROWS"))
+            m->row_decode = strcmp(mode, "0") != 0;
         if (const char *mode = getenv("RECOMP_METAL_VERTEX_PROGRAMS")) {
             m->gpu_programs = strcmp(mode, "0") != 0;
             m->sync_programs = strcmp(mode, "sync") == 0;
@@ -5184,5 +5210,19 @@ extern "C" uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *m, unsigned x, 
         memcpy(&texel, out.contents, 4);
         return texel;
     }
+}
+
+extern "C" int ma2_metal_test_decode_level(const Nv2aGpuTexture *t, uint32_t face_offset,
+                                           Nv2aGpuTexel texel, int rows, uint32_t *out,
+                                           uint32_t *whole_rows)
+{
+    const uint8_t *memory = rows && texel == nv2a_pb_guest_texel() ? ma2_metal_guest_memory() : nullptr;
+    if (whole_rows) *whole_rows = 0;
+    return t && texel && out && decode_level(*t, face_offset, texel, memory, out, whole_rows);
+}
+
+extern "C" uint64_t ma2_metal_test_texture_misses(const Ma2MetalRenderer *m)
+{
+    return m ? m->texture_misses : 0;
 }
 #endif

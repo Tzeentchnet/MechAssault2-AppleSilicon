@@ -98,6 +98,14 @@ uint64_t ma2_metal_test_gpu_presents(const Ma2MetalRenderer *);
 uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *);
 /* The texel at (x, y) of the drawable last drawn by draw_layer. */
 uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *, unsigned x, unsigned y);
+/* One texture level as a texture-cache miss decodes it (width * height * depth
+ * texels): rows from guest memory when rows is set and texel is the executor's
+ * decoder, else texel by texel. 0 when a texel does not decode. whole_rows,
+ * if given, counts the rows decoded whole. */
+int ma2_metal_test_decode_level(const Nv2aGpuTexture *, uint32_t face_offset, Nv2aGpuTexel,
+                                int rows, uint32_t *out, uint32_t *whole_rows);
+/* Texture-cache misses so far. */
+uint64_t ma2_metal_test_texture_misses(const Ma2MetalRenderer *);
 #endif
 
 #ifdef __cplusplus

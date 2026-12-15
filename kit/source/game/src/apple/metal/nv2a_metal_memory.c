@@ -7,6 +7,11 @@ void *ma2_metal_translate(uint32_t va, size_t bytes)
     return xbox_TranslateMappedRam(va, bytes);
 }
 
+const uint8_t *ma2_metal_guest_memory(void)
+{
+    return (const uint8_t *)xbox_GetMemoryOffset();
+}
+
 int ma2_metal_backing(uint32_t va, size_t bytes, unsigned *domain, uint64_t *offset)
 {
     if (!bytes || bytes > UINT64_C(0x100000000) - va || !domain || !offset ||

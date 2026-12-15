@@ -304,13 +304,11 @@ static int decode_row(const uint8_t *mem,const Nv2aGpuTexture *texture,
     if(!texture->valid || v>=texture->height || z>=(texture->depth?texture->depth:1))return 0;
     uint32_t fmt=texture->color,base=texture->offset+face_offset,w=texture->width,u;
     if(d3d8_format_dxt_block_bytes(fmt)) {
-        /* The upload path's per-texel DXT decode is the executor's block cache over
-         * d3d8_dxt_decode_texel, not this table; leave those (only tiny or volume DXT
-         * reach the per-texel upload) on the per-texel path. */
-        if(!canonical)return -1;
+        /* Both expansions: the block row is d3d8_dxt_decode_texel_matching's arithmetic,
+         * which is also what the executor's per-texel block cache stores. */
         for(u=0;u<w;u+=4) {
             const uint8_t *p=mem+base+nv2a_texture_dxt_block_offset(texture,u,v,z);
-            dxt_decode_block_row(p,fmt,v&3u,w-u<4u?w-u:4u,out+u,1);
+            dxt_decode_block_row(p,fmt,v&3u,w-u<4u?w-u:4u,out+u,canonical);
         }
         return 1;
     }

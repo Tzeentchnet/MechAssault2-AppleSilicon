@@ -1722,6 +1722,12 @@ static int sample_tex(const Texture *t,uint32_t face_offset,uint32_t u,uint32_t 
 {
     return sample_tex_3d(t,face_offset,u,v,0,argb);
 }
+/* The decoder handed to backends. Within the texture it reads guest memory as
+ * nv2a_texture_decode_row does, so a backend that recognises it may decode rows. */
+Nv2aGpuTexel nv2a_pb_guest_texel(void)
+{
+    return sample_tex_3d;
+}
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
 {

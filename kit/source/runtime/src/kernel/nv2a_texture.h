@@ -21,8 +21,12 @@ int nv2a_texture_decode_canonical(const uint8_t *memory,const Nv2aGpuTexture *te
  * (as the per-texel decode would), -1 = layout not handled here (use the per-texel path). */
 int nv2a_texture_decode_row_canonical(const uint8_t *memory,const Nv2aGpuTexture *texture,
                         uint32_t face_offset,uint32_t y,uint32_t z,uint32_t *argb);
-/* T2-3b H1: row y as nv2a_texture_decode returns it (x = 0..width-1); same return codes.
- * DXT and swizzled volumes return -1 (per-texel path). */
+/* T2-3b H1: row y as nv2a_texture_decode returns it (x = 0..width-1), DXT as
+ * d3d8_dxt_decode_texel returns it; same return codes. Swizzled volumes return -1
+ * (per-texel path). */
 int nv2a_texture_decode_row(const uint8_t *memory,const Nv2aGpuTexture *texture,
                         uint32_t face_offset,uint32_t y,uint32_t z,uint32_t *argb);
+/* The pushbuffer executor's texel callback: guest memory at xbox_GetMemoryOffset(),
+ * the values of nv2a_texture_decode_row for every texel inside the texture. */
+Nv2aGpuTexel nv2a_pb_guest_texel(void);
 #endif
