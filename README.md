@@ -1,124 +1,88 @@
 <p align="center"><img src="docs/img/banner.jpg" alt="MechAssault 2 PC Recomp" width="100%"></p>
 
-An unofficial PC port of MechAssault 2: Lone Wolf (Xbox, 2004). You need your own copy of the game to use it. There are no game files in this repo or in the releases.
+# MechAssault 2 for Apple Silicon Macs
 
-<!-- trailer goes here -->
+A native arm64 macOS port of [MechAssault 2 PC Recomp](https://github.com/Mazillion/MechAssault2-PC-Recomp), the unofficial recompiled port of MechAssault 2: Lone Wolf (Xbox, 2004). It runs the game's own code, recompiled for Apple Silicon, with a Metal renderer and an SDL/AppKit host. There's no Rosetta, Wine or full emulator involved.
 
-MechAssault 2 never came out on PC. This project takes the game's code off your own disc, recompiles it into a native Windows program using [xboxrecomp](https://github.com/sp00nznet/xboxrecomp), and puts a PC layer on top for graphics, input and settings. It's the original game code running natively, not a full emulator, although the Xbox audio chip and GPU are still emulated.
+**This is a work in progress for developers.** There's no Mac app, installer or release. To try it, you build it yourself from a dump of your own US disc. This repo and its history contain no game files, and no generated game code either.
 
-This is a personal project of mine, so it hasn't undergone extensive testing beyond my two systems, but I thought I would share it with the world in case others want to give feedback or build on it. There is no online multiplayer support, since that isn't my interest, would be a lot of work, and is a niche already filled by XLink Kai. Split screen is disabled too, since getting it to work would have taken a lot more development on a feature I personally didn't need.
+Not affiliated with Microsoft, Day 1 Studios, the upstream project's author, or anyone who owns BattleTech / MechWarrior.
 
-Not affiliated with Microsoft, Day 1 Studios or anyone who owns BattleTech / MechWarrior.
+> **Playing on Windows?** Use the [upstream project](https://github.com/Mazillion/MechAssault2-PC-Recomp) and its [releases](https://github.com/Mazillion/MechAssault2-PC-Recomp/releases/latest). This fork branched from upstream 1.1.5, and upstream has moved on since. The Windows code here hasn't been updated to match or built for release, and nothing here is tested on Windows.
 
-## The campaign, with PC features
+## Where it stands
 
-The whole single-player campaign is here with the things you'd want from a PC version:
+Tested on an M5 Mac at 1920×1080. The goal was 30 FPS or more in the menus and in missions, and that bar is now met by a wide margin:
 
-- Any resolution, including widescreen and ultrawide, with the HUD fixed to fit
-- Frame rates up to 360 FPS
-- Keyboard and mouse or a controller, fully rebindable. You can switch between them mid-game and the button prompts change to match.
-- The menus work with the mouse, so you can point and click your way through them
-- Extended draw distance
-- Cutscenes that fill a widescreen display and run at 60 FPS
-- Optional 2x/4x upscaled textures, generated on your own PC (takes hours; works on NVIDIA cards, and since 1.1.2 on AMD and Intel cards through Vulkan, which hasn't been tested on those cards yet)
+| Scene | Median FPS |
+|---|---|
+| Title menu | 138 |
+| First mission, 180 s of active play | 182 |
+| Campaign hub (Main Hub) | 267 |
 
-| | |
-|:-:|:-:|
-| <img src="docs/img/campaign.jpg" alt="The campaign in ultrawide"> | <img src="docs/img/input.jpg" alt="Keyboard and mouse prompts"> |
-| The campaign in ultrawide | Button prompts follow the keyboard and mouse |
+What works:
 
-<img src="docs/img/draw-distance.jpg" alt="Draw distance comparison on two maps" width="100%">
+- The game boots from your own validated disc dump, plays through its startup sequence, and reaches the title menu, the campaign hub and the first mission.
+- In the first mission you have control: moving, turning the camera and firing all work. The mission and its 180-second runs have passed with no frames over 36 ms. Quitting to the hub and going back into the mission also works without shader-compile hitches.
+- Graphics are drawn entirely on the GPU through Metal, with no CPU fallback in the tested scenes. The original CPU renderer stays in as a reference (`RECOMP_PB_BACKEND=cpu`).
+- 16:9 widescreen at 1920×1080 by default, with the HUD widened to fit. `RECOMP_RENDER_WIDTH`/`RECOMP_RENDER_HEIGHT` change the size and `RECOMP_PRESERVE_ASPECT=0` keeps the original 4:3 view.
+- Compiled shaders are cached between launches in `~/Library/Caches/MechAssault2/`, so a scene doesn't stutter the second time you see it.
+- Code generation from your disc runs natively on the Mac, with the same checks as the Windows installer.
 
-Draw distance on two maps: the original setting on the left, extended on the right.
+What doesn't work yet:
 
-## Bot matches
+- **Input:** the keyboard uses the game's original layout (numpad 8/2 to move, J/L to turn, 3 to fire, Return for Start). Upstream's PC input layer isn't on the Mac yet: no rebinding, no mouse in the menus, no keyboard button prompts. Physical controllers go through SDL but haven't been tested in play.
+- **Sound** runs through SDL and keeps time, but nobody has checked that it plays properly through speakers.
+- **Cutscenes** play through the game's own video decoder, and some show white blocks. Upstream's FFmpeg cutscene player hasn't been ported.
+- **Quitting** doesn't shut the game down cleanly yet.
+- **Loading** a scene can freeze the picture for 0.2–0.5 s.
+- **Coverage:** only the first mission and the hub have been played. The rest of the campaign, bot matches and custom scenarios haven't been tried on the Mac.
+- **Startup:** now and then a launch stops at boot with a `Templates.mgf` disc error. Launching again fixes it.
+- **Windows-only parts:** the installer, the scenario editor, the launcher and the upscaled texture packs are still Windows only.
 
-Every multiplayer mode can be played offline against bots, on every map.
+The detailed plan and every measurement are in [ROADMAP.md](ROADMAP.md). The [issue register](docs/apple-silicon/issues.md) tracks what's known to be broken.
 
-The bots play to win the mode rather than just shooting at you:
+## How the port works
 
-- They go for the objective, whether that's a flag, a core or a terminal
-- They use everything in the game: 'Mechs, tanks, VTOLs and Battle Armor. VTOL pilots pick up Battle Armor teammates and fly them across the map.
-- They NeuroHack enemy 'Mechs, raise their own defences and pick weapons to suit the target
-- Five difficulty levels from Green to Dragoon, plus Mixed. Harder bots aim, react and decide better. They never get extra damage or armour.
-- Up to six a side
+The game code is the same static recompilation of the Xbox executable that upstream uses (via [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)), compiled for arm64 with Apple Clang. The Mac-specific parts:
 
-| | |
-|:-:|:-:|
-| <img src="docs/img/bots-vtol-flag.jpg" alt="A bot VTOL carrying a Battle Armor with the flag"> | <img src="docs/img/bots-tank-flag.jpg" alt="A bot tank carrying the flag under fire"> |
-| A bot VTOL carrying a Battle Armor teammate who has the enemy flag | A bot tank makes off with the flag while a defender opens fire |
+- **Host:** an SDL/AppKit app that owns the window, input, audio and presentation, and runs the game on its own thread.
+- **ABI:** arm64 versions of the x86 behaviour the generated code relies on: unaligned access, x87 rounding and comparisons, stack cleanup, 64-bit `long`, and so on, each with its own conformance test.
+- **Memory:** the Xbox memory layout mapped onto macOS's 16 KB pages, with hardware register access caught by signal handlers and decoded from arm64 instructions.
+- **Graphics:** a Metal backend (`nv2a_metal.mm`) that runs the Xbox GPU's command stream on the GPU. It covers vertex programs translated to Metal shaders, register combiners compiled into specialised fragment shaders, render targets and textures kept on the GPU, and occlusion queries answered without stalling.
+- **Audio:** the Xbox audio chip is still emulated, as upstream does, and its output goes out through SDL.
 
-## Scenario editor
+## Building
 
-The MA2 Scenario Editor installs alongside the game. You can build your own campaign missions, with objectives, triggers and cutscenes, or your own multiplayer maps, out of the game's terrain, buildings and units. Press Test and you're playing it a few seconds later. Custom multiplayer maps work with bots too.
+You need an Apple Silicon Mac with Xcode or the Command Line Tools (including the Metal toolchain), CMake 3.20+, Ninja, SDL2 and OpenSSL from Homebrew, and Python 3.13. You also need a dump of your own US (NTSC) MechAssault 2 disc. PAL and Japanese discs aren't supported.
 
-<img src="docs/img/editor-build-test-play.webp" alt="Building a mission in the editor, pressing Test, and playing it" width="100%">
+1. Set up the Python environment: `tools/apple_silicon/setup.sh`.
+2. Generate the game code from your disc, outside this repository: [generation.md](docs/apple-silicon/generation.md).
+3. Configure and build `mechassault2_recomp_guest` against that generated code: [build.md](docs/apple-silicon/build.md).
+4. Run it against your validated game folder: [host.md](docs/apple-silicon/host.md#launch-and-settings).
 
-| | |
-|:-:|:-:|
-| <img src="docs/img/editor-terrain.jpg" alt="Sculpting terrain"> | <img src="docs/img/editor-units.jpg" alt="Placing units"> |
-| Sculpting terrain | Placing 'Mechs from the palette |
-| <img src="docs/img/editor-objectives.jpg" alt="Mission objectives"> | <img src="docs/img/editor-environment.jpg" alt="Sky, weather and lighting"> |
-| Writing a mission's briefing and objectives | Time of day, weather and fog |
-| <img src="docs/img/editor-buildings.jpg" alt="Placing buildings"> | <img src="docs/img/custom-map.jpg" alt="A custom map"> |
-| Editing a custom scenario in the scenario editor | A custom multiplayer map being played |
+Keep the disc image, extracted files, generated code, logs and shader caches out of Git. The docs explain where each one goes.
 
-Your scenarios are saved as single files in `Documents\MechAssault 2\Scenarios` and show up in the game's Custom Scenarios menu.
+`tools/apple_silicon/check.sh <xboxrecomp v0.18.0 checkout>` runs the port's dependency checks and focused tests. `tools/apple_silicon/perf_probe.sh` measures frame rate, frame pacing and GPU time in the menu or a mission (`--mission --active --seconds 180`), along with the 30 FPS acceptance verdict. [docs/apple-silicon/](docs/apple-silicon/README.md) has the rest.
 
-## Installing
+## What upstream adds on Windows
 
-What you need:
+Upstream's Windows build has a full PC layer on top of the game:
 
-- A dump of your own US (NTSC) MechAssault 2 disc, as an ISO/XISO or an extracted folder. Regular PC DVD drives can't read Xbox discs, so you have to dump it yourself.
-- Windows 10 or 11, 64-bit, and a GPU that does Direct3D 11
-- About 5 GB of free space. If you don't have Visual Studio or the C++ Build Tools, the installer can install them for you, which needs another 8 GB or so.
-- An internet connection during the install. It downloads FFmpeg, which the cutscenes need.
+- Any resolution, frame rates up to 360 FPS
+- Rebindable keyboard, mouse and controller input
+- Offline bot matches in every multiplayer mode
+- A scenario editor for custom missions and maps
 
-It has been tested mainly on a desktop with an RTX 3090 and an i9-12900K, and to a lesser degree on a laptop with an i7-1260P and Iris Xe graphics.
-
-Steps:
-
-1. Download `MechAssault 2 Recomp Installer.exe` from [Releases](https://github.com/Mazillion/MechAssault2-PC-Recomp/releases/latest).
-2. Run it and point it at your disc dump.
-3. Wait while it builds the game. This takes around 15 minutes on a decent 8-core CPU.
-4. Launch MechAssault 2 from the shortcut.
-
-The installer isn't signed, so Windows SmartScreen will warn you about it. Click "More info", then "Run anyway". If you have Smart App Control turned on, it will block the installer completely. The [install guide](kit/defaults/Docs/Install%20guide.txt) covers that, and installing without internet.
-
-You can run the installer again later to update, repair or uninstall.
-
-## Known issues
-
-- AMD graphics cards haven't been tested. Intel integrated graphics showed a tinted picture and a low frame rate on one laptop, and that isn't explained yet.
-- The first time you load each level it can run badly for a few seconds while shaders compile. It's fine after that.
-- Only the US disc works. PAL and Japanese discs aren't supported.
-- Every mission and cutscene loads and runs, but I haven't played all of them through to the end on this build.
-- No online multiplayer, and split screen is turned off.
-
-The full list is in [Known issues.txt](kit/defaults/Docs/Known%20issues.txt). If the game crashes, run the installer and press "Collect diagnostics" on its first page, then attach the zip it makes to an [issue](https://github.com/Mazillion/MechAssault2-PC-Recomp/issues). Don't attach game files.
-
-## Apple Silicon Macs (work in progress)
-
-There is an early native port for Apple Silicon Macs (arm64 macOS) on the `apple-silicon/bringup` branch. It isn't playable yet, and there is no Mac installer or release. It's for developers who can build it themselves from their own disc dump.
-
-Where it stands:
-
-- The game boots from your own disc, reaches the menus and loads into the first mission. Scripted movement, camera and firing work there.
-- Graphics go through Metal, with the original CPU renderer kept as a reference and fallback. The title menu now draws entirely on the GPU, vertex programs included, at about 50 FPS. The first mission runs at about 23 FPS; the goal there is 30.
-- Sound runs through SDL, but nobody has checked yet that it actually plays properly. Physical controllers, cutscene video quality and quitting cleanly also still need work.
-- The installer and scenario editor are still Windows only.
-
-[ROADMAP.md](ROADMAP.md) has the plan to reach 30 FPS. [docs/apple-silicon/](docs/apple-silicon/README.md) covers how to build it and what's known to be broken.
-
-## Building and modding
-
-Everything in the release is built from this repo. [docs/building.md](docs/building.md) explains how to build it yourself. The rest of [docs/](docs/README.md) has notes on how the port works, the bots, the editor, and a big pile of research notes on the game's code.
+The game-side code for these is in this repo, inherited from upstream 1.1.5, but none of it has been brought up or tested on the Mac yet. See the [upstream README](https://github.com/Mazillion/MechAssault2-PC-Recomp#readme) for details, and [docs/](docs/README.md) for upstream's notes on how the port, the bots and the editor work.
 
 ## Credits
 
-- [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) by sp00nz, the recompiler toolkit and runtime this is built on
+- [MechAssault 2 PC Recomp](https://github.com/Mazillion/MechAssault2-PC-Recomp) by Mazillion, the Windows port this fork is built on
+- [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) by sp00nz, the recompiler toolkit and runtime
 - [xemu](https://github.com/xemu-project/xemu), for the audio and GPU code the runtime adapts
 - [MGF-Explorer](https://github.com/LarvalExtract/MGF-Explorer) by LarvalExtract, for the MGF archive format
+- [SDL](https://www.libsdl.org/), for the Mac window, input and audio
 - Dear ImGui, FFmpeg, Capstone and the rest listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 - Day 1 Studios and Microsoft Game Studios, for making the game
 
@@ -128,6 +92,6 @@ AI coding tools were used in making this project.
 
 This is a free fan project and it will never be sold. MechAssault, Xbox and Microsoft are trademarks of Microsoft. BattleTech, MechWarrior and BattleMech are trademarks of their owners. MechAssault 2: Lone Wolf is © Microsoft Corporation. This project isn't affiliated with or endorsed by any of them.
 
-The screenshots and trailer on this page were created under Microsoft's "Game Content Usage Rules" using assets from MechAssault 2: Lone Wolf, and are not endorsed by or affiliated with Microsoft.
+The banner on this page comes from the upstream project. It was made under Microsoft's "Game Content Usage Rules" using assets from MechAssault 2: Lone Wolf, and isn't endorsed by or affiliated with Microsoft.
 
-The project's own code is MIT licensed, see [LICENSE](LICENSE). Rights holders, see [LEGAL.md](LEGAL.md) for how to reach me.
+The project's own code is MIT licensed, see [LICENSE](LICENSE). Rights holders, see [LEGAL.md](LEGAL.md).

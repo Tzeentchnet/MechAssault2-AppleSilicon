@@ -3,7 +3,7 @@
 Goal: native arm64 build that holds **≥ 30 FPS in the front-end menus and in
 active campaign missions**, with no CPU fallback in steady state.
 
-Where we are (2026-12-12, branch `apple-silicon/bringup`):
+Where we are (2026-12-12, now on `main`):
 
 - `nv2a_metal.mm` is a GPU-resident Metal renderer. It has exact visibility
   counts, cube maps, stencil (`Depth32Float_Stencil8`) and fog factors that

@@ -12,7 +12,7 @@ open pull request.
 
 | Source | Observed revision | Meaning |
 |---|---|---|
-| Local MA2 | [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29) | The checked-out 1.1.5 revision on `apple-silicon/bringup`. |
+| Local MA2 | [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29) | The upstream 1.1.5 revision this fork's `main` branched from. |
 | xboxrecomp v0.18.0 | [`37b61d589168adee3680fabd51805ee81427bf07`](https://github.com/sp00nznet/xboxrecomp/commit/37b61d589168adee3680fabd51805ee81427bf07) | Pinned release commit; also main at survey time, not a promise about future main. |
 | This repository's runtime | [CMake declares 0.9.0](../../kit/source/runtime/CMakeLists.txt) | Not a safe proxy for current upstream. |
 | This repository's trimmed toolkit | [README describes v0.13.0](../../kit/toolkit/README.md) | Contains only selected tools/templates and warns that upstream may have changed. |

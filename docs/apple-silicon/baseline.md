@@ -5,7 +5,7 @@ Windows build or an Apple Silicon game build was run.
 
 | Input | Pinned revision |
 |---|---|
-| MA2 on `apple-silicon/bringup` | [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29), the 1.1.5 source release |
+| MA2 base of this fork's `main` | [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29), the 1.1.5 source release |
 | xboxrecomp v0.18.0 | [`37b61d589168adee3680fabd51805ee81427bf07`](https://github.com/sp00nznet/xboxrecomp/commit/37b61d589168adee3680fabd51805ee81427bf07) |
 | Historical comparison only: xboxrecomp v0.13.0 | [`b3700e1d60bcd9c3dfaad734f45149b6f0bc5cb4`](https://github.com/sp00nznet/xboxrecomp/commit/b3700e1d60bcd9c3dfaad734f45149b6f0bc5cb4) |
 
