@@ -6,7 +6,7 @@
 #                 --out <empty-or-new-directory> [--seconds 60] \
 #                 [--key-at 25] [--key-at 30] [--mission] [--tap-every 6] \
 #                 [--control-limit 300] [--settle 5] [--dump-every 0] \
-#                 [--active] [--sample 10] [--startup-limit 1200]
+#                 [--active] [--round-trip 60] [--sample 10] [--startup-limit 1200]
 #
 # Enables MA2_PRIVATE_DIAGNOSTICS=1: the runtime log it writes holds retail
 # paths and generated symbols, so keep --out private and never share it.
@@ -35,11 +35,23 @@
 # frames must also change: RECOMP_PERF turns on the Metal frame-content check,
 # and content FPS (flips minus repeats of the frame before) must reach 29.5
 # with no frame repeated for over 50 ms. Run with --seconds 180.
+#
+# --round-trip N (with --mission) then leaves the mission from the pause menu
+# (Return, Down x5 to "Quit to Main Hub", A, A for "Yes"), waits for the
+# hub's look component, settles, measures the hub idle for N seconds
+# (hub.log), taps Return until a fourth look component shows the mission
+# again, settles and measures N more seconds there (mission2.log, active
+# with --active). Each window gets the verdict above. The transitions
+# verdict covers the whole run up to the last window's end: it fails on any
+# synchronous pipeline build (`[NV2A-METAL] slow ... pipeline`, a shader
+# compile on the pushbuffer thread) and reports, for each transition, its
+# intervals over 50 ms (loads stall the game itself) and its texture-cache
+# misses over 4 ms.
 set -u
 zmodload zsh/datetime
 
 guest="" game_dir="" out="" seconds=60 sample_secs=0 startup_limit=1200
-mission=0 tap_every=6 control_limit=300 settle=5 dump_every=0 active=0
+mission=0 tap_every=6 control_limit=300 settle=5 dump_every=0 active=0 round_trip=0
 typeset -a key_at
 while (( $# )); do
     case $1 in
@@ -56,11 +68,13 @@ while (( $# )); do
         --settle) settle=$2; shift 2 ;;
         --dump-every) dump_every=$2; shift 2 ;;
         --active) active=1; shift ;;
-        -h|--help) sed -n 2,37p "$0"; exit 0 ;;
+        --round-trip) round_trip=$2; shift 2 ;;
+        -h|--help) sed -n 2,49p "$0"; exit 0 ;;
         *) print -u2 "unknown argument: $1"; exit 2 ;;
     esac
 done
 [[ -x $guest && -d $game_dir && -n $out ]] || { print -u2 "need --guest, --game-dir and --out"; exit 2; }
+(( round_trip == 0 || mission )) || { print -u2 "--round-trip needs --mission"; exit 2; }
 
 mkdir -p "$out/home" || exit 1
 out=${out:A}
@@ -121,6 +135,8 @@ print "startup ${startup}s"
 
 # Distinct unlocked look components seen so far. The first is the menu's;
 # a second one means the player's controls have replaced it in the mission.
+# Each later scene makes a new one: the Main Hub a third, the mission
+# entered again from it a fourth.
 look_components() {
     awk '/^\[MOUSE-DIAG\] look component=/ {
             c = $3; m = $4; sub(/.*=/, "", c); sub(/.*=/, "", m)
@@ -128,7 +144,79 @@ look_components() {
          } END { print n + 0 }' "$log"
 }
 
-control=""
+# One keypress (a decimal key code: the guest reads codes with strtoul
+# base 0, so a hex code would swallow the "d" of "down").
+press() {
+    print "key=$1" >> "$live"
+    print "$2 at +$(( EPOCHSECONDS - start ))s" >> "$out/keys.log"
+}
+
+# Until $1 distinct look components have been seen, for at most $2 s,
+# tapping Return every --tap-every s if $3 is 1. Prints the seconds since
+# launch when they have been seen; prints nothing otherwise.
+await_components() {
+    local want=$1 limit=$2 tap=$3 since=$EPOCHSECONDS next_tap=$EPOCHSECONDS
+    while kill -0 $pid 2>/dev/null; do
+        if (( $(look_components) >= want )); then
+            print $(( EPOCHSECONDS - start )); return 0
+        fi
+        (( EPOCHSECONDS - since > limit )) && return 1
+        if (( tap && EPOCHSECONDS >= next_tap )); then
+            press 13 Return
+            (( next_tap = EPOCHSECONDS + tap_every ))
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# --active play: on an 8 s cycle walk forward then back and turn right then
+# left; fire every 2 s.
+start_player() {
+    {
+        for (( t = 0; ; t++ )); do
+            (( t % 2 == 0 )) && print 'key=51down' >> "$live"
+            case $(( t % 8 )) in
+                0) print -l 'key=98up' 'key=104down' 'key=76down' >> "$live" ;;
+                2) print 'key=76up' >> "$live" ;;
+                4) print -l 'key=104up' 'key=98down' 'key=74down' >> "$live" ;;
+                6) print 'key=74up' >> "$live" ;;
+            esac
+            sleep 0.5
+            (( t % 2 == 0 )) && print 'key=51up' >> "$live"
+            sleep 0.5
+        done
+    } &
+    player=$!
+    print "active play from +$(( EPOCHSECONDS - start ))s" >> "$out/keys.log"
+}
+
+# Measures for $2 s, playing if $3 is 1 and sampling the last $4 s, and
+# keeps the log lines written meanwhile (before shutdown adds its own) in
+# $out/$1.log. Every verdict reads only such a window.
+typeset -a windows
+typeset -A win_first win_last win_secs win_alive win_active
+measure_window() {
+    local name=$1 secs=$2 play=$3 smp=${4:-0} since=$EPOCHSECONDS
+    win_first[$name]=$(( $(wc -l < "$log") ))
+    (( play )) && start_player
+    if (( smp > 0 && secs > smp )); then
+        sleep $(( secs - smp ))
+        sample $pid $smp -file "$out/sample.txt" >/dev/null 2>&1
+    else
+        (( secs > 0 )) && sleep $secs
+    fi
+    win_secs[$name]=$(( EPOCHSECONDS - since ))
+    win_alive[$name]=0; kill -0 $pid 2>/dev/null && win_alive[$name]=1
+    stop_player
+    win_last[$name]=$(( $(wc -l < "$log") ))
+    win_active[$name]=$play
+    windows+=($name)
+    sed -n "$(( win_first[$name] + 1 )),$(( win_last[$name] ))p" "$log" > "$out/$name.log"
+}
+
+control="" hub="" again=""
+: > "$out/measured.log"
 if [[ -n $first_perf ]]; then
     elapsed=0
     for at in "${key_at[@]}"; do
@@ -136,67 +224,39 @@ if [[ -n $first_perf ]]; then
         print 'key=13' >> "$live" && print "Return at +${at}s" >> "$out/keys.log"
     done
     if (( mission )); then
-        mission_start=$EPOCHSECONDS next_tap=$EPOCHSECONDS
-        while kill -0 $pid 2>/dev/null; do
-            if (( $(look_components) >= 2 )); then
-                control=$(( EPOCHSECONDS - start )); break
-            fi
-            if (( EPOCHSECONDS - mission_start > control_limit )); then
-                print "no player control after ${control_limit}s"; break
-            fi
-            if (( EPOCHSECONDS >= next_tap )); then
-                print 'key=13' >> "$live"
-                print "Return at +$(( EPOCHSECONDS - start ))s" >> "$out/keys.log"
-                (( next_tap = EPOCHSECONDS + tap_every ))
-            fi
-            sleep 0.5
-        done
+        control=$(await_components 2 $control_limit 1)
+        [[ -z $control ]] && print "no player control after ${control_limit}s"
         print "player control: ${control:-none} (s after launch)"
         [[ -n $control ]] && sleep $settle
         elapsed=0
     fi
-    measure_from=$(grep -c '^\[PERF\] [0-9.]* fps' "$log")
-    # Every verdict below reads only the log lines after this one.
-    measure_line=$(wc -l < "$log")
-    measure_start=$EPOCHSECONDS
-    if (( active )); then
-        # Decimal key codes: the guest reads them with strtoul base 0, so a
-        # hex code would swallow the "d" of "down".
-        {
-            for (( t = 0; ; t++ )); do
-                (( t % 2 == 0 )) && print 'key=51down' >> "$live"
-                case $(( t % 8 )) in
-                    0) print -l 'key=98up' 'key=104down' 'key=76down' >> "$live" ;;
-                    2) print 'key=76up' >> "$live" ;;
-                    4) print -l 'key=104up' 'key=98down' 'key=74down' >> "$live" ;;
-                    6) print 'key=74up' >> "$live" ;;
-                esac
-                sleep 0.5
-                (( t % 2 == 0 )) && print 'key=51up' >> "$live"
-                sleep 0.5
-            done
-        } &
-        player=$!
-        print "active play from +$(( EPOCHSECONDS - start ))s" >> "$out/keys.log"
-    fi
-    rest=$(( seconds - elapsed ))
-    if (( sample_secs > 0 && rest > sample_secs )); then
-        sleep $(( rest - sample_secs ))
-        sample $pid $sample_secs -file "$out/sample.txt" >/dev/null 2>&1
-    else
-        (( rest > 0 )) && sleep $rest
+    measure_window measured $(( seconds - elapsed )) $active $sample_secs
+    if (( round_trip )) && [[ -n $control ]] && (( win_alive[measured] )); then
+        # Pause, then "Quit to Main Hub" (the disabled "Multiplayer Options"
+        # is skipped) and "Yes" (the default) to "Abort mission in progress?".
+        sleep 2
+        press 13 Pause
+        sleep 2
+        for i in {1..5}; do press 40 Down; sleep 1; done
+        press 90 A
+        sleep 3
+        press 90 Yes
+        hub=$(await_components 3 $control_limit 0)
+        print "main hub: ${hub:-none} (s after launch)"
+        if [[ -n $hub ]]; then
+            sleep $settle
+            measure_window hub $round_trip 0
+            again=$(await_components 4 $control_limit 1)
+            print "mission again: ${again:-none} (s after launch)"
+            if [[ -n $again ]]; then
+                sleep $settle
+                measure_window mission2 $round_trip $active
+            fi
+        fi
     fi
 fi
-measured=$(( EPOCHSECONDS - ${measure_start:-$EPOCHSECONDS} ))
-alive=0; kill -0 $pid 2>/dev/null && alive=1
-stop_player
-# The measurement's log, taken before shutdown adds its own lines.
-window="$out/measured.log"
-if [[ -f $log && -n ${measure_line:-} ]]; then
-    tail -n +$(( measure_line + 1 )) "$log" > "$window"
-else
-    : > "$window"
-fi
+measured=${win_secs[measured]:-0}
+alive=${win_alive[measured]:-0}
 stop_guest
 wait $pid 2>/dev/null; exit_status=$?
 
@@ -287,14 +347,61 @@ accept_verdict() {
     }' "$1"
 }
 
+# One transition: the log lines from $2 to $3 (launch up to the first
+# window, then between windows). Exits 1 if a pipeline was built on the
+# pushbuffer thread there. A [PERF-PACING] report covers the 5 s before it,
+# so one written just after a boundary counts for the transition it ends.
+transition_report() {
+    sed -n "$2,$3p" "$log" | awk -v label="$1" '
+    function field(line, name,   at) {
+        at = index(line, name)
+        return at ? substr(line, at + length(name)) + 0 : 0
+    }
+    /^\[PERF-PACING\]/ {
+        frames += $2; over50 += field($0, "over 50 ms ")
+        m = field($0, "max "); if (m > worst) worst = m
+    }
+    /^\[NV2A-METAL\] slow .*pipeline/ { builds++; if ($(NF - 1) > build_ms) build_ms = $(NF - 1) }
+    /^\[NV2A-METAL\] slow texture miss/ { misses++; if ($(NF - 1) > miss_ms) miss_ms = $(NF - 1) }
+    END {
+        printf "  %s: %d frames, %d over 50 ms (max %.1f ms); pipeline builds over 4 ms %d", label, frames, over50, worst, builds
+        if (builds) printf " (worst %.1f ms)", build_ms
+        printf "; texture misses over 4 ms %d", misses
+        if (misses) printf " (worst %.1f ms)", miss_ms
+        printf "\n"
+        exit builds > 0
+    }'
+}
+
+# Shader compiles must not stall the pushbuffer thread anywhere in the run,
+# windows included, and the route must have reached every window. Intervals
+# over 50 ms in a transition are reported, not failed: loads stall the game.
+transitions_verdict() {
+    local fail=0 from=1 label=launch name to
+    for name in measured hub mission2; do
+        if [[ -z ${win_first[$name]:-} ]]; then
+            print "  FAIL the route never reached the $name window"; fail=1; break
+        fi
+        case $name in hub) to="main hub" ;; *) to=mission ;; esac
+        transition_report "$label -> $to" $from ${win_first[$name]} || fail=1
+        from=$(( win_last[$name] + 1 )) label=$to
+    done
+    local last=${win_last[${windows[-1]:-measured}]:-0}
+    local builds=$(sed -n "1,${last}p" "$log" | grep -c '^\[NV2A-METAL\] slow .*pipeline')
+    print "  pipeline builds over 4 ms on the pushbuffer thread, launch to the last window: $builds"
+    (( builds )) && fail=1
+    if (( fail )); then print "  verdict: FAIL"; else print "  verdict: PASS"; fi
+}
+
 {
     print "startup_seconds=$startup"
     print "guest_alive_at_end=$alive exit_status=$exit_status"
     print "keys: $(tr '\n' ' ' < "$out/keys.log" 2>/dev/null)"
     (( mission )) && print "player_control_seconds=${control:-none}"
+    (( round_trip )) && print "main_hub_seconds=${hub:-none} mission_again_seconds=${again:-none}"
     if [[ -f $log ]]; then
-        # FPS of each [PERF] report after the first $measure_from (warm-up excluded).
-        grep '^\[PERF\] [0-9.]* fps' "$log" | tail -n +$(( ${measure_from:-0} + 1 )) |
+        # FPS of each [PERF] report in the measurement (warm-up excluded).
+        grep '^\[PERF\] [0-9.]* fps' "$out/measured.log" |
             awk '{print $2}' | sort -n |
             awk '{v[++n]=$1; s+=$1} END {
                 if (!n) { print "fps: no samples"; exit }
@@ -306,10 +413,21 @@ accept_verdict() {
         grep -E '^\[NV2A-METAL\] (texture )?decline ' "$log" | sort | uniq -c | sort -rn | head -15
         print "last GPU line:"
         grep '^\[PERF\] [0-9.]* fps' "$log" | tail -1
-        rejected=$(grep -c '^\[FB\] invalid SDL diagnostic action' "$window")
+        rejected=$(grep -c '^\[FB\] invalid SDL diagnostic action' "$log")
         (( rejected )) && print "WARNING: the guest rejected $rejected input actions"
         print "acceptance (measured ${measured}s; keys: $( (( active )) && print active || print idle)):"
-        accept_verdict "$window" $measured $alive $active
+        accept_verdict "$out/measured.log" $measured $alive $active
+        if (( round_trip )); then
+            for w in hub mission2; do
+                if [[ -z ${win_secs[$w]:-} ]]; then
+                    print "acceptance in $w: not reached"; continue
+                fi
+                print "acceptance in $w (measured ${win_secs[$w]}s; keys: $( (( win_active[$w] )) && print active || print idle)):"
+                accept_verdict "$out/$w.log" ${win_secs[$w]} ${win_alive[$w]} ${win_active[$w]}
+            done
+            print "transitions:"
+            transitions_verdict
+        fi
     else
         print "no runtime log at $log"
     fi
