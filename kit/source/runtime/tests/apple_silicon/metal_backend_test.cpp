@@ -1947,7 +1947,9 @@ static void frame_ready() { ++frames_ready; }
 static bool gpu_present_tests(Ma2MetalRenderer *renderer)
 {
     void *layer = ma2_metal_test_layer(renderer, 64, 48);
+    setenv("RECOMP_METAL_FINGERPRINT", "1", 1);
     CHECK(layer && ma2_metal_attach_presenter(renderer, layer, frame_ready));
+    unsetenv("RECOMP_METAL_FINGERPRINT");
     constexpr uint32_t pitch = 640 * 4;
     uint32_t *guest = reinterpret_cast<uint32_t *>(memory(FRAME_RENDER, pitch * 480));
     CHECK(guest);
@@ -1981,6 +1983,23 @@ static bool gpu_present_tests(Ma2MetalRenderer *renderer)
     nv2a_dispatch_sync_all();
     CHECK(ma2_metal_draw_layer(renderer, layer) == 1);
     CHECK(ma2_metal_test_drawn_texel(renderer, 32, 24) == 0xffffff00u);
+
+    // The frame-content check: every frame so far differed from the one
+    // before, and flipping again without drawing repeats the last frame.
+    uint64_t hashed = 0, repeats = 0;
+    for (unsigned i = 0; i < 2000 && hashed < 4; ++i) {
+        CHECK(ma2_metal_test_frame_content(renderer, &hashed, &repeats));
+        if (hashed < 4) usleep(1000);
+    }
+    CHECK(hashed == 4 && repeats == 0);
+    pb(0x0130, 0);
+    nv2a_dispatch_sync_all();
+    for (unsigned i = 0; i < 2000 && hashed < 5; ++i) {
+        CHECK(ma2_metal_test_frame_content(renderer, &hashed, &repeats));
+        if (hashed < 5) usleep(1000);
+    }
+    CHECK(hashed == 5 && repeats == 1);
+    CHECK(ma2_metal_draw_layer(renderer, layer) == 1);
 
     // Readback still publishes the scanout on demand.
     CHECK(read32(FRAME_RENDER, pitch, 320, 240) == 0xffffff00u);

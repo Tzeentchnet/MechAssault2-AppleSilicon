@@ -31,7 +31,10 @@
 # written during the measurement: unique (flipped) FPS >= 29.5, at most 1%
 # of frame intervals over 36 ms (p99 <= 36 ms), none over 50 ms, no declined
 # draws or clears, no CPU presentation, no audio underruns or dropped blocks,
-# the guest alive and still reporting at the end. Run with --seconds 180.
+# the guest alive and still reporting at the end. With --active, presented
+# frames must also change: RECOMP_PERF turns on the Metal frame-content check,
+# and content FPS (flips minus repeats of the frame before) must reach 29.5
+# with no frame repeated for over 50 ms. Run with --seconds 180.
 set -u
 zmodload zsh/datetime
 
@@ -53,7 +56,7 @@ while (( $# )); do
         --settle) settle=$2; shift 2 ;;
         --dump-every) dump_every=$2; shift 2 ;;
         --active) active=1; shift ;;
-        -h|--help) sed -n 2,34p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,37p "$0"; exit 0 ;;
         *) print -u2 "unknown argument: $1"; exit 2 ;;
     esac
 done
@@ -199,7 +202,7 @@ wait $pid 2>/dev/null; exit_status=$?
 
 # Pass/fail for the 30 FPS acceptance bar over one measurement's log.
 accept_verdict() {
-    awk -v measured=$2 -v alive=$3 '
+    awk -v measured=$2 -v alive=$3 -v active=$4 '
     function field(line, name,   at) {
         at = index(line, name)
         if (!at) { missing[name]; return 0 }
@@ -222,6 +225,14 @@ accept_verdict() {
             if (f[i] == "flips") flips = f[i + 1]
         }
         if (!ops++) { clear0 = clear_d; draw0 = draw_d; cpu0 = cpu; shown0 = shown; flips0 = flips }
+    }
+    # Frame-content check: cumulative frames and repeats (frames identical
+    # to the one before). The longest repeat is per report; skip the first
+    # report, as it covers time before the measurement.
+    /^\[NV2A-METAL\] frame content:/ {
+        cf = field($0, "frames="); cr = field($0, "repeats=")
+        if (!content++) { cf0 = cf; cr0 = cr }
+        else { r = field($0, "frames/"); if (r > run_ms) run_ms = r }
     }
     /^\[SDL2\] queued=/ {
         u = field($0, "underruns="); d = field($0, "dropped=")
@@ -260,6 +271,15 @@ accept_verdict() {
                 under - under0, drop - drop0, audio_fail
             if (under - under0 || drop - drop0 || audio_fail) { print "  FAIL audio"; fail++ }
         }
+        # Only active play must change every frame: an idle menu may not.
+        if (content > 1 && cf > cf0) {
+            cfps = fps * (1 - (cr - cr0) / (cf - cf0))
+            printf "  content: %d frames, %d repeats (content FPS %.2f), longest repeat %.1f ms\n",
+                cf - cf0, cr - cr0, cfps, run_ms
+            if (active && cfps < 29.5) { print "  FAIL content FPS below 29.5 (stale frames)"; fail++ }
+            if (active && run_ms > 50) { print "  FAIL a frame repeated for over 50 ms (frozen?)"; fail++ }
+        } else if (active) { print "  FAIL no frame content reports"; fail++ }
+        else print "  content: not checked (no frame content reports)"
         if (present_fail) { printf "  FAIL %d presentation failures\n", present_fail; fail++ }
         if (!alive) { print "  FAIL guest not running at the end"; fail++ }
         if (windows < int(measured / 5) - 1) { printf "  FAIL only %d reports in %ds (hang?)\n", windows, measured; fail++ }
@@ -289,7 +309,7 @@ accept_verdict() {
         rejected=$(grep -c '^\[FB\] invalid SDL diagnostic action' "$window")
         (( rejected )) && print "WARNING: the guest rejected $rejected input actions"
         print "acceptance (measured ${measured}s; keys: $( (( active )) && print active || print idle)):"
-        accept_verdict "$window" $measured $alive
+        accept_verdict "$window" $measured $alive $active
     else
         print "no runtime log at $log"
     fi

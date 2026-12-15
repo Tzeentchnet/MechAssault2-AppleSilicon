@@ -95,6 +95,9 @@ void ma2_metal_test_cache_size(Ma2MetalRenderer *, uint64_t *programs, uint64_t 
 void *ma2_metal_test_layer(Ma2MetalRenderer *, unsigned width, unsigned height);
 /* Frames copied for host presentation, and frames drawn into a layer. */
 uint64_t ma2_metal_test_gpu_presents(const Ma2MetalRenderer *);
+/* Frames the frame-content check hashed, and those that repeated the frame
+ * before; 0 when the check is off. */
+int ma2_metal_test_frame_content(Ma2MetalRenderer *, uint64_t *frames, uint64_t *repeats);
 uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *);
 /* The texel at (x, y) of the drawable last drawn by draw_layer. */
 uint32_t ma2_metal_test_drawn_texel(Ma2MetalRenderer *, unsigned x, unsigned y);

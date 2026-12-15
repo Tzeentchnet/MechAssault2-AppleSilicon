@@ -88,6 +88,8 @@ constexpr size_t kFramesInFlight = 2;
 // frame never share one.
 constexpr uint32_t kPresentWidth = 640, kPresentHeight = 480;
 constexpr int kPresentSlots = 4;
+// Frame-content check: a grid of samples read from each presented frame.
+constexpr uint32_t kFingerprintWidth = 128, kFingerprintHeight = 72;
 constexpr uint32_t kDrawsPerCommit = 256;
 constexpr uint64_t kTextureCacheBytes = UINT64_C(512) << 20;
 constexpr size_t kMaxTargets = 64;
@@ -353,6 +355,19 @@ struct Presenter {
 #ifdef MA2_METAL_TESTING
     __strong id<MTLTexture> last_drawable = nil;
 #endif
+
+    /* Frame-content check (RECOMP_PERF or RECOMP_METAL_FINGERPRINT=1): after
+     * each present copy a compute pass samples the frame into its slot's
+     * buffer, and the completion handler hashes it, so frames whose content
+     * repeats the frame before (stale frames, a frozen simulation) are
+     * counted without a wait. Counts are under lock. */
+    __strong id<MTLComputePipelineState> fingerprint = nil;
+    __strong id<MTLBuffer> samples[kPresentSlots] = {};
+    struct Content {
+        uint64_t frames = 0, repeats = 0, last_frame = 0, last_hash = 0;
+        uint64_t run = 0, window_run = 0;  // repeats in a row
+        double run_start = 0, last_time = 0, window_run_ms = 0;
+    } content;
 };
 
 /* Draws the newest frame letterboxed into the window at its own aspect, as
@@ -376,6 +391,16 @@ fragment float4 ma2_present_fragment(PresentOut in [[stage_in]],
                                      sampler nearest [[sampler(0)]])
 {
     return float4(frame.sample(nearest, in.uv).rgb, 1.0);
+}
+kernel void ma2_present_fingerprint(texture2d<float, access::read> frame [[texture(0)]],
+                                    device uint *samples [[buffer(0)]],
+                                    uint2 id [[thread_position_in_grid]])
+{
+    const uint w = 128, h = 72;
+    if (id.x >= w || id.y >= h) return;
+    uint2 at = uint2((id.x * 2 + 1) * frame.get_width() / (w * 2),
+                     (id.y * 2 + 1) * frame.get_height() / (h * 2));
+    samples[id.y * w + id.x] = pack_float_to_unorm4x8(frame.read(at));
 }
 )";
 
@@ -2520,6 +2545,22 @@ static void report_operation(Ma2MetalRenderer *m, bool draw, int accepted)
             (unsigned long long)m->compute_passes, m->scene.x(kPresentWidth),
             m->scene.y(kPresentHeight), (unsigned long long)m->rescales, waits,
             used ? declines : " none");
+    if (m->presenter && m->presenter->fingerprint) {
+        Presenter &p = *m->presenter;
+        Presenter::Content c;
+        {
+            std::lock_guard<std::mutex> hold(p.lock);
+            c = p.content;
+            // The longest run is per report; one still going carries over.
+            p.content.window_run = p.content.run;
+            p.content.window_run_ms = (p.content.last_time - p.content.run_start) * 1000.0;
+        }
+        fprintf(stderr,
+                "[NV2A-METAL] frame content: frames=%llu repeats=%llu "
+                "longest-repeat=%llu frames/%.1fms\n",
+                (unsigned long long)c.frames, (unsigned long long)c.repeats,
+                (unsigned long long)c.window_run, c.window_run_ms);
+    }
     if (m->special)
         fprintf(stderr,
                 "[NV2A-METAL] fragment variants: draws=%llu special/%llu generic "
@@ -4580,6 +4621,32 @@ static void release_present_slot(Presenter &p, int slot)
     p.slots[slot].state = PresentSlot::Free;
 }
 
+/* Completion handler of a fingerprinted present, on a Metal thread: hash
+ * the frame's samples and count it as a repeat when it matches the frame
+ * presented just before. */
+static void note_content(Presenter &p, int slot, uint64_t frame, double when)
+{
+    const uint32_t *samples = static_cast<const uint32_t *>(p.samples[slot].contents);
+    uint64_t hash = 1469598103934665603ull;
+    for (uint32_t i = 0; i < kFingerprintWidth * kFingerprintHeight; ++i)
+        hash = (hash ^ samples[i]) * 1099511628211ull;
+    std::lock_guard<std::mutex> hold(p.lock);
+    Presenter::Content &c = p.content;
+    if (c.frames && frame == c.last_frame + 1 && hash == c.last_hash) {
+        ++c.repeats;
+        ++c.run;
+    } else {
+        c.run = 0;
+        c.run_start = when;
+    }
+    ++c.frames;
+    c.last_frame = frame;
+    c.last_hash = hash;
+    c.last_time = when;
+    c.window_run = std::max(c.window_run, c.run);
+    c.window_run_ms = std::max(c.window_run_ms, (when - c.run_start) * 1000.0);
+}
+
 /* Completion handler of a present copy, on a Metal thread. */
 static void publish_frame(Presenter &p, int slot, uint64_t frame, bool ok)
 {
@@ -4661,9 +4728,28 @@ static bool present_gpu(Ma2MetalRenderer *m, uint32_t va, uint32_t pitch)
                 toTexture:target.texture destinationSlice:0 destinationLevel:0
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
+    bool fingerprinted = false;
+    if (p->fingerprint) {
+        if (!p->samples[slot])
+            p->samples[slot] = [m->device
+                newBufferWithLength:kFingerprintWidth * kFingerprintHeight * sizeof(uint32_t)
+                            options:MTLResourceStorageModeShared];
+        id<MTLComputeCommandEncoder> encoder = p->samples[slot] ? compute_encoder(m) : nil;
+        if (encoder) {
+            [encoder setComputePipelineState:p->fingerprint];
+            [encoder setTexture:target.texture atIndex:0];
+            [encoder setBuffer:p->samples[slot] offset:0 atIndex:0];
+            [encoder dispatchThreads:MTLSizeMake(kFingerprintWidth, kFingerprintHeight, 1)
+               threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            [encoder endEncoding];
+            fingerprinted = true;
+        }
+    }
     std::shared_ptr<Presenter> shared = m->presenter;
     [m->command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        publish_frame(*shared, slot, frame, buffer.status == MTLCommandBufferStatusCompleted);
+        bool ok = buffer.status == MTLCommandBufferStatusCompleted;
+        if (ok && fingerprinted) note_content(*shared, slot, frame, buffer.GPUEndTime);
+        publish_frame(*shared, slot, frame, ok);
     }];
     commit(m);
     ++m->gpu_presents;
@@ -4968,6 +5054,14 @@ extern "C" int ma2_metal_attach_presenter(Ma2MetalRenderer *m, void *layer, void
                     error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
             return 0;
         }
+        const char *check = getenv("RECOMP_METAL_FINGERPRINT");
+        if (check ? strcmp(check, "0") != 0 : m->perf) {
+            id<MTLFunction> kernel = [library newFunctionWithName:@"ma2_present_fingerprint"];
+            if (kernel) p->fingerprint = [m->device newComputePipelineStateWithFunction:kernel error:&error];
+            if (!p->fingerprint)
+                fprintf(stderr, "[NV2A-METAL] frame-content check unavailable%s%s\n",
+                        error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
+        }
         p->frame_ready = frame_ready;
         m->presenter = std::move(p);
         return 1;
@@ -5183,6 +5277,15 @@ extern "C" void *ma2_metal_test_layer(Ma2MetalRenderer *m, unsigned width, unsig
 extern "C" uint64_t ma2_metal_test_gpu_presents(const Ma2MetalRenderer *m)
 {
     return m ? m->gpu_presents : 0;
+}
+
+extern "C" int ma2_metal_test_frame_content(Ma2MetalRenderer *m, uint64_t *frames, uint64_t *repeats)
+{
+    if (!m || !m->presenter || !m->presenter->fingerprint) return 0;
+    std::lock_guard<std::mutex> hold(m->presenter->lock);
+    *frames = m->presenter->content.frames;
+    *repeats = m->presenter->content.repeats;
+    return 1;
 }
 
 extern "C" uint64_t ma2_metal_test_layer_draws(const Ma2MetalRenderer *m)
