@@ -120,6 +120,9 @@ static NV_TLS struct {
     PerfDrawSignature samples[PERF_DRAW_SAMPLES];
 } s_draw_perf;
 static void perf_report_cpu(void);
+#if defined(__APPLE__)
+#include "apple_stall_watch.h"
+#endif
 
 static double perf_clock_ms(void)
 {
@@ -292,6 +295,9 @@ static void perf_frame(void)
     if (nv2a_hitch_enabled()) hitch_flip();
     double now = perf_clock_ms();
     if (!now || !getenv("RECOMP_PERF")) return;
+#if defined(__APPLE__)
+    apple_stall_watch_flip();   /* which thread held up an interval over 50 ms */
+#endif
     s_draw_perf.frames++;
     if(previous_flip) {
         double interval=now-previous_flip;

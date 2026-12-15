@@ -269,6 +269,12 @@ accept_verdict() {
         return substr(line, at + length(name)) + 0
     }
     /^\[PERF\] [0-9.]+ fps/ { windows++; fps_sum += $2 }
+    # macOS stall watch: each interval over 50 ms and the threads it charged.
+    /^\[STALL\] interval=/ {
+        stalls++; stall_cur = stalls <= 5 ? stalls : 0
+        if (stall_cur) { stall_head[stall_cur] = substr($0, 9); stall_threads[stall_cur] = "" }
+    }
+    /^\[STALL-T\]/ { if (stall_cur) stall_threads[stall_cur] = stall_threads[stall_cur] " " $2 " " $4 " " $5 }
     /^\[PERF-PACING\]/ {
         frames += $2
         over36 += field($0, "over 36 ms ")
@@ -328,6 +334,13 @@ accept_verdict() {
         }
         if (!frames || over36 > limit) { print "  FAIL p99 over 36 ms"; fail++ }
         if (over50) { print "  FAIL an interval over 50 ms"; fail++ }
+        if (stalls) {
+            printf "  stalls over 50 ms: %d [STALL] reports (stacks in the log)\n", stalls
+            for (i = 1; i <= stalls && i <= 5; i++) {
+                printf "    %s\n", stall_head[i]
+                printf "     threads:%s\n", stall_threads[i]
+            }
+        }
         if (ops < 2) { print "  FAIL fewer than two Metal reports"; fail++ }
         else {
             printf "  fallback: %d declined clears, %d declined draws, %d CPU presents\n",

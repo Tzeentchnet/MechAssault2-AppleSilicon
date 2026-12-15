@@ -16,6 +16,7 @@ static void *worker_main(void *argument)
     Ma2HostWorker *worker = argument;
     uint64_t now = 0;
     int result = -1;
+    pthread_setname_np("ma2.game");   /* the guest's game thread ([STALL-T] lines, Instruments) */
     if (!pthread_main_np() && ma2_host_monotonic_ns(&now)) {
         thread_state = (Ma2HostThreadState){worker, now};
         result = worker->initialize ? worker->initialize(worker, worker->argument) : 0;

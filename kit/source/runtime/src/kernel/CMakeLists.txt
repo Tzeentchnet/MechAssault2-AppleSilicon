@@ -38,6 +38,10 @@ set(KERNEL_SOURCES
 )
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
+if(APPLE)
+    # macOS stall watch under RECOMP_PERF ([STALL] lines); also names role threads.
+    target_sources(xbox_kernel PRIVATE apple_stall_watch.c)
+endif()
 
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via
 # CMAKE_SOURCE_DIR, which is the consuming project's root under add_subdirectory().
