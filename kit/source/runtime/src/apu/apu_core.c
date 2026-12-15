@@ -26,6 +26,9 @@
 #include "../platform/pc_frontend.h"
 #include "../platform/pc_cpu_topo.h"   /* pc_thread_role_enter */
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
+#if defined(__APPLE__)
+#include <pthread/qos.h>   /* pthread_set_qos_class_self_np */
+#endif
 #if defined(__aarch64__) && !defined(_WIN32)
 #include "../platform/posix_mmio.h"
 #endif
@@ -818,6 +821,12 @@ static void *mcpx_apu_frame_thread(void *arg)
      * cadence. A high-resolution timer preserves the absolute deadline. */
     timer=CreateWaitableTimerExW(NULL,NULL,0x00000002,TIMER_ALL_ACCESS);
     if(!timer)timer=CreateWaitableTimerW(NULL,FALSE,NULL);
+#elif defined(__APPLE__)
+    /* The macOS stand-in for MMCSS Pro Audio (apu_dsp_runtime.c, apu_qos_enabled). */
+    {
+        extern int apu_qos_enabled(void);
+        if(apu_qos_enabled())pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    }
 #endif
     qemu_mutex_lock(&d->lock);
 

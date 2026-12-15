@@ -711,6 +711,20 @@ static int dsp_plan_choose(void)
     if(v==DSP_PLAN_LOW)g_dsp_prio_high=0;
     return v;
 }
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+int apu_qos_enabled(void)
+{
+    static int on=-1;
+    if(on<0) {
+        const char *v=getenv("RECOMP_APU_QOS");
+        on=!(v && *v=='0');
+        fprintf(stderr,"[APU] macOS QoS for the APU and DSP threads: %s\n",on?"user-interactive":"host default (RECOMP_APU_QOS=0)");
+    }
+    return on;
+}
+#endif
 static void dsp_thread_set_prio(HANDLE *mmcss,int high)
 {
 #if defined(_WIN32)
@@ -727,6 +741,13 @@ static void dsp_thread_set_prio(HANDLE *mmcss,int high)
         SetThreadPriority(self,THREAD_PRIORITY_NORMAL);
         SetThreadPriorityBoost(self,TRUE);   /* TRUE = boosts off: stays at 8 when the go event wakes it */
     }
+#elif defined(__APPLE__)
+    /* No MMCSS on macOS: the QoS class is the nearest lever. At default QoS the DSP thread (half a
+     * core of constant GP work) can sit on an E-core or behind the game and executor threads: its
+     * join wait went from ~2 ms to 25-38 ms in the bursts that emptied the audio queue (2026-12-15).
+     * RECOMP_APU_QOS=0 keeps host default scheduling (A/B). */
+    (void)mmcss;
+    if(apu_qos_enabled())pthread_set_qos_class_self_np(high?QOS_CLASS_USER_INTERACTIVE:QOS_CLASS_DEFAULT,0);
 #else
     (void)mmcss;
     (void)high;
