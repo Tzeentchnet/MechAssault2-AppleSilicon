@@ -451,7 +451,7 @@ per-frame sync, uploads and vertex work (Phase 3).
     the APU thread's longest DSP join wait had a median of 14 ms (25–38 ms
     at worst) against ~2 ms in quiet ones: the DSP thread was not getting a
     core in time.
-  - Fix (uncommitted): `QOS_CLASS_USER_INTERACTIVE` for the APU thread and
+  - Fix (8b45c7d): `QOS_CLASS_USER_INTERACTIVE` for the APU thread and
     the DSP thread (`plan=high`; `plan=low` asks for default QoS),
     `RECOMP_APU_QOS=0` keeps host default scheduling. First mission, whole
     run (~340 s), same 60 s active settings:
@@ -473,8 +473,18 @@ per-frame sync, uploads and vertex work (Phase 3).
     0 underruns over the whole run), so QoS lowers the odds of bursts
     rather than being the only difference: bursts in 2 of 5 runs with QoS
     (5 and 6 underruns), 7 of 9 without (up to 200). Next: the same check
-    for the guest and pushbuffer threads (Thread placement, above), and log
-    which thread stalls in a >50 ms interval.
+    for the guest and pushbuffer threads (Thread placement, above).
+  - Stall diagnostics (b2872ea): a watcher thread polls per-thread CPU time
+    and run state every 5 ms; when a flip is 50 ms overdue it writes a
+    `[STALL]` report (process CPU, faults, page-ins, compression) and one
+    `[STALL-T]` line per named `ma2.<role>` thread, with first and last
+    stacks. The probe summary lists the reports; `RECOMP_STALL_WATCH=0`
+    turns it off. Next: catch the ~90 ms stall again and read its report.
+  - App Nap (a34acb9): while the window is open the host holds a
+    user-initiated, latency-critical `NSProcessInfo` activity, so a hidden
+    or background window no longer lets macOS coalesce timers and throttle
+    every thread. `RECOMP_APP_NAP=1` keeps the host default. Not yet
+    measured against the ~90 ms stall.
 - [ ] **Compiler settings for the generated guest code:** `-O2`/`-O3`,
   `-mcpu=apple-m1`, and LTO for the runtime. Check that no debug or trace
   `getenv` checks run on hot paths. Cache env lookups once at startup.
