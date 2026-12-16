@@ -335,6 +335,7 @@ else()
         xbox_input xbox_usb xbox_apu xbox_nv2a xbox_video apu_samplerate)
 
     add_library(ma2_host_shell STATIC
+        src/apple/host/host_activity.m
         src/apple/host/host_clock.c
         src/apple/host/host_log.c
         src/apple/host/host_options.c
@@ -344,7 +345,8 @@ else()
         src/apple/host/host_worker.c)
     target_include_directories(ma2_host_shell PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src/apple/host")
-    target_compile_options(ma2_host_shell PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(ma2_host_shell PRIVATE
+        $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc> -Wall -Wextra -Wpedantic)
     target_link_libraries(ma2_host_shell PUBLIC ma2_apple_host xboxrecomp)
     # The window implementation shares runtime archives with guest-only code.
     # Discard unused guest sections rather than supplying fake guest callbacks.

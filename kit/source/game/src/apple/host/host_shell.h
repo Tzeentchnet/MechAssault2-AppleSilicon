@@ -157,6 +157,11 @@ Ma2HostWindowResult ma2_host_window_open(Ma2HostWindow *window,
 Ma2HostWindowResult ma2_host_window_pump(Ma2HostWindow *window, unsigned timeout_ms);
 Ma2HostWindowResult ma2_host_window_close(Ma2HostWindow *window);
 
+/* Opt out of App Nap and timer throttling while the window is open.
+ * RECOMP_APP_NAP=1 leaves the host default. Returns 1 while held. */
+int ma2_host_activity_begin(void);
+void ma2_host_activity_end(void);
+
 struct Ma2HostWorker;
 typedef int (*Ma2HostWorkerCallback)(struct Ma2HostWorker *worker, void *argument);
 

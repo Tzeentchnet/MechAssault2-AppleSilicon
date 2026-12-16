@@ -31,6 +31,7 @@ Ma2HostWindowResult ma2_host_window_open(Ma2HostWindow *window,
     *presentation = (info.flags & SDL_RENDERER_ACCELERATED) ?
         MA2_PRESENT_ACCELERATED : MA2_PRESENT_SOFTWARE;
     window->open = 1;
+    (void)ma2_host_activity_begin();
     return MA2_WINDOW_RUNNING;
 }
 
@@ -47,6 +48,7 @@ Ma2HostWindowResult ma2_host_window_close(Ma2HostWindow *window)
 {
     if (!pthread_main_np()) return MA2_WINDOW_WRONG_THREAD;
     if (!window || !window->open) return MA2_WINDOW_ERROR;
+    ma2_host_activity_end();
     xbox_FramebufferHostClose();
     window->open = 0;
     if (xbox_FramebufferWindowHandle() ||
