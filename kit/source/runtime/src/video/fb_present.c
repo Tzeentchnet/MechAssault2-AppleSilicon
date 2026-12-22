@@ -25,6 +25,7 @@
 #include "../input/xinput_xbox.h"
 #include "../platform/pc_switch.h"
 void mcpx_apu_set_background(int background);   /* apu/apu_core.c (W-10) */
+int xbox_SplitP1Keyboard(void);                  /* input/xinput_device.c: 1 unless split screen locks player 1 to a pad */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -212,7 +213,7 @@ static void fb_toggle_fullscreen(HWND hwnd)
     }
     if (captured) fb_capture_mouse(hwnd, TRUE);
     if(getenv("RECOMP_DISPLAY_TRACE")) {
-        RECT r={};GetClientRect(hwnd,&r);
+        RECT r={0};GetClientRect(hwnd,&r);
         fprintf(stderr,"[PC-DISPLAY] fullscreen=%d visible=%d client=%ldx%ld\n",
             s_fullscreen,IsWindowVisible(hwnd)!=0,r.right,r.bottom);
     }
@@ -243,10 +244,55 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
 /* Frames presented so far; the hang monitor (main.c, W-07) watches it move. */
 LONG xbox_FramebufferFlipCount(void) { return s_flips; }
 
+/* 1.2.2: the mouse wheel as two bindable keys (PC_VK_WHEEL_UP / PC_VK_WHEEL_DOWN). Each notch queues a
+ * tap -- held for 60 ms, then released for 40 ms -- so a binding sees one press per notch even when the
+ * wheel turns faster than the game polls. At most 8 taps wait; taps not read within 0.4 s are dropped,
+ * so turning the wheel while it is not bound leaves nothing behind. The window thread queues, the input
+ * thread plays the taps out; a tap seen a frame late is harmless (as for keys above). */
+static volatile LONG s_wheel_queue[2];
+static volatile ULONGLONG s_wheel_notch_at[2];
+static ULONGLONG s_wheel_phase_at[2];
+static int s_wheel_held[2];
+static int s_wheel_rest;               /* WHEEL_DELTA remainder of fine-grained wheels */
+
+static void fb_wheel_message(WPARAM w)
+{
+    int i, delta = GET_WHEEL_DELTA_WPARAM(w) + s_wheel_rest;
+    for (; delta >= WHEEL_DELTA || delta <= -WHEEL_DELTA; delta += delta > 0 ? -WHEEL_DELTA : WHEEL_DELTA) {
+        i = delta > 0 ? 0 : 1;
+        if (s_wheel_queue[i] < 8) InterlockedIncrement(&s_wheel_queue[i]);
+        s_wheel_notch_at[i] = GetTickCount64();
+        InterlockedExchange(&s_key_pending[i ? PC_VK_WHEEL_DOWN : PC_VK_WHEEL_UP], 1);
+    }
+    s_wheel_rest = delta;
+}
+
+static void fb_wheel_clear(void)
+{
+    InterlockedExchange(&s_wheel_queue[0], 0); InterlockedExchange(&s_wheel_queue[1], 0);
+    s_wheel_rest = 0;
+}
+
+static int fb_wheel_down(int i)
+{
+    ULONGLONG now = GetTickCount64();
+    if (s_wheel_held[i]) {
+        if (now - s_wheel_phase_at[i] >= 60) { s_wheel_held[i] = 0; s_wheel_phase_at[i] = now; }
+    } else if (s_wheel_queue[i] > 0) {
+        if (now - s_wheel_notch_at[i] > 400 + 100 * (ULONGLONG)s_wheel_queue[i]) InterlockedExchange(&s_wheel_queue[i], 0);
+        else if (now - s_wheel_phase_at[i] >= 40) {
+            InterlockedDecrement(&s_wheel_queue[i]); s_wheel_held[i] = 1; s_wheel_phase_at[i] = now;
+        }
+    }
+    return s_wheel_held[i];
+}
+
 int xbox_FramebufferKeyDown(int vk)
 {
     if ((unsigned)vk > 255)
         return 0;
+    if (vk == PC_VK_WHEEL_UP || vk == PC_VK_WHEEL_DOWN)
+        return fb_wheel_down(vk == PC_VK_WHEEL_DOWN);
     {
         static int latch = -1;
         if (latch < 0) latch = fb_option("RECOMP_INPUT_LATCH", 0);
@@ -274,6 +320,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         pc_input_camera_capture(0);
         memset((void *)s_key_down, 0, sizeof s_key_down);
         for (int key=0; key<256; key++) InterlockedExchange(&s_key_pending[key],0);
+        fb_wheel_clear();
         return 0;
     }
     if(m==PC_WINDOW_CAMERA_MESSAGE){fb_capture_mouse(h,w!=0);pc_input_camera_capture(w!=0);return 0;}
@@ -295,7 +342,10 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     }
-    if(m==WM_MOUSEMOVE) {
+    /* Issue #10: while the mouse is captured for aiming, its motion is camera look, not a switch of
+     * device (a Steam Controller trackpad next to its sticks), so only free cursor motion (menus,
+     * hover) changes the prompts. Keys and mouse buttons still do, below. */
+    if(m==WM_MOUSEMOVE && !s_mouse_captured) {
         static int previous_x,previous_y;
         int x=(short)LOWORD(l),y=(short)HIWORD(l);
         if(abs(x-previous_x)+abs(y-previous_y)>=2) {
@@ -303,7 +353,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
     }
     if(m==WM_KEYDOWN || m==WM_LBUTTONDOWN || m==WM_RBUTTONDOWN ||
-       m==WM_MBUTTONDOWN || m==WM_XBUTTONDOWN)pc_input_note_keyboard();
+       m==WM_MBUTTONDOWN || m==WM_XBUTTONDOWN)pc_input_note_keyboard_press();
     /* W-10 (D-3): pause in play and mute while another window has focus. [Input] PauseOnFocusLoss /
      * RECOMP_PAUSE_ON_FOCUS_LOSS and [Audio] MuteInBackground / RECOMP_MUTE_IN_BACKGROUND, both default 1.
      * A hidden harness window never pauses (unless RECOMP_TEST_FOCUS_PAUSE), so sweeps are unaffected. */
@@ -316,9 +366,10 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     if(m==WM_SETFOCUS)mcpx_apu_set_background(0);
     if(m==WM_SETFOCUS) {
         xbox_InputFeedbackFocus(TRUE);
-        /* Alt+Tab back into a match: mouse look returns without a click. The
-         * AIM handler checks gameplay, no movie and foreground. */
-        if(pc_input_device()==PC_INPUT_KEYBOARD_MOUSE)PostMessageA(h,PC_WINDOW_AIM_MESSAGE,0,0);
+        /* Alt+Tab back into a match: mouse look returns without a click, whatever was used
+         * last (issue #10: a pad player's trackpad mouse). The AIM handler checks gameplay,
+         * no movie and foreground; fb_capture_mouse checks MouseAim. */
+        if(pc_setting_get(PC_KEYBOARD,1) && xbox_SplitP1Keyboard())PostMessageA(h,PC_WINDOW_AIM_MESSAGE,0,0);
     }
     if(m==WM_KILLFOCUS || m==WM_CLOSE || m==WM_DESTROY)xbox_InputFeedbackFocus(FALSE);
     if (pc_frontend_message(h,m,w,l))
@@ -413,6 +464,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_KILLFOCUS:
         memset((void *)s_key_down, 0, sizeof s_key_down);
         for (int key = 0; key < 256; key++) InterlockedExchange(&s_key_pending[key], 0);
+        fb_wheel_clear();
         fb_capture_mouse(h, FALSE);
         return 0;
 
@@ -430,6 +482,10 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         s_key_down[key]=1;InterlockedExchange(&s_key_pending[key],1);
         return m==WM_XBUTTONDOWN?TRUE:0;
     }
+    case WM_MOUSEWHEEL:
+        fb_wheel_message(w);
+        return 0;
+
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP:
@@ -487,7 +543,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 !(input.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
                 InterlockedExchangeAdd(&s_mouse_dx, input.data.mouse.lLastX);
                 InterlockedExchangeAdd(&s_mouse_dy, input.data.mouse.lLastY);
-                if(input.data.mouse.lLastX || input.data.mouse.lLastY)pc_input_note_keyboard();
+                /* Look deltas leave the prompt device alone (issue #10, see WM_MOUSEMOVE). */
             }
         }
         /* DefWindowProc releases the foreground raw-input record. */
@@ -552,6 +608,7 @@ int xbox_FramebufferDumpBmp(const char *path)
     fwrite(hdr, 1, sizeof(hdr), f);
 
     line = (uint8_t *)calloc(1, row);
+    if (!line) { fclose(f); return -1; }
     for (y = 0; y < s_fb_height; y++) {
         const uint32_t *src = s_rgb + (size_t)(s_fb_height - 1 - y) * s_fb_width;
         for (x = 0; x < s_fb_width; x++) {

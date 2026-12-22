@@ -3,6 +3,8 @@ Run with the kit's Python:  python -B test_engine.py
 """
 import hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+import isolate                                             # noqa: E402  (11-25: never the real %LOCALAPPDATA%\MechAssault2; first, before any installer import)
 
 WORK = Path(__file__).resolve().parents[1]
 KIT = WORK.parent / 'kit'
@@ -89,7 +91,7 @@ class Precheck(unittest.TestCase):
         self.assertIn('empty', c('').codes())
         r = c('"%s"' % (self.tmp / 'new one')); self.assertTrue(r.ok, r.codes()); self.assertEqual(r.existing, 'none')
         (self.tmp / 'full').mkdir(); (self.tmp / 'full' / 'x.txt').write_text('x')
-        r = c(str(self.tmp / 'full')); self.assertIn('notempty', r.codes()); self.assertTrue(r.suggest.endswith('MechAssault 2'))
+        r = c(str(self.tmp / 'full')); self.assertIn('notempty', r.codes()); self.assertTrue(r.suggest.endswith('MechAssault 2 Expanded'))
         r = c(str(self.tmp / ('José ' + 'x' * 5))); self.assertIn('tempbuild', r.codes())
         r = c(str(self.tmp / 'Lone Wolf (World) (En,Ja)' / 'MA2')); self.assertIn('tempbuild', r.codes()); self.assertTrue(r.ok, r.codes())
         self.assertNotIn('tempbuild', c(str(self.tmp / 'MechAssault 2 - plain_name.v2')).codes())
@@ -336,7 +338,7 @@ class Engine(unittest.TestCase):
         ver = [l.strip() for l in (WORK.parent / 'VERSION').read_text(encoding='utf-8').splitlines() if l.strip()]
         self.assertEqual(len(ver), 2); self.assertRegex(ver[0], r'^\d+\.\d+\.\d+$'); self.assertRegex(ver[1], r'^\d{4}\.\d{2}\.\d{2}$')
         self.assertEqual((install.PUBLIC_VERSION, install.VERSION), (ver[0], ver[1]))
-        self.assertEqual(install.build_label(), 'MechAssault 2 Recomp %s (build %s)' % (ver[0], install.KIT_ID[:8]))
+        self.assertEqual(install.build_label(), 'MechAssault 2 Expanded %s (build %s)' % (ver[0], install.KIT_ID[:8]))
         rc = (WORK.parent / 'installer-exe' / 'stub.rc').read_text(encoding='utf-8')
         self.assertIn('MA2_VER_STR', rc); self.assertNotIn('2026,10,30', rc)
 
@@ -624,7 +626,7 @@ class Engine(unittest.TestCase):
         self.assertIn(b'gyan.dev', (d / 'Licenses' / 'FFmpeg-README.txt').read_bytes())                  # W-54: the FFmpeg build's own README beside the GPL text
         self.assertEqual((d / 'pc_settings.ini').read_text(), '[Display]\nTextureQuality=0\nMine=1\n')      # user-edited ini kept
         self.assertTrue((d / 'pc_settings.default.ini').is_file()); self.assertTrue(any('pc_settings.default.ini' in n for n in inst.notes))
-        lnks = sorted(p.name for p in Path(os.environ['MA2_SHORTCUT_DIR']).rglob('*.lnk')); self.assertIn('MechAssault 2 (Recomp).lnk', lnks); self.assertIn('MA2 Scenario Editor.lnk', lnks)
+        lnks = sorted(p.name for p in Path(os.environ['MA2_SHORTCUT_DIR']).rglob('*.lnk')); self.assertIn(install.GAME_LNK, lnks); self.assertNotIn('MechAssault 2 (Recomp).lnk', lnks); self.assertIn('MA2 Scenario Editor.lnk', lnks)
         # a texture pack was added by the (skipped) textures step: pretend, then finish
         (d / 'game_files' / 'texture_packs' / '2x').mkdir(parents=True); (d / 'game_files' / 'texture_packs' / '2x' / 'index.json').write_text('{}')
         inst.state['done'].append('textures-2x'); inst.keep_work = True
@@ -1095,7 +1097,7 @@ class Uninstall(unittest.TestCase):
     def test_refuses_what_is_not_ours(self):
         stranger = self.base / 'Other'; (stranger / 'photos').mkdir(parents=True); (stranger / 'photos' / 'a.jpg').write_text('x')
         with self.assertRaises(install.Stop) as e: install.uninstall(stranger, True, log=lambda s: None)
-        self.assertIn('not a MechAssault 2 Recomp install', str(e.exception)); self.assertTrue((stranger / 'photos' / 'a.jpg').is_file())
+        self.assertIn('not a MechAssault 2 Expanded install', str(e.exception)); self.assertTrue((stranger / 'photos' / 'a.jpg').is_file())
         # an install folder that holds the scenarios, the settings or Documents: nothing is deleted
         for name in ('Documents', 'LocalAppData', ''):
             d, _ = self.make_install('Games/MA2')

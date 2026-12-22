@@ -27,10 +27,15 @@
 #include <xinput.h>
 #include "xinput_feedback.h"
 #include "xinput_test_shim.h"
+#include "sdl_pads.h"
 #pragma comment(lib, "xinput.lib")
 
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
 static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
+/* Split screen, release review S3: player 1's last state, handed to a guest port whose pad is gone while the pause menu
+ * that pad's loss opened is up (that menu answers only to the guest's port). */
+static XBOX_INPUT_STATE g_port0_view;
+static SRWLOCK g_port0_view_lock = SRWLOCK_INIT;
 
 /* ---- host pad access, and the active slot --------------------------------
  *
@@ -51,30 +56,44 @@ static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
  * connected slot is polled on every call. */
 #define XI_PROBE_MS 1000
 #define XI_TRIGGER_PRESS 30
+/* 1.2.2: host slots 0-3 are XInput's, exactly as before; 4-7 are pads XInput does not see (PlayStation,
+ * Switch, generic), read through SDL3 (sdl_pads.c). Every rule below treats them alike. */
+#define XI_XINPUT_SLOTS 4
+#define XI_HOST_SLOTS (XI_XINPUT_SLOTS + SDLP_SLOTS)
 typedef struct {
     BOOL connected;
     BOOL probed;            /* next_probe is valid */
     DWORD next_probe;       /* GetTickCount deadline for the next probe of an empty slot */
     WORD prev_buttons;
     BYTE prev_lt, prev_rt;
+    /* 1.2.2, the mirror filter (xi_mirror_check): the last button press, and whether this SDL pad is the same
+     * physical pad as an XInput one. */
+    WORD press_mask;
+    DWORD press_tick;
+    BOOL press_checked;
+    int mirror_score;
+    BOOL mirror;
 } XiSlot;
-static XiSlot xi_slot[4];
+static XiSlot xi_slot[XI_HOST_SLOTS];
 static SRWLOCK xi_lock = SRWLOCK_INIT;
 static volatile LONG xi_active_slot = 0;
 static volatile LONG xi_switch_epoch = 0;
 
 static DWORD xi_get(DWORD slot, XINPUT_STATE *state)
 {
+    if (slot >= XI_XINPUT_SLOTS) return sdlp_get_state(slot - XI_XINPUT_SLOTS, state);
     if (xs_enabled()) return xs_get_state(slot, state);
     return XInputGetState(slot, state);
 }
 static DWORD WINAPI xi_set(DWORD slot, XINPUT_VIBRATION *vibration)
 {
+    if (slot >= XI_XINPUT_SLOTS) return sdlp_set_state(slot - XI_XINPUT_SLOTS, vibration);
     if (xs_enabled()) return xs_set_state(slot, vibration);
     return XInputSetState(slot, vibration);
 }
 static DWORD xi_caps(DWORD slot, DWORD flags, XINPUT_CAPABILITIES *caps)
 {
+    if (slot >= XI_XINPUT_SLOTS) return sdlp_get_caps(slot - XI_XINPUT_SLOTS, flags, caps);
     if (xs_enabled()) return xs_get_caps(slot, flags, caps);
     return XInputGetCapabilities(slot, flags, caps);
 }
@@ -84,14 +103,299 @@ DWORD xbox_InputActiveSlot(void)
     return (DWORD)InterlockedCompareExchange(&xi_active_slot, 0, 0);
 }
 
+/* ---- split screen (RECOMP_SPLITSCREEN, on by default since 1.2.0) ---------
+ *
+ * Two local players (1.2.0): player 1 on guest port 0, the guest on port 1, one host pad. The
+ * rules are in split_route.h:
+ *   - nobody joined: port 0 = keyboard and mouse + the active pad (the hop below), exactly as
+ *     with split screen off, so a solo player keeps the pad;
+ *   - guests in: player 1 is locked to ONE device, the one it used last on purpose (the last
+ *     key, click or pad press, pc_input_p1_device): the keyboard and mouse, or that pad. Each
+ *     guest port has its own pad; every other pad reaches nobody;
+ *   - a join press (START on a free pad, only while the game says the Multiplayer menus are up)
+ *     never hops: the game side takes it (xbox_SplitTakeJoin) and joins the guest through the
+ *     game's own Add Guest path; in the Add Guest dialog the press is handed to the next free
+ *     port, where the dialog itself sees it (replayed START).
+ * RECOMP_SPLITSCREEN=0 ([Debug] SplitScreen=0): none of this; one pad on the bus.
+ * Mouse aim follows guest port 0 (recomp_manual.c ma2_primary_input_slot), and stops while
+ * player 1 is locked to a pad (xbox_SplitP1Keyboard). */
+#include "split_route.h"
+static int xi_split_mode(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_SPLITSCREEN");
+        on = (v && *v && *v != '0') ? 1 : 0;
+    }
+    return on;
+}
+#define XI_NO_SLOT 0xFFFFFFFFu
+static SRWLOCK xi_split_lock = SRWLOCK_INIT;
+static int xi_split_port[SPLIT_PORTS] = { SPLIT_NO_SLOT, SPLIT_NO_SLOT, SPLIT_NO_SLOT, SPLIT_NO_SLOT };
+static int xi_split_p1 = SPLIT_P1_NONE;                  /* player 1's lock (split_route.h) */
+static volatile LONG xi_split_join = SPLIT_NO_SLOT;      /* a quick-join press the game side has not taken yet */
+static volatile LONG xi_split_window_tick, xi_split_dialog_tick;   /* GetTickCount of the game side's last "menus up" */
+static DWORD xi_split_replay_tick[SPLIT_PORTS];          /* dialog join: the port replays START from this tick */
+static int xi_split_hold[SPLIT_PORTS];                   /* START/A stay masked on the port until the pad lets go */
+#define XI_SPLIT_WINDOW_MS 400       /* the game side reports every menu frame; older = not in the menus */
+#define XI_SPLIT_REPLAY_UP_MS 120    /* dialog join: START released this long, then pressed ... */
+#define XI_SPLIT_REPLAY_DOWN_MS 320  /* ... until here, so the dialog sees a clean press on the port */
+
+static int xi_split_recent(volatile LONG *tick)
+{
+    LONG t = InterlockedCompareExchange(tick, 0, 0);
+    return t && (DWORD)(GetTickCount() - (DWORD)t) < XI_SPLIT_WINDOW_MS;
+}
+static int xi_split_guests_locked(void)   /* xi_split_lock held */
+{
+    int p, n = 0;
+    for (p = 1; p < SPLIT_PORTS; p++) if (xi_split_port[p] != SPLIT_NO_SLOT) n++;
+    return n;
+}
+static const char *xi_split_p1_name(int lock)
+{
+    static char buf[32];
+    if (lock == SPLIT_P1_NONE) return "keyboard, mouse and the active pad";
+    if (lock == SPLIT_P1_KBM) return "keyboard and mouse only";
+    snprintf(buf, sizeof buf, "the pad in host slot %d only", lock);
+    return buf;
+}
+/* Give guest port `port` the pad in host slot `slot` (-1: free the port). The first guest locks
+ * player 1 to its current device; the last one to leave unlocks it. xi_split_lock held. */
+static void xi_split_assign_locked(int port, int slot, int dialog_replay)
+{
+    int before = xi_split_guests_locked();
+    if (port < 1 || port >= SPLIT_PORTS) return;
+    if (slot >= 0 && before == 0) {
+        DWORD active = (DWORD)xi_active_slot;
+        int on_pad = pc_input_p1_device() == PC_INPUT_GAMEPAD && xi_slot[active].connected;
+        xi_split_p1 = split_p1_lock_for(xi_slot[active].connected ? (int)active : SPLIT_NO_SLOT, on_pad, slot);
+    }
+    xi_split_port[port] = slot >= 0 && slot < XI_HOST_SLOTS ? slot : SPLIT_NO_SLOT;
+    if (slot >= 0) {
+        xi_split_hold[port] = 1;   /* the join press itself is not a menu press */
+        xi_split_replay_tick[port] = dialog_replay ? (GetTickCount() | 1u) : 0;
+    }
+    if (xi_split_guests_locked() == 0) xi_split_p1 = SPLIT_P1_NONE;
+    fprintf(stderr, "[PC-SPLIT] guest port %d (controller %d): %s%d; player 1: %s\n", port, port + 1,
+            slot >= 0 ? "host slot " : "none ", slot >= 0 ? slot : 0, xi_split_p1_name(xi_split_p1));
+    fflush(stderr);
+}
+
+/* Game side (bots/ma2_bots_ui.c), every frame of a Multiplayer menu screen: joins are allowed now.
+ * dialog = the game's Add Guest dialog is open. */
+void xbox_SplitJoinWindow(int dialog)
+{
+    LONG now = (LONG)GetTickCount();
+    if (!now) now = 1;
+    InterlockedExchange(&xi_split_window_tick, now);
+    InterlockedExchange(&xi_split_dialog_tick, dialog ? now : 0);
+}
+/* The host slot of a quick-join press (START outside the dialog), or -1; taking it clears it. */
+int xbox_SplitTakeJoin(void)
+{
+    return (int)InterlockedExchange(&xi_split_join, SPLIT_NO_SLOT);
+}
+void xbox_SplitAssign(int port, int slot)
+{
+    AcquireSRWLockExclusive(&xi_split_lock);
+    xi_split_assign_locked(port, slot, 0);
+    ReleaseSRWLockExclusive(&xi_split_lock);
+}
+int xbox_SplitPortSlot(int port)
+{
+    int slot;
+    if (port < 0 || port >= SPLIT_PORTS) return SPLIT_NO_SLOT;
+    AcquireSRWLockShared(&xi_split_lock);
+    slot = port ? xi_split_port[port] : xi_split_p1;
+    ReleaseSRWLockShared(&xi_split_lock);
+    return slot;
+}
+/* The lowest guest port that is free both here and in the game's local-player mask, or -1. */
+int xbox_SplitNextPort(unsigned local_mask)
+{
+    int p;
+    AcquireSRWLockShared(&xi_split_lock);
+    p = split_next_port(xi_split_port, local_mask);
+    ReleaseSRWLockShared(&xi_split_lock);
+    return p;
+}
+/* 1 while the keyboard and mouse drive player 1 (not while player 1 is locked to a pad). */
+int xbox_SplitP1Keyboard(void)
+{
+    int lock;
+    if (!xi_split_mode()) return 1;
+    AcquireSRWLockShared(&xi_split_lock);
+    lock = xi_split_p1;
+    ReleaseSRWLockShared(&xi_split_lock);
+    return split_p1_keyboard(lock);
+}
+int xbox_SplitScreenOn(void) { return xi_split_mode(); }
+
+/* The host slot that drives guest port `port` in split screen, or XI_NO_SLOT. */
+static DWORD xi_split_slot(DWORD port)
+{
+    int active = SPLIT_NO_SLOT, slot;
+    AcquireSRWLockShared(&xi_lock);
+    if (xi_slot[xi_active_slot].connected) active = (int)xi_active_slot;
+    ReleaseSRWLockShared(&xi_lock);
+    AcquireSRWLockShared(&xi_split_lock);
+    slot = split_port_slot((int)port, xi_split_port, xi_split_p1, active, (int)InterlockedCompareExchange(&xi_split_join, 0, 0));
+    ReleaseSRWLockShared(&xi_split_lock);
+    return slot == SPLIT_NO_SLOT ? XI_NO_SLOT : (DWORD)slot;
+}
+/* A guest port after a join: a dialog join replays START as a fresh press, then the pad's own
+ * START/A stay masked until it lets go (the press that joined must not also choose a menu item). */
+static void xi_split_port_filter(DWORD port, XINPUT_STATE *state)
+{
+    DWORD t;
+    if (port < 1 || port >= SPLIT_PORTS) return;
+    AcquireSRWLockExclusive(&xi_split_lock);
+    t = xi_split_replay_tick[port];
+    if (t) {
+        DWORD age = GetTickCount() - t;
+        if (age < XI_SPLIT_REPLAY_UP_MS) state->Gamepad.wButtons &= (WORD)~SPLIT_PAD_START;
+        else if (age < XI_SPLIT_REPLAY_DOWN_MS) state->Gamepad.wButtons |= (WORD)SPLIT_PAD_START;
+        else xi_split_replay_tick[port] = 0;
+        if (xi_split_replay_tick[port]) { ReleaseSRWLockExclusive(&xi_split_lock); return; }
+    }
+    if (xi_split_hold[port]) {
+        if (state->Gamepad.wButtons & (SPLIT_PAD_START | SPLIT_PAD_A))
+            state->Gamepad.wButtons &= (WORD)~(SPLIT_PAD_START | SPLIT_PAD_A);
+        else xi_split_hold[port] = 0;
+    }
+    ReleaseSRWLockExclusive(&xi_split_lock);
+}
+/* Join detection, from xi_poll_active (xi_lock held exclusively): returns the joining slot that the
+ * hop must not take, or SPLIT_NO_SLOT. */
+static int xi_split_poll_join(const XINPUT_STATE state[XI_HOST_SLOTS], const BOOL fresh[XI_HOST_SLOTS], DWORD active, DWORD now)
+{
+    int pending = (int)InterlockedCompareExchange(&xi_split_join, 0, 0);
+    unsigned short pressed[SPLIT_HOST_SLOTS] = { 0 };
+    unsigned connected = 0;
+    int i, slot, p1, dialog;
+    if (pending != SPLIT_NO_SLOT || !xi_split_recent(&xi_split_window_tick)) return pending;
+    for (i = 0; i < XI_HOST_SLOTS; i++) if (fresh[i]) {
+        connected |= 1u << i;
+        pressed[i] = (unsigned short)(state[i].Gamepad.wButtons & ~xi_slot[i].prev_buttons);
+    }
+    dialog = xi_split_recent(&xi_split_dialog_tick);
+    AcquireSRWLockExclusive(&xi_split_lock);
+    p1 = split_p1_pad(xi_split_p1, xi_slot[active].connected ? (int)active : SPLIT_NO_SLOT,
+                      pc_input_p1_device() == PC_INPUT_GAMEPAD);
+    slot = split_join_slot(connected, pressed, p1, xi_split_port, dialog);
+    if (slot != SPLIT_NO_SLOT) {
+        if (dialog) {
+            /* The game's Add Guest dialog is waiting for START on a free controller: give it this
+             * pad on the next free port and replay the press there. */
+            int port = split_next_port(xi_split_port, 0);
+            if (port != SPLIT_NO_SLOT) xi_split_assign_locked(port, slot, 1);
+        } else InterlockedExchange(&xi_split_join, slot);
+        fprintf(stderr, "[PC-SPLIT] join press on host slot %d (%s; player 1 on %s)\n", slot,
+                dialog ? "Add Guest dialog: handed to the next free port" : "quick join",
+                p1 == SPLIT_NO_SLOT ? "keyboard and mouse" : "a pad");
+    }
+    ReleaseSRWLockExclusive(&xi_split_lock);
+    (void)now;
+    return dialog ? SPLIT_NO_SLOT : slot;
+}
+/* May the hop give player 1 this slot? (xi_split_lock not held) */
+static int xi_split_hop_ok(int slot, int joining)
+{
+    int ok;
+    AcquireSRWLockShared(&xi_split_lock);
+    ok = split_hop_allowed(slot, xi_split_port, joining);
+    ReleaseSRWLockShared(&xi_split_lock);
+    return ok;
+}
+
 /* Guest port 0 is the active host slot; ports 1-3 keep their own host slots. */
 static DWORD xi_host_slot(DWORD guest_port)
 {
+    if (xi_split_mode()) return xi_split_slot(guest_port);
     return guest_port == 0 ? xbox_InputActiveSlot() : guest_port;
 }
+/* 1.2.2 (Button prompts): the kind of pad in a host slot, 0 = none, 1 = Xbox, 2 = PlayStation, 3 = other.
+ * XInput slots hold Xbox pads (or pads that pass for one: Steam Input, DS4Windows); SDL says what the rest are. */
+int xbox_InputSlotPadType(int slot)
+{
+    int connected;
+    if (slot < 0 || slot >= XI_HOST_SLOTS) return 0;
+    if (slot >= XI_XINPUT_SLOTS) return sdlp_pad_type((DWORD)(slot - XI_XINPUT_SLOTS));
+    AcquireSRWLockShared(&xi_lock);
+    connected = xi_slot[slot].connected;
+    ReleaseSRWLockShared(&xi_lock);
+    return connected ? 1 : 0;
+}
+static DWORD xi_host_slot(DWORD guest_port);
+/* The kind of pad that drives guest port `port` (0 = player 1), or 0 when no pad does. */
+int xbox_InputPortPadType(int port)
+{
+    DWORD slot;
+    if (port < 0 || port >= XBOX_MAX_CONTROLLERS) return 0;
+    slot = xi_host_slot((DWORD)port);
+    return slot == XI_NO_SLOT ? 0 : xbox_InputSlotPadType((int)slot);
+}
+
 static DWORD WINAPI xi_send_mapped(DWORD guest_port, XINPUT_VIBRATION *vibration)
 {
-    return xi_set(xi_host_slot(guest_port), vibration);
+    DWORD slot = xi_host_slot(guest_port);
+    return slot == XI_NO_SLOT ? ERROR_DEVICE_NOT_CONNECTED : xi_set(slot, vibration);
+}
+
+/* ---- 1.2.2: one pad read twice -----------------------------------------------------------------------
+ * DS4Windows (and tools like it) shows a PlayStation pad to XInput as an Xbox pad, while SDL3 still sees the
+ * real pad. Both would drive the game. When an SDL pad's button presses match an XInput pad's (the same
+ * buttons, within XI_MIRROR_MS) three times in a row, the SDL pad is a mirror: it is ignored and the XInput
+ * copy plays (Button prompts can still be set to PlayStation). The filter lets go when no XInput pad is left
+ * (the tool was closed) or the SDL pad is unplugged. XInput slots are never filtered. xi_lock held. */
+#define XI_MIRROR_MS 60
+#define XI_MIRROR_PRESSES 3
+static BOOL xi_usable(int slot) { return xi_slot[slot].connected && !xi_slot[slot].mirror; }
+static void xi_mirror_check(const XINPUT_STATE state[XI_HOST_SLOTS], const BOOL fresh[XI_HOST_SLOTS], DWORD now)
+{
+    int i, j, any_xinput = 0;
+    for (i = 0; i < XI_HOST_SLOTS; i++) {
+        WORD down;
+        if (!xi_slot[i].connected) {
+            xi_slot[i].mirror = FALSE; xi_slot[i].mirror_score = 0; xi_slot[i].press_tick = 0;
+            continue;
+        }
+        if (i < XI_XINPUT_SLOTS) any_xinput = 1;
+        if (!fresh[i]) continue;
+        down = (WORD)(state[i].Gamepad.wButtons & ~xi_slot[i].prev_buttons);
+        if (down) { xi_slot[i].press_mask = down; xi_slot[i].press_tick = now | 1u; xi_slot[i].press_checked = FALSE; }
+    }
+    for (j = XI_XINPUT_SLOTS; j < XI_HOST_SLOTS; j++) {
+        XiSlot *s = &xi_slot[j];
+        int match = 0;
+        if (!s->connected) continue;
+        if (s->mirror && !any_xinput) {
+            s->mirror = FALSE; s->mirror_score = 0;
+            fprintf(stderr, "[PC-INPUT] host slot %d is no longer a copy of an XInput pad (no XInput pad left): it plays again\n", j);
+            continue;
+        }
+        if (s->mirror || !s->press_tick || s->press_checked || now - s->press_tick < XI_MIRROR_MS) continue;
+        s->press_checked = TRUE;
+        if (xi_split_mode()) {   /* a split-screen guest's pad is another player, never a copy */
+            int p, guest = 0;
+            AcquireSRWLockShared(&xi_split_lock);
+            for (p = 1; p < SPLIT_PORTS; p++) if (xi_split_port[p] == j) guest = 1;
+            ReleaseSRWLockShared(&xi_split_lock);
+            if (guest) { s->mirror_score = 0; continue; }
+        }
+        for (i = 0; i < XI_XINPUT_SLOTS; i++) {
+            const XiSlot *x = &xi_slot[i];
+            DWORD gap = x->press_tick > s->press_tick ? x->press_tick - s->press_tick : s->press_tick - x->press_tick;
+            if (x->connected && x->press_tick && x->press_mask == s->press_mask && gap <= XI_MIRROR_MS) match = 1;
+        }
+        s->mirror_score = match ? s->mirror_score + 1 : 0;
+        if (s->mirror_score >= XI_MIRROR_PRESSES) {
+            s->mirror = TRUE;
+            fprintf(stderr, "[PC-INPUT] host slot %d presses every button an XInput pad presses (DS4Windows or a similar tool): "
+                    "ignored, the XInput copy plays\n", j);
+        }
+    }
 }
 
 /* Returns ERROR_SUCCESS and the active slot's state, or ERROR_DEVICE_NOT_CONNECTED
@@ -99,20 +403,21 @@ static DWORD WINAPI xi_send_mapped(DWORD guest_port, XINPUT_VIBRATION *vibration
  * previous poll and is gone now (the caller pauses the game). */
 static DWORD xi_poll_active(XINPUT_STATE *out, BOOL *lost)
 {
-    XINPUT_STATE state[4];
-    BOOL fresh[4] = { FALSE, FALSE, FALSE, FALSE };
+    XINPUT_STATE state[XI_HOST_SLOTS];
+    BOOL fresh[XI_HOST_SLOTS] = { FALSE };
     DWORD now = GetTickCount(), previous_active, active;
     BOOL was_connected, stop_old;
     DWORD result;
-    int i;
+    int i, split = xi_split_mode(), split_pending = SPLIT_NO_SLOT;
 
     if (lost) *lost = FALSE;
     AcquireSRWLockExclusive(&xi_lock);
     previous_active = active = (DWORD)xi_active_slot;
     was_connected = xi_slot[active].connected;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < XI_HOST_SLOTS; i++) {
         XiSlot *s = &xi_slot[i];
-        if (!s->connected && s->probed && (LONG)(now - s->next_probe) < 0) continue;
+        /* An empty XInput slot is costly to probe; an empty SDL slot is not (SDL looks for pads itself). */
+        if (i < XI_XINPUT_SLOTS && !s->connected && s->probed && (LONG)(now - s->next_probe) < 0) continue;
         if (xi_get((DWORD)i, &state[i]) == ERROR_SUCCESS) {
             if (!s->connected) {
                 /* A pad that just appeared has no "new press": remember what it already holds. */
@@ -130,12 +435,16 @@ static DWORD xi_poll_active(XINPUT_STATE *out, BOOL *lost)
             s->next_probe = now + XI_PROBE_MS;
         }
     }
-    if (!xi_slot[active].connected) {
-        for (i = 0; i < 4; i++) if (xi_slot[i].connected) { active = (DWORD)i; break; }
+    xi_mirror_check(state, fresh, now);
+    for (i = XI_XINPUT_SLOTS; i < XI_HOST_SLOTS; i++) if (xi_slot[i].mirror) fresh[i] = FALSE;   /* a mirror never joins or hops */
+    if (split) split_pending = xi_split_poll_join(state, fresh, active, now);   /* a join press never hops */
+    if (!xi_usable((int)active)) {
+        for (i = 0; i < XI_HOST_SLOTS; i++) if (xi_usable(i) && (!split || xi_split_hop_ok(i, split_pending))) { active = (DWORD)i; break; }
     } else {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < XI_HOST_SLOTS; i++) {
             const XINPUT_GAMEPAD *g;
-            if ((DWORD)i == active || !xi_slot[i].connected || !fresh[i]) continue;
+            if ((DWORD)i == active || !xi_usable(i) || !fresh[i]) continue;
+            if (split && !xi_split_hop_ok(i, split_pending)) continue;   /* a guest's or a joining pad */
             g = &state[i].Gamepad;
             if ((g->wButtons & ~xi_slot[i].prev_buttons) ||
                 (g->bLeftTrigger > XI_TRIGGER_PRESS && xi_slot[i].prev_lt <= XI_TRIGGER_PRESS) ||
@@ -145,7 +454,7 @@ static DWORD xi_poll_active(XINPUT_STATE *out, BOOL *lost)
             }
         }
     }
-    for (i = 0; i < 4; i++) if (fresh[i]) {
+    for (i = 0; i < XI_HOST_SLOTS; i++) if (fresh[i]) {
         xi_slot[i].prev_buttons = state[i].Gamepad.wButtons;
         xi_slot[i].prev_lt = state[i].Gamepad.bLeftTrigger;
         xi_slot[i].prev_rt = state[i].Gamepad.bRightTrigger;
@@ -155,11 +464,12 @@ static DWORD xi_poll_active(XINPUT_STATE *out, BOOL *lost)
         InterlockedIncrement(&xi_switch_epoch);
         fprintf(stderr, "[PC-INPUT] active controller slot %lu -> %lu (%s)\n",
                 (unsigned long)previous_active, (unsigned long)active,
+                xi_slot[previous_active].mirror ? "previous pad is a copy" :
                 xi_slot[previous_active].connected ? "button pressed" : "previous pad gone");
     }
     stop_old = active != previous_active && xi_slot[previous_active].connected;
     if (lost && was_connected && !xi_slot[previous_active].connected) *lost = TRUE;
-    if (xi_slot[active].connected) { *out = state[active]; result = ERROR_SUCCESS; }
+    if (xi_usable((int)active)) { *out = state[active]; result = ERROR_SUCCESS; }
     else result = ERROR_DEVICE_NOT_CONNECTED;
     ReleaseSRWLockExclusive(&xi_lock);
     if (stop_old) {
@@ -679,6 +989,7 @@ void xbox_InputAcknowledge(const XBOX_INPUT_STATE *state)
 void xbox_InputInit(void)
 {
     ensure_feedback_policy();
+    sdlp_available();   /* 1.2.2: start SDL3 (its own thread) so PlayStation pads are ready by the first poll */
     for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++) {
         XINPUT_STATE state;
         DWORD result = xi_get(i, &state);
@@ -705,13 +1016,94 @@ static DWORD xi_get_state_core(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     if (dwPort == 0) {
         BOOL lost = FALSE;
-        result = xi_poll_active(&xi_state, &lost);
+        result = xi_poll_active(&xi_state, &lost);   /* also refreshes every slot's connected state */
+        /* Split screen: with guests in, player 1 is locked to one device -- the keyboard and mouse
+         * (no pad), or one pad (no keyboard, below). Without guests split_port_slot gives the
+         * active pad the poll above already read, unless that pad is joining. */
+        if (xi_split_mode()) {
+            DWORD slot = xi_split_slot(0);
+            if (slot == XI_NO_SLOT) result = ERROR_DEVICE_NOT_CONNECTED;
+            else if (slot != xbox_InputActiveSlot()) result = xi_get(slot, &xi_state);
+        }
         if (lost && pc_input_device() == PC_INPUT_GAMEPAD && pc_input_context() == PC_INPUT_GAMEPLAY)
             xi_arm_pause_tap();
+    } else if (xi_split_mode()) {
+        DWORD slot = xi_split_slot(dwPort);
+        result = slot == XI_NO_SLOT ? ERROR_DEVICE_NOT_CONNECTED : xi_get(slot, &xi_state);
+        if (result == ERROR_SUCCESS) xi_split_port_filter(dwPort, &xi_state);
+        {   /* 1.2.4: a guest's pad went away in play (unplugged, dead battery) while the guest is still in: pause the
+             * match the way player 1's lost pad does, instead of leaving the guest's 'Mech standing there. START is held
+             * for a moment on the guest's own port, as if the guest pressed it, so the pause menu is the guest's (a tap on
+             * player 1's port opened the menu and then picked Resume Game at once). A guest taken out with Remove Guest
+             * has no slot and is left alone. Off: RECOMP_SPLIT_GUEST_LOST_PAUSE=0. */
+            static LONG had[XBOX_MAX_CONTROLLERS];
+            static ULONGLONG tap_until[XBOX_MAX_CONTROLLERS];
+            static int on = -1;
+            if (on < 0) { const char *e = getenv("RECOMP_SPLIT_GUEST_LOST_PAUSE"); on = !(e && *e == '0'); }
+            LONG ok = result == ERROR_SUCCESS;
+            /* Release review S3: that pause menu answers only to the guest's port, so with the pad still away player 1
+             * could neither resume nor quit (the match stayed frozen). While it is up and the guest's pad is still gone,
+             * the guest's port reads player 1's input (keyboard and mouse, or pad), so player 1 can pick Resume Game or
+             * Quit to Main Hub (its Yes box and the results that follow take the same input). It ends when the menus close
+             * (back in play, or a level loads), at the main menu, or when the guest's pad comes back (it then works as before).
+             * Menu presses player 1 still had pending from before (a mouse click on the last menu, never taken) are
+             * dropped when the menu comes up, and the hand-over starts 150 ms later, after player 1's next poll, so such
+             * a press cannot pick Resume Game the moment the menu opens. */
+            static ULONGLONG handed_at[XBOX_MAX_CONTROLLERS];
+            static ULONGLONG seen_menu[XBOX_MAX_CONTROLLERS];   /* when the pause menu was first seen up (0: not yet) */
+            int mirror = 0;
+            if (InterlockedExchange(&had[dwPort], ok) && !ok && slot != XI_NO_SLOT && on &&
+                pc_input_context() == PC_INPUT_GAMEPLAY && !pc_display_movie_active()) {
+                tap_until[dwPort] = xi_tick64() + 300;
+                handed_at[dwPort] = xi_tick64();
+                seen_menu[dwPort] = 0;
+                fprintf(stderr, "[PC-INPUT] guest controller lost during play (port %lu): START to pause\n", (unsigned long)dwPort);
+            }
+            if (!ok && xi_tick64() < tap_until[dwPort]) {
+                memset(&xi_state, 0, sizeof xi_state);
+                xi_state.Gamepad.wButtons = XINPUT_GAMEPAD_START;
+                xi_state.dwPacketNumber = g_last_packet[dwPort] + 1;
+                result = ERROR_SUCCESS;
+            } else if (ok || slot == XI_NO_SLOT) {
+                if (handed_at[dwPort] && seen_menu[dwPort])
+                    fprintf(stderr, "[PC-INPUT] guest port %lu: %s; player 1 no longer drives its pause menu\n",
+                            (unsigned long)dwPort, ok ? "the guest's controller is back" : "the guest left");
+                handed_at[dwPort] = 0;
+            } else if (handed_at[dwPort]) {
+                enum PcInputContext context = pc_display_movie_active() ? PC_INPUT_MOVIE : pc_input_context();
+                if (context == PC_INPUT_MENU && !pc_input_hub_menu((unsigned)GetTickCount())) {
+                    if (!seen_menu[dwPort]) {
+                        unsigned dropped = 0;
+                        for (unsigned b = 0; b < 8; b++) dropped += pc_input_menu_button_pending(b, 1) != 0;
+                        fprintf(stderr, "[PC-INPUT] guest port %lu: controller still gone; player 1 drives the guest's pause menu"
+                                " (%u earlier menu press(es) dropped)\n", (unsigned long)dwPort, dropped);
+                        seen_menu[dwPort] = xi_tick64();
+                    }
+                    mirror = xi_tick64() - seen_menu[dwPort] >= 150;
+                } else if (seen_menu[dwPort] || xi_tick64() - handed_at[dwPort] > 5000) {
+                    if (seen_menu[dwPort])
+                        fprintf(stderr, "[PC-INPUT] guest port %lu: %s; player 1 no longer drives the guest's port\n", (unsigned long)dwPort,
+                                context == PC_INPUT_GAMEPLAY ? "no menu up (in play or loading)" : "left the pause menus");
+                    handed_at[dwPort] = 0;
+                }
+            }
+            if (mirror) {
+                static XBOX_GAMEPAD last[XBOX_MAX_CONTROLLERS];
+                static DWORD packet[XBOX_MAX_CONTROLLERS];
+                AcquireSRWLockShared(&g_port0_view_lock);
+                *pState = g_port0_view;
+                ReleaseSRWLockShared(&g_port0_view_lock);
+                if (memcmp(&last[dwPort], &pState->Gamepad, sizeof last[dwPort])) { last[dwPort] = pState->Gamepad; packet[dwPort]++; }
+                pState->dwPacketNumber = 0x40000000u + packet[dwPort];   /* moves only when player 1's state does */
+                g_controller_connected[dwPort] = TRUE;
+                input_trace_observe(dwPort, pState);
+                return ERROR_SUCCESS;
+            }
+        }
     } else result = xi_get(dwPort, &xi_state);
     if (result != ERROR_SUCCESS) {
         g_controller_connected[dwPort] = FALSE;
-        if (dwPort == 0 && (keyboard_enabled() || pc_input_text_captured())) {
+        if (dwPort == 0 && ((keyboard_enabled() && xbox_SplitP1Keyboard()) || pc_input_text_captured())) {
             g_controller_connected[dwPort] = TRUE;
             keyboard_state(pState);
             input_trace_observe(dwPort,pState);
@@ -748,6 +1140,22 @@ static DWORD xi_get_state_core(DWORD dwPort, XBOX_INPUT_STATE *pState)
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = xi_state.Gamepad.bLeftTrigger;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = xi_state.Gamepad.bRightTrigger;
 
+    /* 1.2.2: on the main menu a pad's START (Xbox Menu, PlayStation Options) opens Player Options,
+     * like the White button (RB / R1); the original game used START there as a second Select.
+     * Latched until START is let go, so the press that opened Player Options never reaches it
+     * as a START. Player 1's pad only: a free pad's START still joins split screen, and the
+     * keyboard's Enter (merged below) still selects. */
+    if (dwPort == 0) {
+        static int start_as_white;
+        if (!(pState->Gamepad.wButtons & XBOX_GAMEPAD_START)) start_as_white = 0;
+        else if (start_as_white || pc_input_hub_menu((unsigned)GetTickCount())) {
+            if (!start_as_white) fprintf(stderr, "[PC-INPUT] main menu: START opens Player Options\n");
+            start_as_white = 1;
+            pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
+            pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] = 255;
+        }
+    }
+
     pState->Gamepad.sThumbLX = xi_state.Gamepad.sThumbLX;
     pState->Gamepad.sThumbLY = xi_state.Gamepad.sThumbLY;
     pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
@@ -765,7 +1173,7 @@ static DWORD xi_get_state_core(DWORD dwPort, XBOX_INPUT_STATE *pState)
      * Merging is also the better rule. A real pad keeps working -- its
      * buttons are already in pState and the keyboard only adds to them --
      * and there is no special case left to get wrong. */
-    if (dwPort == 0 && (keyboard_enabled() || pc_input_text_captured())) {
+    if (dwPort == 0 && ((keyboard_enabled() && xbox_SplitP1Keyboard()) || pc_input_text_captured())) {
         XBOX_INPUT_STATE kb;
         int i;
         keyboard_state(&kb);
@@ -789,7 +1197,13 @@ static DWORD xi_get_state_core(DWORD dwPort, XBOX_INPUT_STATE *pState)
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD result = xi_get_state_core(dwPort, pState);
-    return dwPort == 0 && pState ? xi_apply_pause_tap(result, pState) : result;
+    if (dwPort == 0 && pState) {
+        result = xi_apply_pause_tap(result, pState);
+        AcquireSRWLockExclusive(&g_port0_view_lock);      /* release review S3: a guest port may read it */
+        if (result == ERROR_SUCCESS) g_port0_view = *pState; else memset(&g_port0_view, 0, sizeof g_port0_view);
+        ReleaseSRWLockExclusive(&g_port0_view_lock);
+    }
+    return result;
 }
 
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
@@ -837,7 +1251,10 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
         return ERROR_DEVICE_NOT_CONNECTED;
 
-    result = xi_caps(xi_host_slot(dwPort), dwFlags, &caps_data);
+    {
+        DWORD slot = xi_host_slot(dwPort);
+        result = slot == XI_NO_SLOT ? ERROR_DEVICE_NOT_CONNECTED : xi_caps(slot, dwFlags, &caps_data);
+    }
     if (result != ERROR_SUCCESS) {
         if (dwPort != 0 || !keyboard_enabled()) return result;
         memset(pCaps, 0, sizeof(*pCaps));
@@ -1166,5 +1583,8 @@ DWORD xbox_InputGetCapabilities(DWORD port, DWORD flags, XBOX_INPUT_CAPABILITIES
     caps->SubType = 1;
     return ERROR_SUCCESS;
 }
+
+/* The split-screen guest (1.2.0) is Windows XInput only so far: the keyboard always drives player 1. */
+int xbox_SplitP1Keyboard(void) { return 1; }
 
 #endif /* _WIN32 */

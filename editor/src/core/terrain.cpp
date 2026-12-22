@@ -94,6 +94,8 @@ bool Terrain::load_from_world(const Wdf& wd, std::string* err) {
     // A scale of 0 or NaN from a bad file makes Terrain::raycast's step 0 (an endless loop at the first hover); a huge
     // heightfield (the picture format allows 16384 squared) is a gigabyte of heights plus 40 undo copies.
     if (!(scale > kMinScale && scale < kMaxScale)) scale = 8.f;
+    // NaN or infinite height limits turn every height into NaN (the brushes, the ray, the save all read them).
+    if (!(std::fabs(min_h) < 1e6f && std::fabs(max_h) < 1e6f && max_h >= min_h)) { min_h = -20.f; max_h = 100.f; }
     if (w < 2 || h < 2 || w > kMaxSize || h > kMaxSize) {
         if (err) *err = "unsupported terrain size " + std::to_string(w) + "x" + std::to_string(h);
         return false;

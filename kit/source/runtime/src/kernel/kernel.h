@@ -696,6 +696,15 @@ NTSTATUS __stdcall xbox_NtWriteFile(
 
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle);
 void xbox_dir_context_drop(HANDLE FileHandle);
+/* The save folder xbox_path_init chose (absolute), or NULL before it ran. */
+const WCHAR *xbox_save_root(void);
+/* Removes unfinished atomic save writes (*.ma2tmp) left in UserData\ and TitleData\ by a crash. */
+void xbox_file_shadow_sweep(void);
+/* Closes a handle the title opened (NtClose). A save file written through it is committed here
+ * (kernel_file.c, atomic saves). Use it instead of CloseHandle for every guest handle. */
+BOOL xbox_file_close(HANDLE Handle);
+/* NtDuplicateObject made `dup` from `source` (closed_source: DUPLICATE_CLOSE_SOURCE). */
+void xbox_file_handle_duplicated(HANDLE source, HANDLE dup, int closed_source);
 
 NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes);
 
@@ -985,6 +994,8 @@ extern PVOID            xbox_IdexChannelObject;
 
 /* EEPROM / Non-Volatile Settings */
 NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength);
+void xbox_set_language(ULONG language);   /* XC_LANGUAGE: 1 EN, 2 JA, 3 DE, 4 FR, 5 ES, 6 IT */
+ULONG xbox_get_language(void);
 NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOID Value, ULONG ValueLength);
 
 /* ---- AV Pack types (returned by AvSendTVEncoderOption) ---- */

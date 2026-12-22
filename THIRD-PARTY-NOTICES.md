@@ -26,6 +26,12 @@ Because of the GPL parts above, the game executable built on a user's PC is, as 
 It is never distributed by this project (it also contains the game's own program, which belongs to its
 rights holders).
 
+## Bundled in the installer, then installed beside the game
+
+| Component | Licence | Where | Source |
+|:--|:--|:--|:--|
+| SDL 3.4.20 (Sam Lantinga and contributors): the official Windows x64 release build, `SDL3.dll`, copied next to the game. The game loads it at run time to read controllers that XInput does not see (PlayStation, Switch, generic pads) and runs on XInput alone without it. `kit/source/runtime/src/input/sdl3_min.h` copies the few SDL3 declarations it needs from SDL's headers. | Zlib (`Licenses\SDL3-LICENSE.txt`) | fetched: `kit/defaults/SDL3` (`SDL3-3.4.20-win32-x64.zip` from the libsdl-org GitHub release, the archive and each file pinned by SHA-256 in [`tools/deps.lock.json`](tools/deps.lock.json)); bundled | https://github.com/libsdl-org/SDL |
+
 ## Downloaded on the user's PC by the installer, then installed beside the game
 
 ### FFmpeg

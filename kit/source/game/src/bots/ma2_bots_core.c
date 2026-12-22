@@ -48,8 +48,10 @@ void xbox_log_redact(char *text, size_t size);
 #include "ma2_bot_api.h"
 #include "ma2_bot_track.h"
 #include "ma2_bots_core.h"
+#include "ma2_split_slots.h"   /* split screen: room for bots next to the humans */
 #include "platform/pc_frontend.h"   /* pc_binding_get: RECOMP_TEST_HIJACK answers the minigame with the bound keys */
 #include "ma2_bot_env.h"   /* getenv, cached (the bot code asks every tick) */
+static int trav_fine_props_run(int begin, double budget_ms);   /* linux-spike: forward declaration */
 int ma2_scn_level_custom(void);   /* scenario/ma2_scenario.c: the level being played is a scenario (F21) */
 /* NavCache (ma2_bot_nav.c): the static obstacle grid on disk */
 const char *ma2_trav_cache_params(void);
@@ -138,12 +140,85 @@ static recomp_func_t resolve(uint32_t va)
     return f;
 }
 
+/* DeadThisGuard for the bots' own guest calls (RECOMP_DEAD_THIS_GUARD, default on; 0 = up to 1.2.3): a destroyed entity
+ * is never called. MoeEntity_Dtor leaves vtable 0x004643A4 in it (ma2_clone_guard.h); that vtable has 10 slots, and
+ * slot 0x6C (the max health actor_int reads) is MoeEntitySet_CloneProps: the bots' health read of a destroyed unit was
+ * the Rush Hour Base War freeze (HeapAlloc of -5064384 bytes; [CLONE-GUARD] named the bots' site 000C8C2A). The call
+ * reports not-ok, so the caller uses its fallback; player_actor skips such an entity. One [DEAD-THIS] line per refusal
+ * (the first 8, then every 1024th). */
+#define BOT_DEAD_VT 0x004643A4u
+static int bot_dead_entity(uint32_t obj, uint32_t vt, uint32_t slot, uint32_t site)
+{
+    static int on = -1;
+    static long hits;
+    if (vt != BOT_DEAD_VT) return 0;
+    if (on < 0) on = env_int("RECOMP_DEAD_THIS_GUARD", 1);
+    if (!on) return 0;
+    if (++hits <= 8 || !(hits & 1023)) {
+        fprintf(stderr, "[DEAD-THIS] bots: refused call #%ld to slot %X (site %08X) on destroyed entity %08X (class %08X)\n",
+                hits, slot, site, obj, gva_ok(obj + 0x28, 4) ? MEM32(obj + 0x28) : 0);
+        fflush(stderr);
+    }
+    return 1;
+}
+
+/* player_actor's walk over a player's children: a destroyed entity still in the player's child list is skipped
+ * without a call and without counting as a refused call; the walk runs for every bot several times a tick. One
+ * [DEAD-THIS] line per entity (the first 8 entities), as ma2_dead_unit logs. */
+static int bot_dead_linked(uint32_t e)
+{
+    static int on = -1;
+    static uint32_t seen[8];
+    static int nseen;
+    int i;
+    if (MEM32(e) != BOT_DEAD_VT) return 0;
+    if (on < 0) on = env_int("RECOMP_DEAD_THIS_GUARD", 1);
+    if (!on) return 0;
+    for (i = 0; i < nseen && seen[i] != e; i++) {}
+    if (i == nseen && nseen < 8) {
+        seen[nseen++] = e;
+        fprintf(stderr, "[DEAD-THIS] bots: destroyed entity %08X (class %08X) is still linked to a player; skipped\n",
+                e, gva_ok(e + 0x28, 4) ? MEM32(e + 0x28) : 0);
+        fflush(stderr);
+    }
+    return 1;
+}
+
+/* EntStamp (RECOMP_BOT_ENT_STAMP, default on; 0 = as before): the bots keep some entity pointers across frames (the
+ * objective list for up to 5 s, the building a bot is levelling until it is down). The game deletes such an entity at
+ * once -- a Base War building when it is destroyed -- and MoeEntity_Dtor keeps its class id at +0x28, so a class test
+ * alone took the freed object for a live one and the next hit-point read ran through its dead vtable (slot 0x6C =
+ * MoeEntitySet_CloneProps: HeapAlloc of -5064384 bytes, the Rush Hour Base War freeze). A kept pointer is used only
+ * while the entity still has the vtable and the uid (+0x2C) it had when it was taken from the live world: the
+ * destructor changes the vtable, and a new object in the same memory has another uid. [BOT-STALE] names each drop
+ * (the first 8, then every 256th). */
+static int ent_stamp_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = env_int("RECOMP_BOT_ENT_STAMP", 1);
+    return on;
+}
+static int ent_same(uint32_t e, uint32_t vt, uint32_t uid)
+{
+    return gva_ok(e, 0x30) && MEM32(e) == vt && MEM32(e + 0x2C) == uid;
+}
+static void ent_stale_note(const char *what, uint32_t e, uint32_t vt, uint32_t uid)
+{
+    static long hits;
+    if (++hits > 8 && (hits & 255)) return;
+    int rd = gva_ok(e, 0x30);
+    fprintf(stderr, "[BOT-STALE] #%ld %s %08X is gone (vt %08X -> %08X, uid %08X -> %08X, class %08X): dropped\n", hits, what, e,
+            vt, rd ? MEM32(e) : 0, uid, rd ? MEM32(e + 0x2C) : 0, rd ? MEM32(e + 0x28) : 0);
+    fflush(stderr);
+}
+
 /* thiscall, no stack arguments, int result in eax. */
 static uint32_t vcall0(uint32_t obj, uint32_t slot, uint32_t ret_site, int *ok)
 {
     if (ok) *ok = 0;
     if (!gva_ok(obj, 4)) return 0;
     uint32_t vt = MEM32(obj);
+    if (bot_dead_entity(obj, vt, slot, ret_site)) return 0;
     if (!gva_ok(vt, slot + 4)) return 0;
     recomp_func_t f = resolve(MEM32(vt + slot));
     if (!f) return 0;
@@ -394,26 +469,23 @@ static void compute_roster(uint32_t session, Roster *r)
     int humans = popcount4(mask), hr = 0, hb = 0;
     for (int c = 0; c < 4; c++)
         if (mask & (1u << c)) { uint32_t t = MEM32(session + 0x3A8 + c * 4); if (t == 1) hb++; else hr++; }   /* ew-b8 B8.6: the same rule as ma2_bots_ui.c human_sides */
-    int room = total_cap() - humans;
-    if (room > MA2_BOT_MAX_PLAYERS - humans) room = MA2_BOT_MAX_PLAYERS - humans;
-    if (room > MAX_BOTS) room = MAX_BOTS;
+    int cap_all = total_cap();
+    if (cap_all > MA2_BOT_MAX_PLAYERS) cap_all = MA2_BOT_MAX_PLAYERS;
+    if (cap_all - humans > MAX_BOTS) cap_all = MAX_BOTS + humans;
     r->game_type = (int)MEM32(session + 0x44);
     r->team_mode = team_mode_of(MEM32(session + 0x44));
     r->humans_red = r->team_mode ? hr : humans; r->humans_blue = r->team_mode ? hb : 0;
-    if (r->game_type == 6 && room > 1) room = 1;      /* Grinder: two-player co-op against the waves -- one bot */
-    if (room <= 0) return;
+    /* Each side's bots as set, up to 6 players a side (MechAssault 2's team size) with its humans; in
+     * free-for-all up to 12 players. AutoBalance no longer splits the total evenly (1 Red + 4 Blue had
+     * become 3v3 with you): it places player 1 on the short side when the counts are set (ma2_bots_ui.c).
+     * Split screen (1.2.0): a guest takes a bot's place when the slots are full -- in a team mode on the
+     * guest's own side, read here from the lobby, so a side switch in the Briefing Room moves the gap
+     * with it; the saved counts are untouched and the bot is back once the guest leaves. Grinder:
+     * two-player co-op against the waves, one bot at most (ma2_split_slots.h split_roster). */
     int br = 0, bb = 0;
-    if (!r->team_mode) {
-        br = clampi(cfg->ffa, 0, room);
-    } else {
-        /* Each side's bots as set, up to 6 players a side (MechAssault 2's team size) with its humans.
-         * AutoBalance no longer splits the total evenly (1 Red + 4 Blue had become 3v3 with you):
-         * it places the players on the short side when the counts are set (ma2_bots_ui.c). */
-        int cap = total_cap() / 2;
-        br = clampi(cfg->red, 0, cap - hr > 0 ? cap - hr : 0);
-        bb = clampi(cfg->blue, 0, cap - hb > 0 ? cap - hb : 0);
-        if (br + bb > room) bb = room - br > 0 ? room - br : 0;
-    }
+    split_roster(r->team_mode, r->game_type == 6, cap_all, cfg->red, cfg->blue, cfg->ffa,
+                 r->team_mode ? hr : humans, r->team_mode ? hb : 0, &br, &bb);
+    if (br + bb <= 0) return;
     r->n = br + bb;
     if (env_on("RECOMP_BOT_DIAG")) {   /* once per change: the humans' teams as read, the bots per side */
         static int last = -1; int key = hr | hb << 4 | br << 8 | bb << 12 | (int)mask << 16 | r->team_mode << 20;
@@ -1190,7 +1262,10 @@ static int nav_cache_path(uint32_t fp, wchar_t *out, size_t cap)
     return 1;
 }
 
-static Ma2Nav *nav_load_file_w(const wchar_t *path)
+/* complete = 1 for a generated cache file (gen_*.map): ma2_nav_save_text writes [Quadrants] last, so a file cut short
+ * (an older build's in-place write, a crash, a full disk) lacks it; such a file is deleted (one log line) and the graph
+ * is generated again, instead of loading as a partial graph. */
+static Ma2Nav *nav_load_file_w(const wchar_t *path, int complete)
 {
     FILE *f = _wfopen(path, L"rb");
     if (!f) return NULL;
@@ -1198,10 +1273,19 @@ static Ma2Nav *nav_load_file_w(const wchar_t *path)
     Ma2Nav *nav = NULL;
     if (len > 0 && len < (64L << 20)) {
         char *text = (char *)malloc((size_t)len + 1);
-        if (text && fread(text, 1, (size_t)len, f) == (size_t)len) { text[len] = 0; nav = ma2_nav_load_text(text, (size_t)len); }
+        if (text && fread(text, 1, (size_t)len, f) == (size_t)len) {
+            text[len] = 0;
+            if (!complete || strstr(text, "\n[Quadrants]")) nav = ma2_nav_load_text(text, (size_t)len);
+            else complete = -1;
+        }
         free(text);
-    }
+    } else if (complete && len == 0) complete = -1;
     fclose(f);
+    if (complete < 0) {
+        DeleteFileW(path);
+        fprintf(stderr, "[BOT-NAV] %ls was cut short (%ld bytes): deleted, the graph is generated again\n",
+                wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path, len);   /* the name only: logs are posted publicly */
+    }
     return nav;
 }
 
@@ -1255,6 +1339,10 @@ static void stuck_memory_load(Ma2Nav *nav, const char *map)
     if (f) {
         Ma2Vec3 a, b; float e;
         while (fscanf(f, "%f %f %f %f %f %f %f", &a.x, &a.y, &a.z, &b.x, &b.y, &b.z, &e) == 7) {
+            /* a damaged line (nan, inf, far off or a long segment) would walk the graph millions of steps */
+            float dx = b.x - a.x, dz = b.z - a.z;
+            if (!(fabsf(a.x) < 1e5f && fabsf(a.y) < 1e5f && fabsf(a.z) < 1e5f && fabsf(b.x) < 1e5f && fabsf(b.y) < 1e5f &&
+                  fabsf(b.z) < 1e5f && e > 0.f && e < 1e6f && dx * dx + dz * dz < 1000.f * 1000.f)) continue;
             ma2_nav_penalize(nav, a, b, e * 0.5f);      /* remembered, slightly softer than fresh */
             applied++; g_stuck_lines++;
         }
@@ -1408,7 +1496,7 @@ static void ensure_nav(void)
     const char *file = getenv("RECOMP_BOT_NAV_FILE");
     if (file && *file) {
         wchar_t w[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, file, -1, w, MAX_PATH);
-        nav = nav_load_file_w(w);
+        nav = nav_load_file_w(w, 0);
         if (nav) snprintf(g_rt.nav_source, sizeof(g_rt.nav_source), "file:%s", file);
     }
     /* The loading level is identified by its cache file (ma2_bot_mapid.c).
@@ -1474,7 +1562,7 @@ static void ensure_nav(void)
         uint32_t fp = terrain_fingerprint();
         wchar_t path[MAX_PATH];
         int have_path = ma2_trav_ready() ? 0 : nav_cache_path(fp, path, MAX_PATH);
-        if (have_path) nav = nav_load_file_w(path);
+        if (have_path) nav = nav_load_file_w(path, 1);
         if (nav) snprintf(g_rt.nav_source, sizeof(g_rt.nav_source), "cache:gen_%08X", fp);
         else {
             float cell = MEMF(t + 0x814), top = -1e9f;
@@ -2021,17 +2109,40 @@ static Ma2Vec3 read_vec3(uint32_t a) { Ma2Vec3 v = { MEMF(a), MEMF(a + 4), MEMF(
 
 /* World position: the physics position (+0x4C0) for walkers and ground
  * vehicles; flyers keep theirs only in the scene node (+0x94 -> +0xF0). */
-static Ma2Vec3 actor_pos(uint32_t a)
+static int pos_sane(Ma2Vec3 v)
+{
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && fabsf(v.x) < 1e6f && fabsf(v.y) < 1e6f && fabsf(v.z) < 1e6f;
+}
+/* 1.2.6 (report 194407, PROJ-NAN): the +0x4C0 fallback is only used when it holds a real position. On a tank or a
+ * flyer it holds other data, and read as a position it gave NaN aim points (the log's ray origins carried raw-data
+ * NaNs, FFFF0000). With no usable position the actor is skipped this frame; [BOT-POS] logs it once per class. */
+static int actor_pos_ok(uint32_t a, Ma2Vec3 *out)
 {
     /* The scene node's world position is right for every kind; +0x4C0 is the
      * physics position for walkers but holds something else for tanks. */
+    static uint32_t seen[16]; static int nseen;
     uint32_t node = MEM32(a + 0x94);
+    Ma2Vec3 n = { 0.f, 0.f, 0.f }, f;
     if (gva_ok(node, 0x100)) {
-        Ma2Vec3 n = read_vec3(node + 0xF0);
-        if (n.x == n.x && n.z == n.z && fabsf(n.x) + fabsf(n.y) + fabsf(n.z) >= 1.f) return n;
+        n = read_vec3(node + 0xF0);
+        if (n.x == n.x && n.z == n.z && fabsf(n.x) + fabsf(n.y) + fabsf(n.z) >= 1.f && pos_sane(n)) { *out = n; return 1; }
     }
-    return read_vec3(a + 0x4C0);
+    f = read_vec3(a + 0x4C0);
+    if (pos_sane(f)) { *out = f; return 1; }
+    {
+        uint32_t cls = MEM32(a + 0x28); int i;
+        for (i = 0; i < nseen && seen[i] != cls; i++) {}
+        if (i == nseen && nseen < 16) {
+            uint32_t b[6]; memcpy(&b[0], &n, 12); memcpy(&b[3], &f, 12); seen[nseen++] = cls;
+            fprintf(stderr, "[BOT-POS] no usable position for actor %08X vt %08X class %08X: node %08X %08X %08X, +0x4C0 %08X %08X %08X; skipped\n",
+                    a, MEM32(a), cls, b[0], b[1], b[2], b[3], b[4], b[5]);
+            fflush(stderr);
+        }
+    }
+    out->x = out->y = out->z = 0.f;
+    return 0;
 }
+static Ma2Vec3 actor_pos(uint32_t a) { Ma2Vec3 p; actor_pos_ok(a, &p); return p; }
 
 /* Heading from the scene node world matrix (actor+0x94 -> node, rows at
  * +0xC0 right/+0xD0 up/+0xE0 forward/+0xF0 position, found in a memory
@@ -2063,7 +2174,7 @@ static uint32_t player_actor(uint32_t p)
     if (!g_cls.corporeal) return 0;
     uint32_t e = MEM32(p + 0xC);
     for (int n = 0; n < 64 && gva_ok(e, 0x30); n++, e = MEM32(e + 8))
-        if (gva_ok(MEM32(e), 0x58) && is_kind(e, g_cls.corporeal)) {
+        if (gva_ok(MEM32(e), 0x58) && !bot_dead_linked(e) && is_kind(e, g_cls.corporeal)) {
             /* RECOMP_BOT_KIDS_DIAG=1 (test only): [BOT-KIDS] the player's children (and the first one's)
              * when its actor is a plain MACorporeal (the NeuroHack-victim placeholder, see actor_kind). */
             static int diag = -1, dumps;
@@ -2591,7 +2702,7 @@ static void build_player(Ma2PlayerView *v, uint32_t p, int idx, double now)
     v->nation = actor_int(a ? a : p, 0xA8, 0x000EB091u, -1);
     if (!a) { g_rt.prev_actor[idx] = 0; return; }
     v->kind = actor_kind(a);
-    v->pos = actor_pos(a);
+    int pos_ok = actor_pos_ok(a, &v->pos);
     int hp = actor_int(a, 0x74, 0x000C9476u, 0), hpmax = actor_int(a, 0x6C, 0x000C8C2Au, 0);
     if (v->kind == MA2_KIND_MECH || v->kind == MA2_KIND_BATTLEARMOR) {
         /* MAMech health (sub_C8BDC): ints at [actor+0x260]+8 (current) / +4 (max);
@@ -2600,8 +2711,8 @@ static void build_player(Ma2PlayerView *v, uint32_t p, int idx, double now)
         if (gva_ok(hpb, 0x10) && (int)MEM32(hpb + 4) > 0) { hp = (int)MEM32(hpb + 8); hpmax = (int)MEM32(hpb + 4); }
     }
     v->hp = (float)hp; v->hp_max = (float)(hpmax > 0 ? hpmax : 0);
-    v->alive = hp > 0;
-    if (g_rt.prev_actor[idx] == a && now > g_rt.prev_time[idx]) {
+    v->alive = hp > 0 && pos_ok;   /* 1.2.6: no usable position = not a target this frame */
+    if (pos_ok && g_rt.prev_actor[idx] == a && now > g_rt.prev_time[idx]) {
         float dt = (float)(now - g_rt.prev_time[idx]);
         if (dt > 1e-4f && dt < 1.f) {
             v->vel.x = (v->pos.x - g_rt.prev_pos[idx].x) / dt;
@@ -2613,7 +2724,7 @@ static void build_player(Ma2PlayerView *v, uint32_t p, int idx, double now)
     if (!actor_yaw(a, v->pos, &yaw) && v->vel.x * v->vel.x + v->vel.z * v->vel.z > 1.f)
         yaw = atan2f(v->vel.x, v->vel.z);
     v->yaw = yaw;
-    g_rt.prev_actor[idx] = a; g_rt.prev_pos[idx] = v->pos; g_rt.prev_time[idx] = now; g_rt.prev_yaw[idx] = yaw;
+    if (pos_ok) { g_rt.prev_actor[idx] = a; g_rt.prev_pos[idx] = v->pos; g_rt.prev_time[idx] = now; g_rt.prev_yaw[idx] = yaw; }
 
     uint32_t world = MEM32(a + 0x60);
     /* Riders (12-byte entries at +0x1A8..+0x1AC, uid at +8; sub_EB12B). */
@@ -3524,7 +3635,8 @@ static void scan_entities(Ma2World *w)
             if (is_kind(e, g_cls.projectile)) {
                 /* where it is and how fast it closes, from where it was last frame */
                 static uint32_t pe[128]; static Ma2Vec3 pp[128]; static double pt[128]; static int pn;   /* ew-b8 B8.16: 64 -> 128 */
-                Ma2Vec3 pos = actor_pos(e), vel = { 0, 0, 0 };
+                Ma2Vec3 pos, vel = { 0, 0, 0 };
+                if (!actor_pos_ok(e, &pos)) continue;   /* 1.2.6: a shot with no usable position is not tracked */
                 int k; for (k = 0; k < pn && pe[k] != e; k++) {}
                 if (k < pn) {
                     double dtp = w->time - pt[k];
@@ -3541,7 +3653,8 @@ static void scan_entities(Ma2World *w)
             int hp = actor_int(e, 0x74, 0x000C9476u, 0);
             if (hp <= 0) continue;
             Ma2VehicleView vv; memset(&vv, 0, sizeof(vv));
-            vv.actor = e; vv.kind = actor_kind(e); vv.pos = actor_pos(e);
+            vv.actor = e; vv.kind = actor_kind(e);
+            if (!actor_pos_ok(e, &vv.pos)) continue;   /* 1.2.6: no usable position, not listed this frame */
             vv.hp = (float)hp; vv.hp_max = (float)actor_int(e, 0x6C, 0x000C8C2Au, 0);
             float yaw = 0.f; actor_yaw(e, vv.pos, &yaw); vv.yaw = yaw;
             uint32_t parent = MEM32(e + 4);
@@ -4846,11 +4959,27 @@ static void damage_track(void)
 /* ---- Senses (Ma2Senses callbacks for the brain) ---- */
 static int sn_los(void *ctx, uint32_t self, uint32_t target, Ma2Vec3 from, Ma2Vec3 to) { (void)ctx; return ai_los(self, target, from, to, NULL); }
 /* Push-s3 (Level): a MABuilding as the bots see it: position (scene node), hit points cur / max (the getters objective_update uses). */
-static int bld_view(uint32_t e, Ma2BldView *o)
+static struct { uint32_t e, vt, uid; } g_bld_stamp[64];   /* EntStamp: buildings a ray hit, as they were then */
+static unsigned g_bld_stamp_n;
+static int bld_view(uint32_t e, Ma2BldView *o, int fresh)
 {
     static uint32_t cls;
     if (!cls) cls = class_id_of("MABuilding");
     if (!e || !gva_ok(e, 0x240) || MEM32(e + 0x28) != cls) return 0;
+    if (ent_stamp_on()) {
+        /* fresh: the collision ray just returned it, so it is live: stamp it. Otherwise it is a pointer the brain kept
+         * (the Level target): it must still be the building that was stamped, else it is down. */
+        unsigned k, n = g_bld_stamp_n < 64u ? g_bld_stamp_n : 64u;
+        for (k = 0; k < n && g_bld_stamp[k].e != e; k++) {}
+        if (fresh) {
+            if (MEM32(e) == BOT_DEAD_VT) return 0;
+            if (k == n) k = g_bld_stamp_n++ & 63u;
+            g_bld_stamp[k].e = e; g_bld_stamp[k].vt = MEM32(e); g_bld_stamp[k].uid = MEM32(e + 0x2C);
+        } else if (k < n ? !ent_same(e, g_bld_stamp[k].vt, g_bld_stamp[k].uid) : MEM32(e) == BOT_DEAD_VT) {
+            ent_stale_note("building", e, k < n ? g_bld_stamp[k].vt : 0, k < n ? g_bld_stamp[k].uid : 0);
+            return 0;
+        }
+    }
     uint32_t node = MEM32(e + 0x94);
     o->entity = e; o->cls = cls;
     o->pos = gva_ok(node, 0x100) ? read_vec3(node + 0xF0) : read_vec3(e + 0x4C0);
@@ -4858,12 +4987,12 @@ static int bld_view(uint32_t e, Ma2BldView *o)
     o->nation = actor_int(e, 0xA8, 0x000EB091u, -1);
     return 1;
 }
-static int sn_bld_get(void *ctx, uint32_t ent, Ma2BldView *out) { (void)ctx; return bld_view(ent, out); }
+static int sn_bld_get(void *ctx, uint32_t ent, Ma2BldView *out) { (void)ctx; return bld_view(ent, out, 0); }
 static int sn_bld_ray(void *ctx, uint32_t self, uint32_t target, Ma2Vec3 from, Ma2Vec3 to, Ma2BldView *out)
 {
     uint32_t hit = 0; (void)ctx;
     if (ai_los(self, target, from, to, &hit) == 1) return 0;
-    if (bld_view(hit, out)) return 1;
+    if (bld_view(hit, out, 1)) return 1;
     out->entity = hit; out->cls = gva_ok(hit, 0x30) ? MEM32(hit + 0x28) : 0;
     return 0;
 }
@@ -5270,8 +5399,119 @@ static void bot_summary(void)
 /* No tank_repair: the "parked tanks with zeroed drive parameters" it filled in were the fixed gun
  * emplacements (tank_fixed), and a bot in one drove the gun across the map. */
 
-/* The human-autopilot test harness drove the human's pad; gone with the pads. */
-int ma2_bot_test_human_pad(float *v) { (void)v; return 0; }
+/* 1.2.2 install-time shader seed (kit/installer/shader_seed.py): RECOMP_SEED_HARVEST_TOUR=<s> is set on the installer's hidden
+ * harvest launches only, never in play. Every <s> seconds of match time the human is set down near the next bot (tour_tick below),
+ * and while the tour runs this pad turns the camera slowly, looks up and down, jumps and fires now and then, so the shaders of the
+ * fights (weapons, jump jets, explosions, death blasts) are drawn and harvested. Off: the pad is the player's as always. */
+static volatile LONG g_tour_on, g_tour_aim, g_tour_hold, g_tour_ticks;
+/* The harvest walk (scenario/ma2_scenario.c): player ticks with the tour running so far (the level is in play: any cutscene
+ * is over), and a hold while it leaves a level through the pause menu (the pad must not press anything there). A new level
+ * load lifts the hold. */
+LONG ma2_bot_seed_tour_ticks(void) { return InterlockedCompareExchange(&g_tour_ticks, 0, 0); }
+void ma2_bot_seed_tour_hold(int hold)
+{
+    InterlockedExchange(&g_tour_hold, hold ? 1 : 0);
+    if (hold) { InterlockedExchange(&g_tour_on, 0); InterlockedExchange(&g_tour_aim, 0); }
+}
+static void tour_campaign(uint32_t player);
+static double tour_period(void);
+static uint32_t local_player0(void)
+{
+    uint32_t b = MEM32(VA_PLAYERS_BEGIN), e = MEM32(VA_PLAYERS_END);
+    if (e <= b || e - b > 12 * 4) return 0;
+    uint32_t p = MEM32(b);
+    return gva_ok(p, 0x4B0) ? p : 0;
+}
+int ma2_bot_test_human_pad(float *v)
+{
+    /* The campaign has no bot ticks (ma2_bot_player_tick runs for local AI players only): the human's pad, read every frame,
+     * drives its tour. */
+    if (tour_period() > 0.0) {
+        uint32_t p = g_rt.nbots <= 0 ? local_player0() : 0;
+        if (p) tour_campaign(p);
+    }
+    if (!InterlockedCompareExchange(&g_tour_on, 0, 0) || InterlockedCompareExchange(&g_tour_hold, 0, 0)) return 0;
+    for (int i = 0; i < 20; i++) v[i] = 0.f;
+    DWORD t = GetTickCount();
+    if (InterlockedCompareExchange(&g_tour_aim, 0, 0)) {   /* a bot was set down ahead: hold the aim and keep firing at it */
+        v[15] = 1.f;                                    /* right trigger: fire */
+        v[14] = (t % 2000) < 600 ? 1.f : 0.f;           /* left trigger: the other weapon */
+        return 1;
+    }
+    v[18] = 0.8f;                                   /* right stick: turn (a full turn in a few seconds) */
+    v[19] = (t / 1500) % 3 == 0 ? 0.35f : (t / 1500) % 3 == 1 ? -0.25f : 0.f;
+    v[17] = (t % 6000) < 2500 ? 0.6f : 0.f;         /* left stick: walk */
+    v[8]  = (t % 4000) < 700 ? 1.f : 0.f;           /* A: jump / jump jets */
+    v[15] = (t % 3000) < 1400 ? 1.f : 0.f;          /* right trigger: fire */
+    v[14] = (t % 5000) < 500 ? 1.f : 0.f;           /* left trigger */
+    return 1;
+}
+
+/* Seed harvest tour helpers (RECOMP_SEED_HARVEST_TOUR only). */
+int nv2a_shader_harvest_only(void);   /* kernel/nv2a_shader_cache.c: 1 in the installer's black harvest-only runs */
+int pc_display_cinematic_active(void);   /* platform/pc_frontend.c: a cutscene level is up (no tour there) */
+static double tour_period(void)
+{
+    static double hop = -1.0;
+    if (hop < 0.0) { const char *e = getenv("RECOMP_SEED_HARVEST_TOUR"); hop = e && *e ? atof(e) : 0.0; if (!(hop > 0.0) || hop > 60.0) hop = 0.0; }
+    return hop;
+}
+static uint32_t g_tour_rng = 0x9E3779B9u;
+static float tour_rand(void) { g_tour_rng = g_tour_rng * 1664525u + 1013904223u; return (float)(g_tour_rng >> 8) / 16777216.f; }
+/* A random spot with ground under it: anywhere on the level's obstacle grid when there is one (a bot match), else within
+ * `radius` of `from` (the campaign: the walk wanders from wherever it is). */
+static int tour_spot(Ma2Vec3 from, float radius, Ma2Vec3 *out)
+{
+    Ma2TravView tv; const int grid = ma2_trav_view(&tv) && tv.w > 0 && tv.h > 0 && tv.cell > 0.f;
+    for (int tries = 0; tries < 32; tries++) {
+        float x, z;
+        if (grid && tries < 24) { x = tour_rand() * (float)tv.w * tv.cell; z = tour_rand() * (float)tv.h * tv.cell; }
+        else { float a = tour_rand() * 6.2831853f, r = radius * (0.3f + 0.7f * tour_rand()); x = from.x + sinf(a) * r; z = from.z + cosf(a) * r; }
+        int ok = 0; float y = surface_height(x, z, &ok);
+        if (!ok || !isfinite(y) || y < -5000.f || y > 5000.f) continue;
+        out->x = x; out->y = y + 0.5f; out->z = z;
+        return 1;
+    }
+    return 0;
+}
+/* The 'Mech / BattleArmor health block (actor +0x260: +4 most, +8 now; RECOMP_BOT_TEST_LOWHP): full, or 1 so the next hit
+ * destroys it the game's own way (the death blast, its explosion, lights and debris). Other bodies are left alone. */
+static int tour_hp(uint32_t a, int full)
+{
+    int k = a ? actor_kind(a) : 0;
+    uint32_t hpb = (k == MA2_KIND_MECH || k == MA2_KIND_BATTLEARMOR) ? MEM32(a + 0x260) : 0;
+    if (!gva_ok(hpb, 0x10) || !MEM32(hpb + 4) || MEM32(hpb + 4) > 1000000u) return 0;
+    if (full) { if (MEM32(hpb + 8) < MEM32(hpb + 4)) MEM32(hpb + 8) = MEM32(hpb + 4); }
+    else if (MEM32(hpb + 8) > 1u) MEM32(hpb + 8) = 1u;
+    return 1;
+}
+/* The campaign (no bots, so no world view): the local player is walked across the level -- set down at a new spot every
+ * period, the camera turning, firing and jumping (ma2_bot_test_human_pad) -- and kept alive, so the mission's own
+ * scenery, lights, fog, enemies and their fire are drawn. */
+static void tour_campaign(uint32_t player)
+{
+    /* Wall-clock seconds: the multiplayer match clock (VA_GAME_TIME) does not run in the campaign. */
+    static uint32_t first; static double next, t0 = -1.0; static int hops; static DWORD seen;
+    const DWORD wall = GetTickCount();
+    if (!first || wall - seen > 1000u) { first = player; t0 = -1.0; classes_refresh(); }   /* a new level (or after a load); no bot match resolved the classes */
+    if (player != first) return;
+    seen = wall;
+    const double now = (double)wall / 1000.0;
+    uint32_t a = player_actor(player);
+    if (t0 < 0.0 || !a) { t0 = now; next = now + 4.0; hops = 0; }   /* counted from the first tick with a body */
+    InterlockedExchange(&g_tour_aim, 0);
+    const int on = a != 0 && now - t0 > 1.0 && !MEM8(VA_PAUSED) && !InterlockedCompareExchange(&g_tour_hold, 0, 0) && !pc_display_cinematic_active();
+    InterlockedExchange(&g_tour_on, on);
+    if (on) InterlockedIncrement(&g_tour_ticks);
+    if (!on) return;
+    tour_hp(a, 1);
+    if (now < next) return;
+    next = now + (nv2a_shader_harvest_only() && tour_period() > 1.0 ? 1.0 : tour_period());   /* harvest-only: a new spot every second */
+    Ma2Vec3 p = actor_pos(a), to;
+    if (!tour_spot(p, 90.f, &to)) return;
+    body_teleport(a, to);
+    fprintf(stderr, "[SEED-HARVEST] t=%.1f tour %d: player (kind %d) set down at %.0f,%.0f,%.0f\n", now - t0, ++hops, actor_kind(a), to.x, to.y, to.z);
+}
 
 /* sub_17ED0 (patched in recomp_0000.c): the campaign pauses the whole world while a menu that asks
  * for it is up (the clock step sub_1DE70 then advances nothing); multiplayer never does, because on
@@ -5328,7 +5568,17 @@ static void test_key(int vk, int down)
 static void test_tap(int vk)
 {
     HWND h = (HWND)xbox_FramebufferWindowHandle();
-    if (h) { PostMessageA(h, WM_KEYDOWN, (WPARAM)vk, 1); PostMessageA(h, WM_KEYUP, (WPARAM)vk, (LPARAM)3 << 30); }
+    if (h && (vk == PC_VK_WHEEL_UP || vk == PC_VK_WHEEL_DOWN))   /* 1.2.2: a wheel binding: one notch, as the mouse sends it */
+        PostMessageA(h, WM_MOUSEWHEEL, MAKEWPARAM(0, vk == PC_VK_WHEEL_UP ? WHEEL_DELTA : -WHEEL_DELTA), 0);
+    else if (h && (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON)) {   /* 1.2.5: a mouse button binding, as the mouse sends it */
+        UINT dn = vk == VK_LBUTTON ? WM_LBUTTONDOWN : vk == VK_RBUTTON ? WM_RBUTTONDOWN : WM_MBUTTONDOWN;
+        PostMessageA(h, dn, 0, 0); PostMessageA(h, dn + 1, 0, 0);
+    }
+    else if (h && (vk == VK_XBUTTON1 || vk == VK_XBUTTON2)) {   /* Mouse 4 / 5: the button messages a mouse sends */
+        WPARAM b = MAKEWPARAM(0, vk == VK_XBUTTON1 ? XBUTTON1 : XBUTTON2);
+        PostMessageA(h, WM_XBUTTONDOWN, b, 0); PostMessageA(h, WM_XBUTTONUP, b, 0);
+    }
+    else if (h) { PostMessageA(h, WM_KEYDOWN, (WPARAM)vk, 1); PostMessageA(h, WM_KEYUP, (WPARAM)vk, (LPARAM)3 << 30); }
 }
 static void test_steer_off(void) { test_key('W', 0); test_key('J', 0); test_key('L', 0); test_key('D', 0); test_key('A', 0); }
 /* Walk the human toward `to`: walk with W, turn with J/L until the bearing is within 12 deg. Which key turns which way is learnt: if the error keeps growing while turning,
@@ -5360,8 +5610,116 @@ static void test_steer(const Ma2PlayerView *p, Ma2Vec3 to, float stop, double no
 /* (after sub_C94FF re-bound the control behaviour), for local AI      */
 /* players only.                                                       */
 /* ------------------------------------------------------------------ */
+/* RECOMP_TEST_VTOL_HITWATCH=1 in the campaign (1.2.5 A2a, report QLCI35 "VTOLs speed away when shot"; env-only, default
+ * off). No bot match runs there, so the watch above never sees the campaign's AI flyers (Mission_06b and 07). Once per
+ * simulation step the scene tree is walked for every MAFlyer (AI or the player's); its position is sampled every 0.1 s of
+ * wall time, and each health drop starts a 2 s watch that prints [TEST-FHIT] with the speed before the hit, the peak 0.1 s
+ * speed and the distance flown in the next 2 s, the flight component's velocity (comp+0x50) before and at its peak, and the
+ * steps per second, so runs at different FrameLimits can be compared. RECOMP_TEST_FLYER_BAIT=1 (with the watch) puts every
+ * placed flyer on the player's nation (SetNation, vt+0xAC) when first seen, so the enemy shoots it with its own weapons and
+ * the hits are real ones. */
+#define FHW_MAX 48
+static void flyer_hitwatch_campaign(uint32_t player)
+{
+    static int on = -1;
+    if (on < 0) on = env_on("RECOMP_TEST_VTOL_HITWATCH");
+    if (!on || g_rt.nbots > 0) return;
+    static uint32_t last_step = 0xFFFFFFFFu; static DWORD seen; static unsigned steps; static double steps_t0, sps;
+    uint32_t step = MEM32(VA_STEP_TIME);
+    if (step == last_step || MEM8(VA_PAUSED)) return;
+    last_step = step;
+    static struct { uint32_t actor; int hp, hp_before, hp_max, watching, vtol, ai; Ma2Vec3 sp_pos, p0; double sp_t, t0;
+                    float speed, sp_before, peak, cs_before, cpeak; } hw[FHW_MAX];
+    DWORD wall = GetTickCount();
+    if (!seen || wall - seen > 1000u) { classes_refresh(); memset(hw, 0, sizeof hw); }   /* new level or after a load */
+    seen = wall;
+    if (!g_cls.flyer) return;
+    LARGE_INTEGER qf, qn; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qn);
+    const double now = (double)qn.QuadPart / (double)qf.QuadPart;
+    steps++; if (now - steps_t0 >= 1.0) { sps = steps / (now - steps_t0); steps = 0; steps_t0 = now; }
+    uint32_t game = MEM32(VA_GAME);
+    if (!gva_ok(game, 0xA8)) return;
+    uint32_t r1 = MEM32(game + 0xA4);
+    if (!gva_ok(r1, 8)) return;
+    uint32_t root = MEM32(r1 + 4);
+    if (!gva_ok(root, 0x30)) return;
+    GuestRegs regs; regs_save(&regs);
+    uint32_t stack[512]; int sp = 0, visited = 0;
+    stack[sp++] = root;
+    while (sp > 0 && visited < 8192) {
+        uint32_t e = stack[--sp];
+        visited++;
+        uint32_t sib = MEM32(e + 8), child = MEM32(e + 0xC);
+        if (gva_ok(sib, 0x30) && sp < 512) stack[sp++] = sib;
+        if (gva_ok(child, 0x30) && sp < 512) stack[sp++] = child;
+        if (!gva_ok(MEM32(e), 0x58) || !is_kind(e, g_cls.flyer)) continue;
+        int hp = actor_int(e, 0x74, 0x000C9476u, 0);
+        int slot = -1;
+        for (int k = 0; k < FHW_MAX; k++) if (hw[k].actor == e) slot = k;
+        if (slot < 0) {
+            if (hp <= 0) continue;
+            Ma2Vec3 at = actor_pos(e);
+            if (!(at.x == at.x) || fabsf(at.x) + fabsf(at.y) + fabsf(at.z) < 1.f) continue;   /* pooled, not placed yet */
+            for (int k = 0; k < FHW_MAX && slot < 0; k++) if (!hw[k].actor) slot = k;
+            if (slot < 0) continue;
+            memset(&hw[slot], 0, sizeof hw[slot]);
+            hw[slot].actor = e; hw[slot].hp = hp; hw[slot].hp_max = actor_int(e, 0x6C, 0x000C8C2Au, 0);
+            hw[slot].vtol = (int)((MEM32(e + 0x260) >> 2) & 1);
+            uint32_t parent = MEM32(e + 4);
+            hw[slot].ai = !(gva_ok(parent, 0x30) && MEM32(parent + 0x28) == g_cls.player);
+            hw[slot].sp_pos = actor_pos(e); hw[slot].sp_t = now;
+            int nation = actor_int(e, 0xA8, 0x000EB091u, -1), mine = -1, baited = 0;
+            {   uint32_t pa = player_actor(player);
+                if (pa) mine = actor_int(pa, 0xA8, 0x000EB091u, -1); }
+            static int bait = -1;
+            if (bait < 0) bait = env_on("RECOMP_TEST_FLYER_BAIT");
+            if (bait && mine > 0 && nation != mine && gva_ok(MEM32(e), 0xB0)) {
+                recomp_func_t set = resolve(MEM32(MEM32(e) + 0xAC));
+                if (set) {
+                    GuestRegs r2; regs_save(&r2);
+                    g_ecx = e; PUSH32(g_esp, (uint32_t)mine); PUSH32(g_esp, 0x000EB091u);
+                    set();
+                    regs_restore(&r2);
+                    baited = actor_int(e, 0xA8, 0x000EB091u, -1) == mine;
+                }
+            }
+            fprintf(stderr, "[TEST-FHIT] flyer %08X nation %d (player %d)%s vtol=%d ai=%d hp %d of %d at %.0f,%.0f,%.0f\n", e, nation, mine, baited ? " -> player's side" : "", hw[slot].vtol, hw[slot].ai, hp, hw[slot].hp_max,
+                    hw[slot].sp_pos.x, hw[slot].sp_pos.y, hw[slot].sp_pos.z);
+        }
+        Ma2Vec3 pos = actor_pos(e);
+        float csp = -1.f;
+        {   uint32_t comp = MEM32(e + 0x8C);
+            if (gva_ok(comp, 0x60)) csp = sqrtf(MEMF(comp + 0x50) * MEMF(comp + 0x50) + MEMF(comp + 0x54) * MEMF(comp + 0x54) + MEMF(comp + 0x58) * MEMF(comp + 0x58)); }
+        if (now - hw[slot].sp_t >= 0.1) {   /* speed over the last 0.1 s of wall time */
+            float dx = pos.x - hw[slot].sp_pos.x, dy = pos.y - hw[slot].sp_pos.y, dz = pos.z - hw[slot].sp_pos.z;
+            hw[slot].speed = sqrtf(dx * dx + dy * dy + dz * dz) / (float)(now - hw[slot].sp_t);
+            hw[slot].sp_pos = pos; hw[slot].sp_t = now;
+            if (hw[slot].watching && hw[slot].speed > hw[slot].peak) hw[slot].peak = hw[slot].speed;
+        }
+        if (hp < hw[slot].hp && hp >= 0 && !hw[slot].watching) {
+            hw[slot].watching = 1; hw[slot].t0 = now; hw[slot].hp_before = hw[slot].hp; hw[slot].p0 = pos;
+            hw[slot].peak = hw[slot].speed; hw[slot].cpeak = csp;
+        } else if (!hw[slot].watching) { hw[slot].sp_before = hw[slot].speed; hw[slot].cs_before = csp; }
+        if (hw[slot].watching) {
+            if (csp > hw[slot].cpeak) hw[slot].cpeak = csp;
+            if (now - hw[slot].t0 >= 2.0 || hp <= 0) {
+                float dx = pos.x - hw[slot].p0.x, dy = pos.y - hw[slot].p0.y, dz = pos.z - hw[slot].p0.z;
+                fprintf(stderr, "[TEST-FHIT] hit flyer=%08X vtol=%d ai=%d hp %d->%d of %d speed before %.1f peak %.1f m/s moved %.1f m in %.2f s comp before %.1f peak %.1f steps/s %.0f\n",
+                        e, hw[slot].vtol, hw[slot].ai, hw[slot].hp_before, hp, hw[slot].hp_max, hw[slot].sp_before, hw[slot].peak,
+                        sqrtf(dx * dx + dy * dy + dz * dz), now - hw[slot].t0, hw[slot].cs_before, hw[slot].cpeak, sps);
+                hw[slot].watching = 0;
+            }
+        }
+        hw[slot].hp = hp;
+        if (hp <= 0) hw[slot].actor = 0;
+    }
+    regs_restore(&regs);
+}
+
 void ma2_bot_player_tick(uint32_t player)
 {
+    flyer_hitwatch_campaign(player);   /* RECOMP_TEST_VTOL_HITWATCH only (A2a) */
+    if (g_rt.nbots <= 0 && player && tour_period() > 0.0) { tour_campaign(player); return; }   /* seed harvest only */
     if (g_rt.nbots <= 0 || !player) return;          /* zero footprint */
     int index = bot_index_of(player);
     if (index < 0) return;
@@ -5599,6 +5957,84 @@ void ma2_bot_player_tick(uint32_t player)
         if (w->time - logged >= 10.0) { logged = w->time; fprintf(stderr, "[TEST-KEEPALIVE] t=%.1f refills=%d\n", w->time, refills); }
     }
     if (index == 0) cam_watch_players();
+    if (index == 0 && tour_period() > 0.0) {
+        /* RECOMP_SEED_HARVEST_TOUR=<s> (see ma2_bot_test_human_pad): every <s> seconds of match time, two steps in three set the
+         * next live bot down 28 m in front of the human (outside the death blast's reach) and, in a 'Mech or BattleArmor, drop it
+         * to 1 health, so the human's fire destroys it in view; the third sets the human down at a random spot on the map to sweep
+         * the scenery. The human's own 'Mech is kept at full health. */
+        static double next, aimed_at; static int who, hops, aimed_kind; static uint32_t aimed_player, aimed_actor; static Ma2Vec3 aimed_pos;
+        const double hop = tour_period();
+        const Ma2World *w = &g_rt.world;
+        if (w->time < next - hop - 1.0) { next = 0.0; aimed_player = 0; }   /* a new match */
+        const int on = w->time > 3.0 && !InterlockedCompareExchange(&g_tour_hold, 0, 0);
+        InterlockedExchange(&g_tour_on, on);
+        if (on) InterlockedIncrement(&g_tour_ticks);
+        const Ma2PlayerView *me = NULL;
+        for (int i = 0; i < w->nplayers; i++) if (w->players[i].is_human && !w->players[i].is_bot && w->players[i].alive && w->players[i].actor) { me = &w->players[i]; break; }
+        if (me) tour_hp(me->actor, 1);
+        /* Harvest-only (nothing is shown): every 0.5 s of match time every other live bot on foot or in its own body is set
+         * down around a fresh random spot of the map (15-40 m apart, so they fight at once) at 1 health, so units are drawn
+         * under many of the map's light sets and fog, and die, eject and respawn as other kinds: death blasts, explosions,
+         * debris and pilots. The bot aimed at by the human below is left where it is. */
+        if (on && me && w->time > 4.0 && nv2a_shader_harvest_only()) {
+            static double scat; static int sweeps;
+            if (w->time < scat - 5.0) scat = 0.0;   /* a new match */
+            Ma2Vec3 c;
+            if (w->time >= scat && tour_spot(me->pos, 150.f, &c)) {
+                scat = w->time + 0.5; int moved = 0;
+                for (int i = 0; i < w->nplayers; i++) {
+                    const Ma2PlayerView *q = &w->players[i];
+                    if (!q->is_bot || !q->alive || !q->actor || q == me || q->riding || q->player == aimed_player) continue;
+                    float a = tour_rand() * 6.2831853f, r = 15.f + 25.f * tour_rand();
+                    Ma2Vec3 to = { c.x + sinf(a) * r, 0.f, c.z + cosf(a) * r };
+                    int ok = 0; float y = surface_height(to.x, to.z, &ok);
+                    if (!ok || !isfinite(y) || y < -5000.f || y > 5000.f) continue;
+                    to.y = y + 0.5f;
+                    body_teleport(q->actor, to); tour_hp(q->actor, 0); moved++;
+                }
+                if (++sweeps % 10 == 1) fprintf(stderr, "[SEED-HARVEST] t=%.1f sweep %d: %d bot(s) set down around %.0f,%.0f,%.0f\n", w->time, sweeps, moved, c.x, c.y, c.z);
+            }
+        }
+        if (aimed_player) {   /* the bot set down last: destroyed yet? (the proof that the blasts happen in view) */
+            const Ma2PlayerView *q = NULL;
+            for (int i = 0; i < w->nplayers; i++) if (w->players[i].player == aimed_player) { q = &w->players[i]; break; }
+            if (q && q->alive && q->actor == aimed_actor) aimed_pos = q->pos;
+            else {
+                float dx = me ? aimed_pos.x - me->pos.x : 0.f, dz = me ? aimed_pos.z - me->pos.z : 0.f;
+                float off = me ? fabsf(remainderf(atan2f(dx, dz) - me->yaw, 6.2831853f)) * 57.29578f : -1.f;
+                fprintf(stderr, "[SEED-HARVEST] t=%.1f tour: bot %08X (kind %d) destroyed %.1f s after it was set down, %.0f m from the human, %.0f deg off the human's heading\n",
+                        w->time, aimed_actor, aimed_kind, w->time - aimed_at, sqrtf(dx * dx + dz * dz), off);
+                aimed_player = 0;
+            }
+        }
+        if (w->time > 5.0 && w->time >= next && me) {
+            next = w->time + hop;
+            if (++hops % 3) {
+                for (int tries = 0; tries < w->nplayers; tries++) {
+                    const Ma2PlayerView *q = &w->players[who++ % w->nplayers];
+                    if (!q->is_bot || !q->alive || !q->actor || q == me || q->riding) continue;
+                    Ma2Vec3 to = { me->pos.x + sinf(me->yaw) * 55.f, 0.f, me->pos.z + cosf(me->yaw) * 55.f };
+                    int ok = 0; float y = surface_height(to.x, to.z, &ok);
+                    if (!ok || !isfinite(y)) continue;
+                    to.y = y + 0.5f;
+                    body_teleport(q->actor, to);
+                    int low = tour_hp(q->actor, 0);
+                    InterlockedExchange(&g_tour_aim, 1);
+                    aimed_player = q->player; aimed_actor = q->actor; aimed_kind = q->kind; aimed_at = w->time; aimed_pos = to;
+                    fprintf(stderr, "[SEED-HARVEST] t=%.1f tour %d: bot %08X (kind %d%s) set down in front of the human (kind %d) at %.0f,%.0f,%.0f\n",
+                            w->time, hops, q->actor, q->kind, low ? ", 1 health" : "", me->kind, to.x, to.y, to.z);
+                    break;
+                }
+            } else {
+                Ma2Vec3 to;
+                InterlockedExchange(&g_tour_aim, 0);
+                if (tour_spot(me->pos, 150.f, &to)) {
+                    body_teleport(me->actor, to);
+                    fprintf(stderr, "[SEED-HARVEST] t=%.1f tour %d: human (kind %d) set down at %.0f,%.0f,%.0f\n", w->time, hops, me->kind, to.x, to.y, to.z);
+                }
+            }
+        }
+    }
     {   /* Test hooks for the VTOL camera hijack: RECOMP_TEST_HUMAN_BOARD="t" -- from time t the human's
          * pilot is walked by its own AI into the nearest friendly free VTOL's entry zone (the harness
          * presses Q there); RECOMP_TEST_VTOL_FRAGILE="t" -- from t every bot VTOL keeps at most 5 health
@@ -5737,9 +6173,9 @@ void ma2_bot_player_tick(uint32_t player)
                 }
                 if (p->kind != MA2_KIND_VTOL && !getenv("RECOMP_TEST_HCLIMB_FOOT")) break;
                 if (t_in <= 0.0) { t_in = w->time; test_steer_off(); fprintf(stderr, "[TEST-HCLIMB] t=%.1f in the VTOL at y=%.1f\n", w->time, p->pos.y); }
-                static const struct { double at; int w, s, shift, ctrl; const char *n; } sc_brake[] = {   /* RECOMP_TEST_HCLIMB_SCRIPT=brake: full speed, then hold reverse (11-04 VTOL stick) */
+                static const struct hclimb_step { double at; int w, s, shift, ctrl; const char *n; } sc_brake[] = {   /* RECOMP_TEST_HCLIMB_SCRIPT=brake: full speed, then hold reverse (11-04 VTOL stick) */
                     { 0, 0, 0, 0, 0, "idle" }, { 3, 1, 0, 0, 0, "W" }, { 9, 0, 1, 0, 0, "S" }, { 17, 0, 0, 0, 0, "idle" }, { 19, 1, 0, 0, 0, "W" }, { 22, 0, 1, 0, 0, "S" }, { 30, 0, 0, 0, 0, "idle" }, { 1e9, 0, 0, 0, 0, "end" } };
-                static const struct { double at; int w, s, shift, ctrl; const char *n; } sc_climb[] = {
+                static const struct hclimb_step sc_climb[] = {
                     { 0, 0, 0, 0, 0, "idle" }, { 3, 1, 0, 0, 0, "W" }, { 7, 1, 0, 1, 0, "W+Shift" }, { 11, 0, 0, 0, 0, "idle" },
                     { 14, 0, 0, 1, 0, "Shift" }, { 18, 0, 0, 0, 0, "idle" }, { 21, 1, 0, 0, 1, "W+Ctrl" }, { 25, 0, 0, 0, 0, "idle" },
                     { 28, 0, 1, 1, 0, "S+Shift" }, { 32, 1, 0, 1, 0, "W+Shift" }, { 38, 0, 0, 0, 0, "idle" }, { 1e9, 0, 0, 0, 0, "end" } };
@@ -6009,21 +6445,61 @@ void ma2_bot_player_tick(uint32_t player)
                     static uint8_t last_req; static double cue_t, tap_t;
                     uint8_t req = (uint8_t)(p->qte_required & 0x7F), miss = (uint8_t)(req & ~p->qte_pressed & 0x7F);
                     if (req != last_req) { last_req = req; cue_t = w->time; }
+                    {   /* 1.2.5 (QLCI35 "fails on the last input"): every change of the human's minigame state, one line */
+                        uint32_t q = MEM32(p->actor + 0x274);
+                        static uint32_t lq; static uint8_t lr, lf, lp;
+                        if (gva_ok(q, 0xC8) && (q != lq || MEM8(q) != lr || MEM8(q + 1) != lf || MEM8(q + 0x20) != lp)) {
+                            lq = q; lr = MEM8(q); lf = MEM8(q + 1); lp = MEM8(q + 0x20);
+                            fprintf(stderr, "[TEST-QTE] t=%.3f q=%08X req=%02X flags=%02X pressed=%02X window=%.3f gap=%.3f stage=%u prog=%.3f/%.3f opp=%.3f\n",
+                                    w->time, q, lr, lf, lp, MEMF(q + 4), MEMF(q + 8), MEM32(q + 0xC), MEMF(q + 0x18), MEMF(q + 0xA8), p->qte_opp_progress);
+                        }
+                    }
                     {   /* test-only: the race is decided for the human (his bar +0x18 set to its target +0xA8, the
                          * clamped 'Mech's held at 0) so the game's own completion path runs every time */
                         uint32_t hq = MEM32(p->actor + 0x274), oa = p->clamped_to ? p->clamped_to : t->actor;
                         uint32_t tq = gva_ok(oa, 0x280) ? MEM32(oa + 0x274) : 0;
-                        if (gva_ok(tq, 0xC8)) MEMF(tq + 0x18) = 0.f;
+                        static int oppfree = -1; if (oppfree < 0) oppfree = env_on("RECOMP_TEST_HIJACK_OPPFREE");   /* 1.2.5: the opponent's bar as it plays */
+                        if (gva_ok(tq, 0xC8) && !oppfree) MEMF(tq + 0x18) = 0.f;
+                        if (oppfree && gva_ok(tq, 0xC8)) {   /* its bar and cue every change */
+                            static float lop = -1.f; static uint8_t lor, lof;
+                            if (MEMF(tq + 0x18) != lop || MEM8(tq) != lor || MEM8(tq + 1) != lof) {
+                                lop = MEMF(tq + 0x18); lor = MEM8(tq); lof = MEM8(tq + 1);
+                                fprintf(stderr, "[TEST-QTE] t=%.3f opp q=%08X req=%02X flags=%02X window=%.3f bar=%.3f/%.3f dt=%.4f\n",
+                                        w->time, tq, lor, lof, MEMF(tq + 4), lop, MEMF(tq + 0xA8), w->dt);
+                            }
+                        }
                         static double q0; static uint32_t q0_hq;   /* like a player: the bar fills after ~3 s of the round */
                         if (hq != q0_hq) { q0_hq = hq; q0 = w->time; }
-                        if (gva_ok(hq, 0xC8) && MEMF(hq + 0xA8) > 0.f && w->time - q0 >= 3.0) MEMF(hq + 0x18) = MEMF(hq + 0xA8);
+                        static int nofill = -1; if (nofill < 0) nofill = env_on("RECOMP_TEST_HIJACK_NOFILL");   /* 1.2.5: the round as it plays */
+                        if (!nofill && gva_ok(hq, 0xC8) && MEMF(hq + 0xA8) > 0.f && w->time - q0 >= 3.0) MEMF(hq + 0x18) = MEMF(hq + 0xA8);
                     }
-                    if (miss && w->time - cue_t >= 0.12 && w->time - tap_t >= 0.1) {
-                        static const struct { uint8_t bit; int act, def; } km[] = {
-                            { 4, PC_A, VK_SPACE }, { 1, PC_X, 'R' }, { 2, PC_Y, 'Q' }, { 0x40, PC_B, 'F' },
-                            { 0x10, PC_LEFT_TRIGGER, 'C' }, { 0x20, PC_RIGHT_TRIGGER, 'V' } };
-                        for (int k = 0; k < 6; k++) if (miss & km[k].bit) { test_tap(pc_binding_get((enum PcBinding)km[k].act, km[k].def)); tap_t = w->time; break; }
+                    static const struct { uint8_t bit; int act, def; } km[] = {
+                        { 4, PC_A, VK_SPACE }, { 1, PC_X, 'R' }, { 2, PC_Y, 'Q' }, { 0x40, PC_B, 'F' },
+                        { 0x10, PC_LEFT_TRIGGER, 'C' }, { 0x20, PC_RIGHT_TRIGGER, 'V' } };
+                    /* RECOMP_TEST_HIJACK_WRONG=1 (1.2.2 QTE error-state proof): each new cue is first answered with
+                     * a wrong button (one the cue does not ask for), then, 0.8 s later, with the right one. */
+                    static int wrong = -1; static uint8_t wrong_req; static double wrong_t = -1e9;
+                    if (wrong < 0) { const char *v = getenv("RECOMP_TEST_HIJACK_WRONG"); wrong = v && v[0] == '1'; }
+                    if (wrong && req && wrong_req != req && w->time - cue_t >= 0.12) {
+                        wrong_req = req;
+                        for (int k = 0; k < 4; k++) if (!(req & km[k].bit)) {
+                            test_tap(pc_binding_get((enum PcBinding)km[k].act, km[k].def)); wrong_t = tap_t = w->time;
+                            fprintf(stderr, "[TEST-HIJACK] t=%.1f wrong button %02X for cue %02X\n", w->time, km[k].bit, req); break;
+                        }
                     }
+                    /* RECOMP_TEST_HIJACK_PROMPT=1 (1.2.5, QLCI35): a trigger cue is answered with the key its prompt shows
+                     * (alt fire / fire, pc_gui_bridge qte_sprite), not the trigger binding, and each cue only after
+                     * RECOMP_TEST_HIJACK_DELAY s (default 0.12), as a player reading the prompt would. */
+                    static int prompt = -1; static double delay = 0.12;
+                    if (prompt < 0) { const char *dv = getenv("RECOMP_TEST_HIJACK_DELAY"); prompt = env_on("RECOMP_TEST_HIJACK_PROMPT"); if (dv) delay = atof(dv); }
+                    if (miss && w->time - cue_t >= delay && w->time - tap_t >= 0.1 && w->time - wrong_t >= 0.8)
+                        for (int k = 0; k < 6; k++) if (miss & km[k].bit) {
+                            int vk = pc_binding_get((enum PcBinding)km[k].act, km[k].def);
+                            if (prompt && km[k].bit == 0x10) vk = pc_binding_get(PC_MOUSE_ALT_FIRE, VK_RBUTTON);
+                            if (prompt && km[k].bit == 0x20) vk = pc_binding_get(PC_MOUSE_FIRE, VK_LBUTTON);
+                            fprintf(stderr, "[TEST-QTE] t=%.3f tap %02X with key %d for cue %02X\n", w->time, km[k].bit, vk, req);
+                            test_tap(vk); tap_t = w->time; break;
+                        }
                 }
                 if (w->time - hlog > 1.0) { hlog = w->time; fprintf(stderr, "[TEST-HIJACK] t=%.1f step %d 'Mech %08X %.1f m qte=%d prog=%.2f opp=%.2f\n", w->time, st, t->actor, d, p->qte_active, p->qte_progress, p->qte_opp_progress); }
                 break;
@@ -6034,6 +6510,45 @@ void ma2_bot_player_tick(uint32_t player)
                 if (!p->is_bot || p->kind != MA2_KIND_VTOL || !gva_ok(p->actor, 0x190)) continue;
                 if ((int)MEM32(p->actor + 0x184) > 5) MEM32(p->actor + 0x184) = 5;
             }
+        /* RECOMP_TEST_VTOL_HITWATCH=1 (1.2.5, report QLCI35 "VTOLs speed away when shot"; env-only, default off): for
+         * every VTOL a player flies, each health drop starts a 2 s watch that prints [TEST-VHIT] with the speed just
+         * before the hit and the peak and end speeds after it, so runs at different FrameLimits can be compared. */
+        static int hitwatch = -1;
+        if (hitwatch < 0) hitwatch = env_on("RECOMP_TEST_VTOL_HITWATCH");
+        if (index == 0 && hitwatch) {
+            static struct { uint32_t actor; float hp, sp_before, peak, hp_before, cpeak, cbefore; Ma2Vec3 p0; double t0; int watching; } hw[16];
+            for (int i = 0; i < w->nplayers; i++) {
+                const Ma2PlayerView *p = &w->players[i];
+                int slot = -1;
+                if (p->kind != MA2_KIND_VTOL || !p->actor || !p->alive) continue;
+                for (int k = 0; k < 16; k++) if (hw[k].actor == p->actor) slot = k;
+                if (slot < 0) for (int k = 0; k < 16 && slot < 0; k++) if (!hw[k].actor) { slot = k; hw[k].actor = p->actor; hw[k].hp = p->hp; hw[k].watching = 0; }
+                if (slot < 0) continue;
+                {
+                    float sp = sqrtf(p->vel.x * p->vel.x + p->vel.y * p->vel.y + p->vel.z * p->vel.z), csp = -1.f;
+                    {   /* the flight component's own velocity (actor+0x8C, +0x50) */
+                        uint32_t comp = MEM32(p->actor + 0x8C);
+                        if (gva_ok(comp, 0x60)) csp = sqrtf(MEMF(comp + 0x50) * MEMF(comp + 0x50) + MEMF(comp + 0x54) * MEMF(comp + 0x54) + MEMF(comp + 0x58) * MEMF(comp + 0x58));
+                    }
+                    if (p->hp < hw[slot].hp - 0.5f && !hw[slot].watching) {
+                        hw[slot].watching = 1; hw[slot].t0 = w->time; hw[slot].hp_before = hw[slot].hp; hw[slot].peak = sp;
+                        hw[slot].cpeak = csp; hw[slot].p0 = p->pos;
+                    }
+                    if (hw[slot].watching) {
+                        if (sp > hw[slot].peak) hw[slot].peak = sp;
+                        if (csp > hw[slot].cpeak) hw[slot].cpeak = csp;
+                        if (w->time - hw[slot].t0 >= 2.0) {
+                            float dx = p->pos.x - hw[slot].p0.x, dy = p->pos.y - hw[slot].p0.y, dz = p->pos.z - hw[slot].p0.z;
+                            fprintf(stderr, "[TEST-VHIT] t=%.1f vtol=%08X bot=%d hp %.0f->%.0f of %.0f speed before %.1f peak %.1f after2s %.1f m/s moved %.1f m in %.2f s comp before %.1f peak %.1f dt=%.4f\n",
+                                    hw[slot].t0, p->actor, p->is_bot, hw[slot].hp_before, p->hp, p->hp_max, hw[slot].sp_before, hw[slot].peak, sp,
+                                    sqrtf(dx * dx + dy * dy + dz * dz), (float)(w->time - hw[slot].t0), hw[slot].cbefore, hw[slot].cpeak, w->dt);
+                            hw[slot].watching = 0;
+                        }
+                    } else { hw[slot].sp_before = sp; hw[slot].cbefore = csp; }
+                    hw[slot].hp = p->hp;
+                }
+            }
+        }
         /* RECOMP_TEST_VTOL_HURT="first:period:frac" (W6 push, env-only test hook, default off): from `first` s, and then
          * every `period` s per bot VTOL, its health is set to frac of its maximum (actor+0x184) -- it goes for the helipad
          * (heal_at is 0.20-0.45), so the pad run can be timed ([C7] vtpad) without waiting for a fight to wound it. */

@@ -1,0 +1,7 @@
+{
+  "about": "installer: relay answers (self-update check, report send, replies, answer) and the reply store file",
+  "kind": "python",
+  "src": "inst_update.py",
+  "max_seed_bytes": 65536,
+  "seed_globs": ["*.json"]
+}

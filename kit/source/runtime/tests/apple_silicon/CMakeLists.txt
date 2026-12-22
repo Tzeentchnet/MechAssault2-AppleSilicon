@@ -152,6 +152,11 @@ target_link_libraries(framebuffer_host_test PRIVATE xboxrecomp SDL2::SDL2)
 add_test(NAME framebuffer_host COMMAND framebuffer_host_test)
 set_tests_properties(framebuffer_host PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 
+add_executable(host_primitives_test host_primitives_test.c generated_stubs.c)
+target_link_libraries(host_primitives_test PRIVATE xboxrecomp)
+add_test(NAME host_primitives COMMAND host_primitives_test)
+set_tests_properties(host_primitives PROPERTIES TIMEOUT 60)
+
 add_executable(privacy_width_test privacy_width_test.c generated_stubs.c)
 target_link_libraries(privacy_width_test PRIVATE xboxrecomp)
 add_test(NAME privacy_width COMMAND privacy_width_test)

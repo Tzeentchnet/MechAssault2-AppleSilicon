@@ -259,7 +259,7 @@ static struct {
     ID3D11Buffer *scratch_constants;
     ID3D11InputLayout *layout;
     ID3D11Buffer *vertices, *indices, *constants, *vertex_constants, *fetch_constants;
-    struct { Nv2aVshProgram key; ID3D11VertexShader *shader; ID3D11InputLayout *layout; ID3D11GeometryShader *verify_shader; uint64_t hash,used; uint8_t formats[16]; uint32_t inputs,verified; int pulling; Nv2aShaderKey disk; LONG epoch; } programs[GPU_PROGRAMS];
+    struct { Nv2aVshProgram key; ID3D11VertexShader *shader; ID3D11InputLayout *layout; ID3D11GeometryShader *verify_shader; uint64_t hash,used; uint8_t formats[16]; uint32_t inputs,verified; int pulling; Nv2aShaderKey disk; LONG epoch; Nv2aShaderJob *upgrade; } programs[GPU_PROGRAMS];
     uint16_t program_index[GPU_PROGRAM_INDEX];
     unsigned program_count, last_program_slot;
     int last_program_valid;
@@ -386,6 +386,9 @@ static void release_render_device(void)
     s.previous_filter=-1;
 }
 
+#ifndef PRESENT_PACING_DEFAULT
+#define PRESENT_PACING_DEFAULT 0
+#endif
 static void close_frame_pacer(void)
 {
     nv2a_frame_pacer_close(&s.frame_pacer);
@@ -415,6 +418,19 @@ static int gpu_option(const char *name, int fallback)
 {
     const char *v=getenv(name);
     return v && *v?atoi(v):fallback;
+}
+/* The far (right or bottom) edge of a clip in host pixels. Edges round up so a clip covers every
+ * pixel it touches -- except an edge at the middle of the target, the seam between two split-screen
+ * views: there the near edge of the other view rounds down, so rounding up too made the two views
+ * overlap by one pixel whenever the host size is odd (BUG-015: 1707 px wide at 16:9, 853.5 -> 854 vs
+ * 853). The seam rounds down on both sides. RECOMP_SCISSOR_EXACT_EDGE=0: always round up (1.1.7). */
+static LONG clip_far_edge(uint32_t edge,uint32_t dim,uint32_t pixels)
+{
+    static int exact=-1;
+    if(exact<0)exact=gpu_option("RECOMP_SCISSOR_EXACT_EDGE",1);
+    if(!dim)return 0;
+    if(exact && edge*2==dim)return (LONG)((uint64_t)edge*pixels/dim);
+    return (LONG)(((uint64_t)edge*pixels+dim-1)/dim);
 }
 
 /* A colour surface whose SET_SURFACE_FORMAT type (bits 8-11) is 2 is written
@@ -475,6 +491,39 @@ static void index_pixel(unsigned slot)
  * texture bindings and bump matrices remain constants, so animation and
  * lighting changes do not create a shader for every draw. */
 static int gpu_failure(const char *,HRESULT);
+/* [SHADER-PLAY] (1.2.5, issue #5): each first use of a vertex or pixel program in this run, by where its shader came
+ * from, and the render-thread time the first use took. 0 pre-created while the level loaded, 1 built and created by
+ * the background compiler, 2 built in the background but created here (a load on the play path), 3 read from the
+ * shader cache or seed and created here (a load on the play path), 4 not ready yet (counted per draw that waited: the
+ * draw goes through the CPU vertex path or the generic pixel program). One line per 20 s window that had any, so every
+ * log shows whether shaders were loaded on the play path. */
+#define SP_VIA 5
+static struct {unsigned n[2][SP_VIA];double ms[2][SP_VIA],worst;LONGLONG last;} s_sp;
+static void shader_play_note(int pixel,int via,LARGE_INTEGER t0)
+{
+    LARGE_INTEGER t1,f;QueryPerformanceCounter(&t1);QueryPerformanceFrequency(&f);
+    double ms=(double)(t1.QuadPart-t0.QuadPart)*1000.0/(double)f.QuadPart;
+    s_sp.n[pixel][via]++;s_sp.ms[pixel][via]+=ms;
+    if(ms>s_sp.worst)s_sp.worst=ms;
+}
+static void shader_play_report(void)
+{
+    LARGE_INTEGER now,f;QueryPerformanceCounter(&now);QueryPerformanceFrequency(&f);
+    if(!s_sp.last){s_sp.last=now.QuadPart;return;}
+    if(now.QuadPart-s_sp.last<f.QuadPart*20)return;
+    s_sp.last=now.QuadPart;
+    unsigned total=0;double ms=0;
+    for(int p=0;p<2;p++)for(int v=0;v<SP_VIA;v++){total+=s_sp.n[p][v];ms+=s_sp.ms[p][v];}
+    if(total)
+        fprintf(stderr,"[SHADER-PLAY] first uses in 20 s: vertex %u/%u/%u/%u/%u pixel %u/%u/%u/%u/%u (pre-created/made in the"
+            " background/created here/read and created here/draws waiting); loads on the render thread %u (%.1f ms), render"
+            " thread %.1f ms in all, worst %.2f ms\n",
+            s_sp.n[0][0],s_sp.n[0][1],s_sp.n[0][2],s_sp.n[0][3],s_sp.n[0][4],
+            s_sp.n[1][0],s_sp.n[1][1],s_sp.n[1][2],s_sp.n[1][3],s_sp.n[1][4],
+            s_sp.n[0][2]+s_sp.n[0][3]+s_sp.n[1][2]+s_sp.n[1][3],
+            s_sp.ms[0][2]+s_sp.ms[0][3]+s_sp.ms[1][2]+s_sp.ms[1][3],ms,s_sp.worst);
+    memset(s_sp.n,0,sizeof s_sp.n);memset(s_sp.ms,0,sizeof s_sp.ms);s_sp.worst=0;
+}
 static ID3D11PixelShader *pixel_program(const Nv2aGpuState *g)
 {
     static int specialize=-1;
@@ -517,11 +566,14 @@ static ID3D11PixelShader *pixel_program(const Nv2aGpuState *g)
         bucket=(bucket+1)&(GPU_PROGRAM_INDEX-1);
     }
     double miss_start=nv2a_gpu_cpu_begin();
+    LARGE_INTEGER sp_t0;QueryPerformanceCounter(&sp_t0);int sp_via=1;
     Nv2aShaderJob *job=nv2a_shader_find(hash,1);
     ID3DBlob *code=NULL,*errors=NULL;ID3D11PixelShader *shader=NULL;Nv2aShaderKey disk={0};
     HRESULT hr=job?nv2a_shader_poll(job,&code,&errors):S_OK;
     if(job)nv2a_shader_job_key(job,&disk);
-    if(hr==NV2A_SHADER_PENDING) {nv2a_gpu_cpu_count(NV2A_CPU_PIXEL_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PIXEL_MISS,miss_start,0);return fallback;}
+    if(hr==NV2A_SHADER_PENDING) {shader_play_note(1,4,sp_t0);nv2a_gpu_cpu_count(NV2A_CPU_PIXEL_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PIXEL_MISS,miss_start,0);return fallback;}
+    /* 1.2.5: the background compiler created the object too (nv2a_shader_job_object); else it is created here (2) */
+    if(job && SUCCEEDED(hr) && code)sp_via=(shader=(ID3D11PixelShader *)nv2a_shader_job_object(job,s.device,NULL))?1:2;
     if(!job) {
     char prefix[4096];
     int n=snprintf(prefix,sizeof(prefix),
@@ -541,10 +593,11 @@ static ID3D11PixelShader *pixel_program(const Nv2aGpuState *g)
     memcpy(source,prefix,n);memcpy(source+n,nv2a_gpu_shader_source,sizeof(nv2a_gpu_shader_source));
     nv2a_shader_key(source,length,entry,"ps_5_0",&disk);
     shader=nv2a_shader_take_pixel(&disk);   /* created during loading (shader preloading) */
+    sp_via=shader?0:3;
     if(!shader)hr=nv2a_shader_compile(source,length,entry,"ps_5_0",hash,1,&code,&errors);
     free(source);
     }
-    if(hr==NV2A_SHADER_PENDING) {nv2a_gpu_cpu_count(NV2A_CPU_PIXEL_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PIXEL_MISS,miss_start,0);return fallback;}
+    if(hr==NV2A_SHADER_PENDING) {shader_play_note(1,4,sp_t0);nv2a_gpu_cpu_count(NV2A_CPU_PIXEL_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PIXEL_MISS,miss_start,0);return fallback;}
     if(SUCCEEDED(hr) && !shader) {
         double create_start=nv2a_gpu_cpu_begin();
         hr=ID3D11Device_CreatePixelShader(s.device,ID3D10Blob_GetBufferPointer(code),
@@ -579,6 +632,7 @@ static ID3D11PixelShader *pixel_program(const Nv2aGpuState *g)
     s.pixels[slot].hash=hash;s.pixels[slot].used=++s.serial;index_pixel(slot);
     s.pixels[slot].disk=disk;s.pixels[slot].epoch=nv2a_shader_level_epoch;
     nv2a_shader_resident(&disk,1);nv2a_shader_note_level(&disk);
+    shader_play_note(1,sp_via,sp_t0);
     fprintf(stderr,"[GPU-D3D11] loaded pixel program %u (textures %05X, combiners %u)\n",
         slot+1,key.words[2],key.words[1]&255);
     nv2a_gpu_cpu_end(NV2A_CPU_PIXEL_MISS,miss_start,0);
@@ -1461,7 +1515,7 @@ static int tex_row_decode(void)
     if(mode<0) {
         int v=pc_switch("RECOMP_TEX_ROW_DECODE","Render","TexRowDecode",1);
         mode=v<0?0:v>2?2:v;
-        fprintf(stderr,"[TEX-ROW] mode=%d (0 per-texel, 1 row, 2 row+verify)\n",mode);
+        fprintf(stderr,"[TEX-ROW] mode=%d (0 per-texel, 1 row, 2 row+verify)\n",mode);
     }
     return mode;
 }
@@ -1474,7 +1528,7 @@ static void tex_row_verify(Nv2aGpuTexel decode,const Nv2aGpuTexture *level,uint3
         uint32_t color=0xFFFFFFFF;
         decode(level,0,x,y,slice,&color);
         if(color!=row[x]) {
-            if(!bad && tex_row_mismatch<16)fprintf(stderr,"[TEX-ROW] MISMATCH fmt=%02X %ux%u y=%u x=%u row=%08X texel=%08X\n",
+            if(!bad && tex_row_mismatch<16)fprintf(stderr,"[TEX-ROW] MISMATCH fmt=%02X %ux%u y=%u x=%u row=%08X texel=%08X\n",
                 level->color,level->width,level->height,y,x,row[x],color);
             bad++;
         }
@@ -1482,7 +1536,7 @@ static void tex_row_verify(Nv2aGpuTexel decode,const Nv2aGpuTexture *level,uint3
     InterlockedExchangeAdd(&tex_row_checked,(LONG)w);
     if(bad)InterlockedExchangeAdd(&tex_row_mismatch,(LONG)bad);
     DWORD now=GetTickCount();
-    if(now-last>=30000){last=now;fprintf(stderr,"[TEX-ROW] verified=%ld mismatches=%ld\n",tex_row_checked,tex_row_mismatch);}
+    if(now-last>=30000){last=now;fprintf(stderr,"[TEX-ROW] verified=%ld mismatches=%ld\n",tex_row_checked,tex_row_mismatch);}
 }
 /* T2-4 E3: [Render] DrawFast / RECOMP_DRAW_FAST, a bit mask of exact per-draw shortcuts (bit 0 =
  * vertex constants compared in place). 0 = today's path. RECOMP_DRAW_FAST_VERIFY=N recomputes
@@ -1932,7 +1986,7 @@ static int draw_batch(const Nv2aGpuState *g,const void *vertices,uint32_t stride
     }
     D3D11_VIEWPORT vp={0,0,(float)target->pixel_width,(float)target->pixel_height,0,1};
     D3D11_RECT scissor={(LONG)((uint64_t)g->clip_x*target->pixel_width/target->width),(LONG)((uint64_t)g->clip_y*target->pixel_height/target->height),
-        (LONG)(((uint64_t)(g->clip_x+g->clip_w)*target->pixel_width+target->width-1)/target->width),(LONG)(((uint64_t)(g->clip_y+g->clip_h)*target->pixel_height+target->height-1)/target->height)};
+        clip_far_edge(g->clip_x+g->clip_w,target->width,target->pixel_width),clip_far_edge(g->clip_y+g->clip_h,target->height,target->pixel_height)};
     if(!s.pipeline_valid || memcmp(&s.bound_viewport,&vp,sizeof(vp))) {
         ID3D11DeviceContext_RSSetViewports(s.context,1,&vp);s.bound_viewport=vp;
     }
@@ -2323,6 +2377,41 @@ unbounded:
     memset(s.feedback_bounds,0,sizeof(s.feedback_bounds));
 }
 
+/* 1.2.2 shader tier (nv2a_shader_cache.c): a vertex program first built without optimisation is replaced by its
+ * optimised build once that is ready, on the next draw that uses it. Any failure keeps the quick build (it is correct,
+ * only slower on the GPU). 1 = the slot now holds the optimised shader. */
+static int program_upgrade(unsigned slot)
+{
+    ID3DBlob *code=NULL;
+    Nv2aShaderJob *job=s.programs[slot].upgrade;
+    int state=nv2a_shader_upgrade(job,&code);
+    if(!state)return 0;
+    s.programs[slot].upgrade=NULL;
+    if(state<0 || !code)return 0;
+    double start=nv2a_gpu_cpu_begin();
+    ID3D11VertexShader *shader=NULL;ID3D11InputLayout *layout=NULL;HRESULT hr=S_OK;
+    /* 1.2.5 (issue #5): the background compiler created the optimised object when it finished the build */
+    shader=(ID3D11VertexShader *)nv2a_shader_job_object(job,s.device,&layout);
+    if(shader && !s.programs[slot].layout!=!layout){RELEASE(shader);RELEASE(layout);}
+    if(!shader)hr=ID3D11Device_CreateVertexShader(s.device,ID3D10Blob_GetBufferPointer(code),ID3D10Blob_GetBufferSize(code),NULL,&shader);
+    if(SUCCEEDED(hr) && s.programs[slot].layout && !layout) {
+        D3D11_INPUT_ELEMENT_DESC elements[16]={0};
+        for(UINT i=0;i<16;i++) {
+            elements[i].SemanticName="ATTR";elements[i].SemanticIndex=i;
+            elements[i].Format=DXGI_FORMAT_R32G32B32A32_FLOAT;elements[i].AlignedByteOffset=i*16;
+        }
+        hr=ID3D11Device_CreateInputLayout(s.device,elements,16,ID3D10Blob_GetBufferPointer(code),ID3D10Blob_GetBufferSize(code),&layout);
+    }
+    nv2a_gpu_cpu_end(NV2A_CPU_SHADER_RESOURCE,start,0);
+    RELEASE(code);
+    if(FAILED(hr)){RELEASE(shader);RELEASE(layout);return 0;}
+    RELEASE(s.programs[slot].shader);s.programs[slot].shader=shader;
+    if(layout){RELEASE(s.programs[slot].layout);s.programs[slot].layout=layout;}
+    static LONG swapped;LONG n=InterlockedIncrement(&swapped);
+    if(n<=4 || (n&63)==0)fprintf(stderr,"[GPU-D3D11] vertex program %u: optimised build in use (%ld so far)\n",slot+1,n);
+    return 1;
+}
+
 static int program_draw(const Nv2aGpuState *g,const Nv2aGpuRawVertex *vertices,uint32_t vertex_count,
                           const uint32_t *indices,uint32_t count,uint32_t primitive,Nv2aGpuTexel decode,
                           const Nv2aVshProgram *program,const float constants[NV2A_VSH_CONSTANTS][4],
@@ -2373,11 +2462,25 @@ static int program_draw(const Nv2aGpuState *g,const Nv2aGpuRawVertex *vertices,u
     }
     if(!shader) {
         double miss_start=nv2a_gpu_cpu_begin();
+        LARGE_INTEGER sp_t0;QueryPerformanceCounter(&sp_t0);int sp_via=1;
         Nv2aShaderJob *job=nv2a_shader_find(hash,pulling?3:2);
         ID3DBlob *code=NULL,*errors=NULL;ID3D11InputLayout *layout=NULL;Nv2aShaderKey disk={0};
         HRESULT hr=job?nv2a_shader_poll(job,&code,&errors):S_OK;
         if(job)nv2a_shader_job_key(job,&disk);
-        if(hr==NV2A_SHADER_PENDING){s.program_pending=1;frame_programs_pending++;nv2a_gpu_cpu_count(NV2A_CPU_PROGRAM_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 0;}
+        if(hr==NV2A_SHADER_PENDING) {
+            /* harvest only (nv2a_shader_cache.c): ask for the draw's pixel program too, then skip the draw */
+            if(nv2a_shader_harvest_only()){(void)pixel_program(g);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 1;}
+            shader_play_note(0,4,sp_t0);
+            s.program_pending=1;frame_programs_pending++;nv2a_gpu_cpu_count(NV2A_CPU_PROGRAM_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 0;
+        }
+        /* 1.2.5: the background compiler created the object (and the layout of an expanded-attribute program) too */
+        if(job && SUCCEEDED(hr) && code) {
+            ID3D11InputLayout *made=NULL;
+            shader=(ID3D11VertexShader *)nv2a_shader_job_object(job,s.device,&made);
+            if(shader && !pulling!=!!made){RELEASE(shader);RELEASE(made);}
+            if(shader)layout=made;
+            sp_via=shader?1:2;
+        }
         if(!job) {
         char *body=nv2a_gpu_vsh_source(program);
         if(!body){nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 0;}
@@ -2399,11 +2502,17 @@ static int program_draw(const Nv2aGpuState *g,const Nv2aGpuRawVertex *vertices,u
         /* Created during loading (shader preloading); its layout must match the attribute mode. */
         if(!gpu_option("RECOMP_VSH_VERIFY",0))shader=nv2a_shader_take_vertex(&disk,&layout);
         if(shader && !pulling!=!!layout){RELEASE(shader);RELEASE(layout);}
+        sp_via=shader?0:3;
         if(!shader)hr=nv2a_shader_compile(source,length-1,pulling?"pull_vertex_main":"program_vertex_main",
                               "vs_5_0",hash,pulling?3:2,&code,&errors);
         free(source);
         }
-        if(hr==NV2A_SHADER_PENDING){s.program_pending=1;frame_programs_pending++;nv2a_gpu_cpu_count(NV2A_CPU_PROGRAM_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 0;}
+        if(hr==NV2A_SHADER_PENDING) {
+            /* harvest only (nv2a_shader_cache.c): ask for the draw's pixel program too, then skip the draw */
+            if(nv2a_shader_harvest_only()){(void)pixel_program(g);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 1;}
+            shader_play_note(0,4,sp_t0);
+            s.program_pending=1;frame_programs_pending++;nv2a_gpu_cpu_count(NV2A_CPU_PROGRAM_PENDING,1);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return 0;
+        }
         if(FAILED(hr)) {
             if(errors)fprintf(stderr,"[GPU-D3D11] %s\n",(char *)ID3D10Blob_GetBufferPointer(errors));
             RELEASE(errors);nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);return gpu_failure("guest vertex program compile",hr);
@@ -2456,9 +2565,12 @@ static int program_draw(const Nv2aGpuState *g,const Nv2aGpuRawVertex *vertices,u
         s.programs[slot].inputs=inputs;s.programs[slot].pulling=pulling;memcpy(s.programs[slot].formats,formats,sizeof(formats));
         s.programs[slot].hash=hash;s.programs[slot].used=++s.serial;index_program(slot);
         s.programs[slot].disk=disk;s.programs[slot].epoch=0;nv2a_shader_resident(&disk,1);
+        s.programs[slot].upgrade=nv2a_shader_provisional(job)?job:NULL;   /* 1.2.2 shader tier: quick build for now */
         nv2a_gpu_cpu_end(NV2A_CPU_PROGRAM_MISS,miss_start,0);
+        shader_play_note(0,sp_via,sp_t0);
         fprintf(stderr,"[GPU-D3D11] loaded vertex program %u (%u instructions, %s)\n",slot+1,program->count,pulling?"native buffers":"expanded attributes");
     }
+    if(s.programs[program_slot].upgrade && program_upgrade(program_slot))shader=s.programs[program_slot].shader;
     s.programs[program_slot].used=++s.serial;
     if(s.programs[program_slot].epoch!=nv2a_shader_level_epoch) {
         s.programs[program_slot].epoch=nv2a_shader_level_epoch;nv2a_shader_note_level(&s.programs[program_slot].disk);
@@ -2574,7 +2686,7 @@ int nv2a_gpu_clear(const Nv2aGpuState *g,uint32_t mask,uint32_t color,float dept
         if(target->format==0xA){rgba[0]=0;rgba[3]=1;}
         if(s.context1) {
             D3D11_RECT r={(LONG)((uint64_t)g->clip_x*target->pixel_width/target->width),(LONG)((uint64_t)g->clip_y*target->pixel_height/target->height),
-                (LONG)(((uint64_t)(g->clip_x+g->clip_w)*target->pixel_width+target->width-1)/target->width),(LONG)(((uint64_t)(g->clip_y+g->clip_h)*target->pixel_height+target->height-1)/target->height)};
+                clip_far_edge(g->clip_x+g->clip_w,target->width,target->pixel_width),clip_far_edge(g->clip_y+g->clip_h,target->height,target->pixel_height)};
             ID3D11DeviceContext1_ClearView(s.context1,(ID3D11View *)target->rtv,rgba,&r,1);
         } else ID3D11DeviceContext_ClearRenderTargetView(s.context,target->rtv,rgba);
         target->dirty=1;
@@ -2590,6 +2702,71 @@ int nv2a_gpu_clear(const Nv2aGpuState *g,uint32_t mask,uint32_t color,float dept
         }
     }
     return 1;
+}
+
+/* Which GPU drives the screen the window is on. When that is not the GPU
+ * that renders (a monitor in the motherboard's port while a graphics card
+ * renders), every frame is copied between the GPUs before scan-out; that can
+ * stutter at any frame cap or VSync setting while the frame times stay short.
+ * Log only: the adapter list with screen counts, the screen's refresh rate,
+ * and a note when the screen hangs off another GPU. */
+static DWORD g_screen_hz;   /* the window's screen refresh (Hz), for [PACING] */
+static void present_note_screen_adapter(HWND window)
+{
+    IDXGIDevice *device=NULL;
+    IDXGIAdapter *render=NULL;
+    IDXGIFactory1 *factory=NULL;
+    IDXGIAdapter1 *a=NULL;
+    DXGI_ADAPTER_DESC render_desc={0};
+    WCHAR screen_gpu[128]={0},screen_name[32]={0};
+    char list[640];
+    int o=0,found=-1,found_renders=0;
+    HMONITOR monitor=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST);
+    if(FAILED(ID3D11Device_QueryInterface(s.device,&IID_IDXGIDevice,(void **)&device)))return;
+    if(FAILED(IDXGIDevice_GetAdapter(device,&render)) || FAILED(IDXGIAdapter_GetDesc(render,&render_desc)) ||
+       FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1,(void **)&factory))) {
+        RELEASE(render);RELEASE(device);return;
+    }
+    list[0]=0;
+    for(UINT i=0;i<8 && IDXGIFactory1_EnumAdapters1(factory,i,&a)!=DXGI_ERROR_NOT_FOUND;i++) {
+        DXGI_ADAPTER_DESC1 d={0};
+        UINT screens=0;
+        if(SUCCEEDED(IDXGIAdapter1_GetDesc1(a,&d)) && !(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            const int renders=d.AdapterLuid.LowPart==render_desc.AdapterLuid.LowPart &&
+                              d.AdapterLuid.HighPart==render_desc.AdapterLuid.HighPart;
+            IDXGIOutput *output=NULL;
+            for(UINT j=0;j<16 && IDXGIAdapter1_EnumOutputs(a,j,&output)!=DXGI_ERROR_NOT_FOUND;j++) {
+                DXGI_OUTPUT_DESC od={0};
+                screens++;
+                if(found<0 && SUCCEEDED(IDXGIOutput_GetDesc(output,&od)) && od.Monitor==monitor) {
+                    found=(int)i;found_renders=renders;
+                    wcsncpy(screen_gpu,d.Description,127);
+                    wcsncpy(screen_name,od.DeviceName,31);
+                }
+                RELEASE(output);
+            }
+            if(o<(int)sizeof(list)-160)
+                o+=snprintf(list+o,sizeof(list)-(size_t)o,"%s%u %ls (%u screen%s%s)",o?" | ":"",i,
+                    d.Description,screens,screens==1?"":"s",renders?", renders":"");
+        }
+        RELEASE(a);
+    }
+    RELEASE(factory);RELEASE(render);RELEASE(device);
+    fprintf(stderr,"[GPU-D3D11] adapters: %s\n",list);
+    if(found<0) {
+        fprintf(stderr,"[GPU-D3D11] screen: no adapter lists the window's screen\n");
+        return;
+    }
+    DEVMODEW mode={0};
+    mode.dmSize=sizeof(mode);
+    const DWORD hz=EnumDisplaySettingsW(screen_name,ENUM_CURRENT_SETTINGS,&mode)?mode.dmDisplayFrequency:0;
+    g_screen_hz=hz;
+    fprintf(stderr,"[GPU-D3D11] screen: %ls %lux%lu %lu Hz on adapter %d %ls%s\n",screen_name,
+        (unsigned long)mode.dmPelsWidth,(unsigned long)mode.dmPelsHeight,(unsigned long)hz,found,screen_gpu,
+        found_renders?" (the rendering GPU)":"");
+    if(!found_renders)
+        fprintf(stderr,"[GPU-D3D11] note: the screen is connected to %ls but %ls renders: each frame is copied "
+            "between the GPUs, which can stutter at any frame cap\n",screen_gpu,render_desc.Description);
 }
 
 /* Keep the completed image on the GPU. DXGI's flip model handles composition,
@@ -2661,6 +2838,7 @@ static int present_init(HWND window)
     if(FAILED(hr))goto failure;
     s.window=window;
     fprintf(stderr,"[GPU-D3D11] Native flip presentation: vsync=%d, tearing=%d\n",s.vsync,tearing);
+    present_note_screen_adapter(window);
     return 1;
 failure:
     RELEASE(factory5);RELEASE(factory);RELEASE(vs);RELEASE(ps);RELEASE(errors);
@@ -2799,6 +2977,206 @@ static void overlay_probe(GpuTarget *target)
     frame[k]=nv2a_overlay_guest_frame();used[k]=1;head++;
 }
 
+static LARGE_INTEGER s_pace_frame_start;   /* [PACING] work: end of the last limiter wait or Present */
+/* The FrameLimit pacer: wait for the next point of an ideal cadence (period = 1/FrameLimit).
+ * Keep the ideal cadence instead of accumulating each sleep's overshoot. With VSync, leave a
+ * small scheduling margin so the next Present can reach its refresh rather than missing it. */
+static int present_pacing_mode(void);
+static void pace_display_ready(LONGLONG now,LONGLONG frequency);
+static LONGLONG pace_display_period(LONGLONG frequency,LONGLONG period,LONGLONG *deadline);
+static void frame_pace(void)
+{
+    static LARGE_INTEGER frequency;
+    static int high_res_pacing=-1;
+    int limit=pc_setting_get(PC_FRAME_LIMIT,0);
+    LARGE_INTEGER now;
+    if(!frequency.QuadPart)QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    if(present_pacing_mode()>=3)pace_display_ready(now.QuadPart,frequency.QuadPart);
+    if(limit>0) {
+        if(high_res_pacing<0) {
+            high_res_pacing=gpu_option("RECOMP_HIGH_RES_PACING",1);
+            atexit(close_frame_pacer);
+        }
+        LONGLONG period=frequency.QuadPart/limit;
+        if(limit!=s.previous_limit || !s.present_deadline.QuadPart || now.QuadPart>s.present_deadline.QuadPart+period*4)
+            s.present_deadline=now;
+        LONGLONG cadence_target=s.present_deadline.QuadPart-(s.vsync?frequency.QuadPart/1000:0);
+        nv2a_pace_wait(now.QuadPart<cadence_target);
+        double wait_start=nv2a_gpu_cpu_begin();
+        nv2a_frame_pacer_wait(&s.frame_pacer,frequency.QuadPart,cadence_target,high_res_pacing);
+        nv2a_gpu_cpu_end(NV2A_CPU_PACER,wait_start,0);
+        if(present_pacing_mode()==4 && !s.vsync)
+            period=pace_display_period(frequency.QuadPart,period,&s.present_deadline.QuadPart);
+        s.present_deadline.QuadPart+=period;
+    }
+    else s.present_deadline.QuadPart=0;
+    s.previous_limit=limit;
+    QueryPerformanceCounter(&s_pace_frame_start);   /* [PACING] work: the next frame starts here (or after Present) */
+    nv2a_pace_trace('W',0.0,(unsigned)limit);   /* aux = the cap */
+}
+
+/* RECOMP_PRESENT_PACING (default 0, the 1.2.3 order): 0 = Present as soon as the frame is finished,
+ * then wait for the cadence point; 1 = wait for the cadence point just before Present, so Present
+ * itself lands on an even cadence (up to one frame more latency); 2 = test only, the two orders
+ * alternate every 10 s so both can be measured under the same load (RECOMP_PACE_TRACE records the
+ * order on each P event). Measured 12-04 on a loaded machine: 1 evens out the Present intervals but
+ * the game's clock step then drifts from the Present step (the game samples after Present returns),
+ * so it stays off until it is measured on a machine that holds the cap.
+ * 1.2.4: also [Render] PresentPacing=0|1 in pc_settings.ini (no menu row), so a player can try 1 without
+ * an environment variable; the environment still wins when set, and the ini takes 0 or 1 only (2 is a
+ * test aid). The effective order and where it came from are logged once as a [PACING] line.
+ * 3 = display-time clock: the order of 1, and the game's frame step is no longer the wall time between
+ * two samples but the distance between the two moments the frames are due on screen (the limiter's
+ * next cadence point, or now + the usual build time when the frame is already late). On cadence the
+ * step is exactly one period, so the picture's time and Present's time move together; the sum of the
+ * steps is a difference of real QPC times, so the game clock cannot drift from the wall clock.
+ * 4 = 3, and when FrameLimit is within 1% of the desktop compositor's refresh the cadence is slaved to
+ * the display: the period is the measured refresh period and the phase is steered (2% of a period per
+ * frame at most) to RECOMP_PRESENT_PHASE percent of a refresh after the vblank (default 50, the point
+ * furthest from the compositor's latch on either side), so cap = refresh no longer beats against it.
+ * The ini takes 0, 1, 3 or 4. */
+static int present_pacing_mode(void)
+{
+    static int mode=-1;
+    if(mode<0) {
+        static const char *const names[5]={"after","before","alternate","display-clock","display-lock"};
+        static const char *const texts[5]={"the FrameLimit wait comes after Present (1.2.3 order)",
+            "the FrameLimit wait comes just before Present","A/B test, the two orders alternate every 10 s",
+            "wait before Present, the game clock steps by display time",
+            "wait before Present, the game clock steps by display time, cadence locked to the display"};
+        int source=PC_SWITCH_DEFAULT;
+        const char *from=NULL;
+        mode=pc_switch_ex("RECOMP_PRESENT_PACING","Render","PresentPacing",PRESENT_PACING_DEFAULT,&source);
+        if(mode<0 || mode>4 || (mode==2 && source!=PC_SWITCH_ENV)){mode=PRESENT_PACING_DEFAULT;source=PC_SWITCH_DEFAULT;}
+        if(source==PC_SWITCH_DEFAULT) {
+            /* 1.2.5 (report 64G4GA): the player set PresentPacing, but the game's own settings file had no such line
+             * and the log said "(default)". The install folder's pc_settings.ini is only the first-launch template
+             * (the game reads and saves %LOCALAPPDATA%\MechAssault2\pc_settings.ini), so a line added there did
+             * nothing. A PresentPacing line there is now used when the game's own file has none, and the log says
+             * which file it came from. */
+            char path[MAX_PATH+32],value[32];
+            DWORD n=GetModuleFileNameA(NULL,path,MAX_PATH);
+            char *slash=n && n<MAX_PATH?strrchr(path,'\\'):NULL;
+            if(slash) {
+                int v;char *end;
+                strcpy(slash+1,"pc_settings.ini");
+                GetPrivateProfileStringA("Render","PresentPacing","",value,sizeof(value),path);
+                v=(int)strtol(value,&end,10);
+                if(value[0] && end!=value && (v==0 || v==1 || v==3 || v==4)){mode=v;from="the install folder's pc_settings.ini";}
+                else if(value[0])fprintf(stderr,"[PACING] the install folder's pc_settings.ini has PresentPacing=%s, which is not 0, 1, 3 or 4: not used\n",value);
+            }
+        }
+        fprintf(stderr,"[PACING] wait=%s (%s): %s\n",names[mode],from?from:pc_switch_source_name(source),texts[mode]);
+    }
+    return mode;
+}
+
+/* Modes 3 and 4. The limiter thread publishes its cadence; the game thread turns it into the frame step. */
+static volatile LONGLONG s_pace_sample_qpc;     /* when the game last sampled its clock */
+static volatile LONGLONG s_pace_build_qpc;      /* smoothed sample-to-ready time (the frame's build time) */
+static void pace_display_ready(LONGLONG now,LONGLONG frequency)
+{
+    LONGLONG sample=s_pace_sample_qpc;
+    if(sample && now>sample && now-sample<frequency/5) {
+        LONGLONG build=s_pace_build_qpc;
+        s_pace_build_qpc=build?build+(now-sample-build)/16:now-sample;
+    }
+}
+double nv2a_pace_display_elapsed(double real_s)
+{
+    static LONGLONG frequency,previous_target;
+    static double debt;     /* time already handed out by a second sample inside one frame */
+    static int logged;
+    int limit;
+    LARGE_INTEGER now;
+    LONGLONG deadline,target,period;
+    double out;
+    if(present_pacing_mode()<3)return real_s;
+    limit=pc_setting_get(PC_FRAME_LIMIT,0);
+    deadline=s.present_deadline.QuadPart;
+    QueryPerformanceCounter(&now);
+    s_pace_sample_qpc=now.QuadPart;
+    if(!frequency){LARGE_INTEGER f;QueryPerformanceFrequency(&f);frequency=f.QuadPart;}
+    /* No limiter, a load, a pause or a stall: the real time, and start again from there. */
+    if(limit<=0 || !deadline || !(real_s>0.0 && real_s<0.1)){previous_target=0;debt=0.0;return real_s;}
+    period=frequency/limit;
+    target=now.QuadPart+s_pace_build_qpc;           /* a late frame is shown as soon as it is built */
+    if(target<deadline)target=deadline;             /* on cadence: shown at the next cadence point */
+    if(!previous_target){previous_target=target;return real_s;}
+    out=(double)(target-previous_target)/(double)frequency;
+    previous_target=target;
+    /* The lead (target - now) stays inside one period, so the two steps differ by less than a period. */
+    if(!(out>0.0)){debt+=real_s;return real_s;}     /* sampled twice before a Present: same display time */
+    if(fabs(out-real_s)*(double)frequency>1.5*(double)period){debt=0.0;return real_s;}
+    if(debt>0.0) {   /* keep the sum of the steps equal to the display-time distance */
+        double take=debt<out*0.5?debt:out*0.5;
+        out-=take;debt-=take;
+    }
+    if(!logged){logged=1;fprintf(stderr,"[GPU-D3D11] frame pacing: the game clock follows the display time\n");}
+    nv2a_pace_trace('C',out,(unsigned)limit);
+    return out;
+}
+/* Mode 4: the compositor's vblank clock (dwmapi, loaded on demand). Returns the period to use and may
+ * move *deadline (the cadence point just waited for) a little towards the wanted phase. */
+static LONGLONG pace_display_period(LONGLONG frequency,LONGLONG period,LONGLONG *deadline)
+{
+    typedef struct { UINT32 n,d; } Ratio;
+#pragma pack(push,1)
+    typedef struct {
+        UINT cbSize;Ratio rateRefresh;ULONGLONG qpcRefreshPeriod;Ratio rateCompose;ULONGLONG qpcVBlank;
+        ULONGLONG rest[32];
+    } Timing;   /* the head of DWM_TIMING_INFO; the rest is not read */
+#pragma pack(pop)
+    typedef HRESULT (WINAPI *TimingFn)(HWND,void *);
+    static TimingFn timing;
+    static int state,phase_pct=-1,logged;
+    static LONGLONG refresh,vblank,checked;
+    if(state<0)return period;
+    if(!state) {
+        HMODULE dwm=LoadLibraryW(L"dwmapi.dll");
+        timing=dwm?(TimingFn)(void *)GetProcAddress(dwm,"DwmGetCompositionTimingInfo"):NULL;
+        phase_pct=gpu_option("RECOMP_PRESENT_PHASE",50);
+        if(phase_pct<0 || phase_pct>99)phase_pct=50;
+        state=timing?1:-1;
+        if(state<0){fprintf(stderr,"[GPU-D3D11] frame pacing: no display clock, the cadence stays free-running\n");return period;}
+    }
+    if(!checked || *deadline-checked>frequency/4) {   /* four readings a second */
+        Timing t;
+        memset(&t,0,sizeof(t));t.cbSize=sizeof(t);
+        checked=*deadline;refresh=0;
+        if(SUCCEEDED(timing(NULL,&t)) && t.qpcRefreshPeriod && t.qpcVBlank) {
+            refresh=(LONGLONG)t.qpcRefreshPeriod;vblank=(LONGLONG)t.qpcVBlank;
+        }
+    }
+    if(!refresh || llabs(refresh-period)*100>period)return period;   /* FrameLimit is not the refresh rate */
+    {
+        LONGLONG wanted=vblank+refresh*phase_pct/100;
+        LONGLONG error=(*deadline-wanted)%refresh,step=refresh/50;
+        if(error>refresh/2)error-=refresh;
+        if(error<-refresh/2)error+=refresh;
+        if(error>step)error=step;
+        if(error<-step)error=-step;
+        *deadline-=error;
+    }
+    if(!logged){logged=1;fprintf(stderr,"[GPU-D3D11] frame pacing: cadence locked to the display (%.3f Hz, phase %d%%)\n",
+        (double)frequency/(double)refresh,phase_pct);}
+    return refresh;
+}
+
+static int present_pacing_first(void)
+{
+    int mode=present_pacing_mode();
+    if(mode>=3)return 1;
+    if(mode==2) {   /* test only: alternate the two orders every 10 s under the same load */
+        static int current=-1;
+        int now=(int)((GetTickCount64()/10000)&1);
+        if(now!=current){current=now;fprintf(stderr,"[GPU-D3D11] frame pacing A/B: %s\n",now?"before":"after");}
+        return now;
+    }
+    return mode;
+}
+
 int nv2a_gpu_present(uint32_t va,void *window)
 {
     check_recovery_probe();
@@ -2839,6 +3217,7 @@ int nv2a_gpu_present(uint32_t va,void *window)
             RELEASE(s.present_sampler);s.present_sampler=replacement;s.previous_filter=filter;
         }
     }
+    int paced=0;
     if(hold)goto pace;
     RECT client;
     if(!GetClientRect((HWND)window,&client)){g_present_reason=7;return 0;}
@@ -2894,10 +3273,31 @@ int nv2a_gpu_present(uint32_t va,void *window)
     memset(s.bound_views,0,sizeof(s.bound_views));
     memset(s.bound_samplers,0,sizeof(s.bound_samplers));
     invalidate_pipeline();
+    if(s_pace_frame_start.QuadPart) {   /* [PACING] work: this frame is ready to Present */
+        LARGE_INTEGER ready,f;QueryPerformanceCounter(&ready);QueryPerformanceFrequency(&f);
+        nv2a_pace_work((double)(ready.QuadPart-s_pace_frame_start.QuadPart)*1000.0/f.QuadPart);
+    }
+    if(present_pacing_first()){frame_pace();paced=1;}
+    nv2a_pace_trace('P',0.0,(unsigned)paced);
+    {   /* [PACING]: this Present against the cadence point the limiter last waited for */
+        static LARGE_INTEGER previous;
+        LARGE_INTEGER now,f;QueryPerformanceCounter(&now);QueryPerformanceFrequency(&f);
+        int limit=pc_setting_get(PC_FRAME_LIMIT,0);
+        double offset=0,interval=previous.QuadPart?(double)(now.QuadPart-previous.QuadPart)*1000.0/f.QuadPart:0;
+        if(limit>0 && s.present_deadline.QuadPart) {
+            LONGLONG point=s.present_deadline.QuadPart-f.QuadPart/limit;   /* the point the last wait aimed at */
+            offset=(double)(now.QuadPart-point)*1000.0/f.QuadPart;
+        }
+        nv2a_pace_present(offset,interval,limit,s.vsync,paced,g_screen_hz);
+        shader_play_report();
+        previous=now;
+    }
     double present_start=nv2a_gpu_cpu_begin();
     HRESULT hr=IDXGISwapChain1_Present(s.swapchain,s.vsync?1:0,
         !s.vsync && s.present_flags?DXGI_PRESENT_ALLOW_TEARING:0);
     nv2a_gpu_cpu_end(NV2A_CPU_PRESENT,present_start,0);
+    nv2a_pace_trace('Q',0.0,(unsigned)hr);
+    QueryPerformanceCounter(&s_pace_frame_start);
     if(hr==S_OK)nv2a_gpu_cpu_count(NV2A_CPU_PRESENT_OK,1);
     if(FAILED(hr))return present_failure("Present",hr,window);
     s.occluded=hr==DXGI_STATUS_OCCLUDED;
@@ -2907,33 +3307,7 @@ int nv2a_gpu_present(uint32_t va,void *window)
         fprintf(stderr,"[GPU-RECOVERY] healthy generation=%llu after %u consecutive presentations\n",
             (unsigned long long)lifetime.generation,NV2A_GPU_RECOVERY_HEALTHY_FRAMES);
 pace:
-    {
-        static LARGE_INTEGER frequency;
-        static int high_res_pacing=-1;
-        int limit=pc_setting_get(PC_FRAME_LIMIT,0);
-        LARGE_INTEGER now;
-        if(!frequency.QuadPart)QueryPerformanceFrequency(&frequency);
-        QueryPerformanceCounter(&now);
-        if(limit>0) {
-            if(high_res_pacing<0) {
-                high_res_pacing=gpu_option("RECOMP_HIGH_RES_PACING",1);
-                atexit(close_frame_pacer);
-            }
-            LONGLONG period=frequency.QuadPart/limit;
-            if(limit!=s.previous_limit || !s.present_deadline.QuadPart || now.QuadPart>s.present_deadline.QuadPart+period*4)
-                s.present_deadline=now;
-            /* Keep the ideal cadence instead of accumulating each sleep's
-             * overshoot. With VSync, leave a small scheduling margin so the
-             * next Present can reach its refresh rather than missing it. */
-            LONGLONG cadence_target=s.present_deadline.QuadPart-(s.vsync?frequency.QuadPart/1000:0);
-            double wait_start=nv2a_gpu_cpu_begin();
-            nv2a_frame_pacer_wait(&s.frame_pacer,frequency.QuadPart,cadence_target,high_res_pacing);
-            nv2a_gpu_cpu_end(NV2A_CPU_PACER,wait_start,0);
-            s.present_deadline.QuadPart+=period;
-        }
-        else s.present_deadline.QuadPart=0;
-        s.previous_limit=limit;
-    }
+    if(!paced)frame_pace();
     return 1;
 }
 
@@ -3070,6 +3444,8 @@ void nv2a_gpu_invalidate(uint32_t va)
     }
 }
 #else
+/* Present pacing modes 3 and 4 belong to the D3D11 presenter: real time here. */
+double nv2a_pace_display_elapsed(double real_s) { return real_s; }
 int nv2a_gpu_present_reason(void){return 0;}
 int nv2a_gpu_program_pending(void){return 0;}
 int nv2a_gpu_enabled(void){return 0;}

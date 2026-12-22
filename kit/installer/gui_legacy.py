@@ -1,4 +1,4 @@
-"""The MechAssault 2 Recomp Installer window: a seven-page wizard (install.py does the work; precheck.py does the checks).
+"""The MechAssault 2 Expanded Installer window: a seven-page wizard (install.py does the work; precheck.py does the checks).
 
 Welcome - Systems - Disc - Location - Loadout - Install - Done, plus a failure screen. Next stays disabled until the page is
 valid and the reason shows in the status line; there are no modal errors (only "Stop installing?" asks).
@@ -7,7 +7,7 @@ import ctypes, faulthandler, os, sys, time, traceback               # the standa
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TITLE = 'MechAssault 2 Recomp Installer'
+TITLE = 'MechAssault 2 Expanded Installer'
 STARTUP_LOG = (None, None)
 
 def startup_log():
@@ -72,7 +72,7 @@ FAILURES = {
     'build_failed': ('Compiling the game failed.', 'The build stopped without naming a compiler error. Low memory, a damaged Build Tools install, or '
                      'antivirus removing a file can do this. Try Resume once; if it fails again, {report}.'),
     'compile_error': ('Compiling the game failed.', 'The compiler or linker reported an error (below, and in the log). If the install folder\'s '
-                      'name has commas, brackets or other unusual characters, install to a simple folder such as C:\\Games\\MechAssault 2. '
+                      'name has commas, brackets or other unusual characters, install to a simple folder such as C:\\Games\\MechAssault 2 Expanded. '
                       'Otherwise try Resume once; if it fails again, {report}.'),
     'access_denied': ('Windows or your antivirus blocked a file.', 'If your antivirus reported a threat in this folder, restore the file or '
                       'allow the folder, then Resume. Controlled Folder Access can also cause this.'),
@@ -85,6 +85,7 @@ FAILURES = {
                         'or a damaged download does not work), then press Resume.'),
     'gpu': ('PyTorch does not support this graphics card yet.', 'The enhanced content cannot be made on this PC; the game itself is not affected. Run the installer again without enhanced content.'),
     'disc': ('The disc image is damaged or could not be read.', 'Choose the image again (Choose disc image), or dump the disc again.'),
+    'folder': ('The install folder changed.', 'Choose an empty folder (Where to install), then press Resume.'),     # 1.2.1 TN6DL3
     'unexpected': ('Something unexpected went wrong.', 'Press Resume to try again. If it keeps happening, {report}.'),
     'extras': ('MechAssault 2 is installed and ready to play.',
                'Only the enhanced content was not finished. Close the installer and play, or press Resume to try the enhanced content again.'),
@@ -548,7 +549,7 @@ class Welcome(Page):
         text = None; buttons = []; one_row = False
         if state is not None and state.get('core_done') and install.is_install(d):
             # The game was installed; only its enhanced content (textures, videos) did not finish.
-            text = ('MechAssault 2 Recomp is installed in %s and ready to play. Its enhanced content was not finished: Resume makes only that.'
+            text = ('MechAssault 2 Expanded is installed in %s and ready to play. Its enhanced content was not finished: Resume makes only that.'
                     % precheck.short(d, 60))
             buttons = [('Resume', lambda: self.choose(d, 'resume'), 'Primary.TButton'), ('Discard', lambda: self.start_over(d), 'TButton'),
                        ('Collect diagnostics', lambda: self.diagnostics(d), 'Link.TButton')]
@@ -564,18 +565,18 @@ class Welcome(Page):
             s = stamp or {}
             have = ('%s (build %s)' % (s['public_version'], str(s.get('kit_id', ''))[:8]) if s.get('public_version') else
                     'from %s' % s['version'] if s.get('version') else 'an earlier version')
-            text = 'MechAssault 2 Recomp %s is installed in %s. This installer is %s (build %s).' % (have, precheck.short(d, 60), install.PUBLIC_VERSION, install.BUILD)
+            text = 'MechAssault 2 Expanded %s is installed in %s. This installer is %s (build %s).' % (have, precheck.short(d, 60), install.PUBLIC_VERSION, install.BUILD)
             buttons = [('Update it', lambda: self.choose(d, 'update'), 'Primary.TButton'), ('Add enhanced content', lambda: self.choose(d, 'addons'), 'TButton'),
-                       ('Install somewhere else', lambda: self.choose(precheck.default_install_folder(), 'install'), 'TButton'),
+                       ('Install somewhere else', lambda: self.choose(precheck.default_install_folder(keep_old=False), 'install'), 'TButton'),
                        ('Uninstall', lambda: self.uninstall(d), 'Link.TButton'),
                        ('Collect diagnostics', lambda: self.diagnostics(d), 'Link.TButton')]
         elif rel == 'same':
-            text = 'MechAssault 2 Recomp is already installed in %s and up to date.' % precheck.short(d, 60)
+            text = 'MechAssault 2 Expanded is already installed in %s and up to date.' % precheck.short(d, 60)
             buttons = [('Add enhanced content', lambda: self.choose(d, 'addons'), 'Primary.TButton'), ('Repair', lambda: self.choose(d, 'repair'), 'TButton'),
                        ('Uninstall', lambda: self.uninstall(d), 'Link.TButton'),
                        ('Collect diagnostics', lambda: self.diagnostics(d), 'Link.TButton')]
         elif rel == 'newer':
-            text = 'MechAssault 2 Recomp is installed in %s. It was made by a newer installer than this one.' % precheck.short(d, 60)
+            text = 'MechAssault 2 Expanded is installed in %s. It was made by a newer installer than this one.' % precheck.short(d, 60)
             buttons = [('Add enhanced content', lambda: self.choose(d, 'addons'), 'Primary.TButton'), ('Uninstall', lambda: self.uninstall(d), 'Link.TButton'),
                        ('Collect diagnostics', lambda: self.diagnostics(d), 'Link.TButton')]
         if not text: return
@@ -795,7 +796,7 @@ class Systems(Page):
             elif 'installing microsoft' in low: self.post('compiler', 'wait', 'Waiting for Microsoft\'s installer (approve the administrator prompt; their own window shows progress, 10-30 minutes)...')
         def go():
             try:
-                note('MechAssault 2 Recomp installer, Build Tools one-click install, %s' % time.strftime('%Y-%m-%d %H:%M'))
+                note('MechAssault 2 Expanded Installer, Build Tools one-click install, %s' % time.strftime('%Y-%m-%d %H:%M'))
                 install.install_build_tools(work, note, lambda: False)
                 res = install.compiler_state()
                 note('compiler check afterwards: %s' % res.get('state'))
@@ -1011,7 +1012,7 @@ class Loadout(Page):
         right = tk.Frame(cols, bg=C['bg']); right.pack(side='left', anchor='n', fill='x', expand=True)
         t.label(left, 'SHORTCUTS', 'kicker', 'amber').pack(anchor='w')
         self.sc_boxes = []
-        for k, label in (('desktop', 'Desktop shortcut'), ('start', 'Start menu entry "MechAssault 2 (Recomp)"'), ('editor', 'Scenario Editor shortcut')):
+        for k, label in (('desktop', 'Desktop shortcut'), ('start', 'Start menu entry "MechAssault 2 Expanded"'), ('editor', 'Scenario Editor shortcut')):
             b = ttk.Checkbutton(left, text=label, variable=app.sc[k]); b.pack(anchor='w'); self.sc_boxes.append(b)
         t.label(right, 'WHILE INSTALLING', 'kicker', 'amber').pack(anchor='w')
         ttk.Checkbutton(right, text='Keep this PC awake while installing', variable=app.awake).pack(anchor='w')
@@ -1382,6 +1383,7 @@ class Install(Page):
             kind = self.failed[0]
             if kind == 'compiler': out.append(('Systems check', lambda: self.leave('systems'), 'TButton', True))
             if kind == 'disc': out.append(('Choose disc image', lambda: self.leave('disc'), 'TButton', True))
+            if kind == 'folder': out.append(('Where to install', lambda: self.leave('location'), 'TButton', True))
             if precheck.MA2_SUPPORT_URL: out.append(('Report a problem', self.report_problem, 'TButton', True))     # D-11: hidden until a URL is set
             return out + [('Resume', self.resume, 'Primary.TButton', True)]
         return [('Cancel', self.stop, 'TButton', not self.finished)]

@@ -208,6 +208,19 @@ static int prepare_private_input(Ma2Guest *guest)
     return closed && length > 0 && (size_t)length < sizeof(guest->save_dir);
 }
 
+/* Generation writes the native sound settings (dsp_params.ndsp) to pc_assets beside
+ * game_files. Without them the GP and EP run on the slower DSP56300 interpreter. */
+static int set_dsp_parameters(const char *game_dir)
+{
+    static const char name[] = "pc_assets/dsp_params.ndsp";
+    char path[PATH_MAX];
+    const char *slash = strrchr(game_dir, '/');
+    if (getenv("RECOMP_APU_DSP_PARAMS") || !slash) return 1;
+    int length = snprintf(path, sizeof(path), "%.*s/%s", (int)(slash - game_dir), game_dir, name);
+    if (length <= 0 || (size_t)length >= sizeof(path) || access(path, R_OK) != 0) return 1;
+    return setenv("RECOMP_APU_DSP_PARAMS", path, 0) == 0;
+}
+
 static int set_default_environment(const Ma2Guest *guest)
 {
     static const struct {
@@ -230,7 +243,7 @@ static int set_default_environment(const Ma2Guest *guest)
     if (guest->settings->safe_start &&
         setenv("RECOMP_SAFE_START", "1", 1) != 0)
         return 0;
-    return 1;
+    return set_dsp_parameters(guest->game_dir);
 }
 
 /* An environment integer in [low, high], or fallback when unset or out of

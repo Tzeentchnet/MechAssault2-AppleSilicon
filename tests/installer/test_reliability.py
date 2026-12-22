@@ -2,9 +2,11 @@
 retries on file locks, location checks, pip isolation, the Play button, done markers, numeric error codes.
 Run with the kit's Python:  python -B test_reliability.py
 """
-import inspect, json, os, shutil, sys, tempfile, unittest, zipfile
+import inspect, json, os, shutil, sys, tempfile, time, unittest, zipfile
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+import isolate                                             # noqa: E402  (11-25: never the real %LOCALAPPDATA%\MechAssault2; first, before any installer import)
 
 WORK = Path(__file__).resolve().parents[1]
 KIT = WORK.parent / 'kit'
@@ -17,12 +19,15 @@ G = precheck.GB
 SHARING = OSError(None, 'The process cannot access the file because it is being used by another process', None, 32)
 
 
+REAL_SLEEP = time.sleep        # setUp replaces time.sleep itself (install.time is the time module): restore this one
+
+
 class Reliability(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='ma2ux-rel-', dir=str(WORK / 'tmp')))
         install.time.sleep = lambda s: None if s < 1 else None                # retries without waiting
     def tearDown(self):
-        install.time.sleep = __import__('time').sleep
+        install.time.sleep = REAL_SLEEP
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def update_install(self):
@@ -93,7 +98,7 @@ class Reliability(unittest.TestCase):
         for code in (1602, 1618, 740, 5, 5003, 5004):
             self.assertIn(code, install.BUILD_TOOLS_EXIT)
         self.assertEqual(install.BUILD_TOOLS_EXIT[5003][1], 'network'); self.assertEqual(install.BUILD_TOOLS_EXIT[1602][1], 'cancelled')
-        src = inspect.getsource(install.install_build_tools)
+        src = inspect.getsource(install.install_build_tools) + inspect.getsource(install.run_elevated)   # 1.2.0: the runas part is shared
         self.assertNotIn('powershell', src.lower())
         for need in ('microsoft_signed(boot)', 'get_last_error()', '1223', "'reboot'", 'SetThreadExecutionState', 'GetExitCodeProcess(info.hProcess'):
             self.assertIn(need, src)

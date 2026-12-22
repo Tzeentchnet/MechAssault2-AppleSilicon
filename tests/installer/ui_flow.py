@@ -6,9 +6,11 @@ The classic 1.1.3 window keeps its own flow: ui_flow_legacy.py.
 """
 import json, os, shutil, sys, tempfile, time
 from pathlib import Path
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+import isolate                                             # noqa: E402  (11-25: never the real %LOCALAPPDATA%\MechAssault2; first, before any installer import)
 import rig
 from rig import WORK, pump, until, snap
-import precheck, install, ui_theme, ui_win, ui_kit
+import precheck, install, ui_theme, ui_win, ui_kit, progress
 import tkinter as tk
 
 gui = rig.gui
@@ -194,9 +196,9 @@ def scenario_engine():
         args, kw = Recorder.calls[-1]
         check('engine: positional xiso, dest, textures, videos as 1.1.3', args == (str(XISO), dest, [], False), args)
         want = dict(install_build_tools=False, update=False, shortcuts=['desktop', 'start'], keep_awake=True, low_priority=False,
-                    merge_settings=True, switch_textures=True)
+                    merge_settings=True, switch_textures=True, shaders=True)       # 1.2.2: + Build shaders ahead of time (on)
         kw2 = {k: v for k, v in kw.items() if k not in ('log', 'step')}
-        check('engine: keywords exactly as 1.1.3 for the defaults (no new flags)', kw2 == want, kw2)
+        check('engine: keywords exactly as 1.1.3 for the defaults (+ the 1.2.2 shaders flag, on)', kw2 == want, kw2)
         check('engine: the 1.1.3 hooks are set (on_plan, on_status, until)', callable(app.inst.on_plan) and callable(app.inst.on_status))
         root.destroy()
         # Install options and Troubleshooting map to the same flags the 1.1.3 window passed (and the CLI's --jobs / --vs / --keep-work / --allow-cpu)
@@ -209,7 +211,7 @@ def scenario_engine():
         kw2 = {k: v for k, v in kw.items() if k not in ('log', 'step')}
         check('engine: options -> textures 2x, videos', args[2:] == (['2x'], True), args)
         check('engine: shortcuts, priority, awake, jobs, keep_work, allow_cpu', kw2 == dict(install_build_tools=False, update=False, shortcuts=['desktop', 'start', 'editor'],
-              keep_awake=False, low_priority=True, merge_settings=True, switch_textures=True, jobs=4, keep_work=True, allow_cpu=True), kw2)
+              keep_awake=False, low_priority=True, merge_settings=True, switch_textures=True, shaders=True, jobs=4, keep_work=True, allow_cpu=True), kw2)
         check('engine: "Processor only" sets the engine variables like the CLI', os.environ.get('MA2_TEXTURE_ENGINE') == 'pytorch')
         root.destroy()
     finally:
@@ -333,6 +335,169 @@ def scenario_elsewhere():
     check('elsewhere: the existing install is untouched (same files, same bytes)', snapshot() == before)
     root.destroy()
 
+def scenario_quick():
+    """1.1.7: Update / Repair with a kept build the installer can use: a short estimate, "Rebuild the game from scratch" in Install
+    options (off; on = clean_build for the engine and the full estimate), the quick build's note and progress numbers."""
+    d = fresh_env(); dest = d / 'Games' / 'MechAssault 2'
+    dummy_install(dest, {'kit_id': install.KIT_ID, 'version': install.VERSION, 'public_version': install.PUBLIC_VERSION}); remember(dest)
+    real_prev = install.reuse_preview; install.reuse_preview = lambda d: 'fast'
+    qm = '%d min' % progress.QUICK_MINUTES
+    import re
+    has_qm = lambda t: re.search(r'(?<!\d)%s' % qm, t) is not None        # ('3 min', not the 3 of '23 min')
+    try:
+        root, app = rig.make(); until(root, lambda: app.folder is not None, 10); pump(root, 0.3)
+        until(root, lambda: app.facts.get('reuse') == 'fast', 10); app.render(); pump(root, 0.2)
+        check('quick: Repair with a usable kept build estimates %s' % qm, app.action() == 'repair' and has_qm(screen_text(app)), screen_text(app))
+        check('quick: the Repair screen fits', not layout_problems(app), layout_problems(app))
+        app.go('options'); pump(root, 0.2)
+        check('quick: Install options has "Rebuild the game from scratch", off', 'o_clean' in app.w and app.w['o_clean'].value is False
+              and gui.REBUILD_TITLE in screen_text(app) and gui.REBUILD_SUB in screen_text(app), screen_text(app))
+        check('quick: Install options fits', not layout_problems(app), layout_problems(app))
+        app.w['o_clean'].invoke(); pump(root, 0.2)
+        check('quick: turned on, the full estimate is back', app.clean_build is True and not has_qm(screen_text(app)), screen_text(app))
+        app.w['o_clean'].invoke(); pump(root, 0.2)
+        check('quick: turned off again, the short estimate', app.clean_build is False and has_qm(screen_text(app)), screen_text(app))
+        root.destroy()
+        # the engine call: clean_build only when the toggle is on
+        os.environ.pop('MA2_INSTALLER_FAKE')
+        real = install.Installer; install.Installer = Recorder; Recorder.calls = []
+        try:
+            for on in (False, True):
+                root, app = rig.make(); until(root, lambda: app.folder is not None, 10); pump(root, 0.3)
+                app.facts['compiler'] = {'state': 'ready'}; app.clean_build = on
+                app.primary.invoke(); until(root, lambda: Recorder.calls and app.screen == 'done', 20)
+                kw = Recorder.calls[-1][1]
+                check('quick: Repair passes clean_build=%s' % on, kw.get('update') is True and kw.get('clean_build', False) is on
+                      and (on or 'clean_build' not in kw), kw)
+                root.destroy()
+        finally:
+            install.Installer = real
+        # the progress screen during a quick rebuild
+        os.environ['MA2_INSTALLER_FAKE'] = str(REC)
+        root, app = rig.make(); until(root, lambda: app.folder is not None, 10); pump(root, 0.3)
+        app.model = progress.ProgressModel(['check', 'verify', 'analyze', 'recompile', 'generate', 'patch', 'build', 'assets', 'install', 'finish'])
+        app.go('progress'); pump(root, 0.1)
+        app.event('reuse', 'fast'); app.event('step', (7, 10, 'Compiling the game', 'build', False)); app.update_progress(full=True); pump(root, 0.1)
+        t = screen_text(app)
+        check('quick: the build step says only the changed parts are compiled (not "10-60 minutes")', gui.QUICK_NOTE in t and gui.BUILD_NOTE not in t, t)
+        check('quick: the quick build counts %d s in the progress numbers' % progress.QUICK_BUILD_SECONDS, app.model.seconds['build'] == progress.QUICK_BUILD_SECONDS)
+        app.event('reuse', 'rebuild'); app.update_progress(full=True); pump(root, 0.1)
+        check('quick: after a fallback the full build note and numbers are back', gui.BUILD_NOTE in screen_text(app) and app.model.seconds['build'] == 540)
+        check('quick: the progress screen fits', not layout_problems(app), layout_problems(app))
+        root.destroy()
+    finally:
+        install.reuse_preview = real_prev
+
+def scenario_selfupdate():
+    """1.1.7 self-update: an existing install + a newer release on the (mock) relay -> one quiet line "Version X is available." with
+    "Update to X"; the download screen (progress, Cancel), the hand-over (the new installer is started, this window closes), every
+    failure as one sentence + "Open the releases page" + BACK, the off switch (nothing asked), and the new installer opening on the
+    handed-over folder and starting the update by itself."""
+    import mock_update, selfupdate
+    srv = mock_update.MockUpdate(b'MZ' + os.urandom(3 * 1024 * 1024), latest='9.9.9').start()
+    saved = {k: os.environ.get(k) for k in ('MA2_SELF_UPDATE', 'MA2_SELF_UPDATE_TEST', 'MA2_UPDATE_RELAY', 'MA2_SELF_UPDATE_GITHUB')}
+    os.environ.update(MA2_SELF_UPDATE='1', MA2_SELF_UPDATE_TEST='1', MA2_UPDATE_RELAY=srv.base, MA2_SELF_UPDATE_GITHUB=srv.base)
+    real_launch = selfupdate.launch
+    launched = []
+    selfupdate.launch = lambda exe, sha, dest, own, cli_args=None, log=None: launched.append((str(exe), sha, str(dest), cli_args))
+    try:
+        d = fresh_env(); dest = d / 'Games' / 'MechAssault 2'
+        dummy_install(dest, {'kit_id': install.KIT_ID, 'version': install.VERSION, 'public_version': install.PUBLIC_VERSION}); remember(dest)
+        root, app = rig.make(); until(root, lambda: app.folder is not None, 10)
+        until(root, lambda: 'selfupdate' in app.w, 10); pump(root, 0.2)
+        t = screen_text(app)
+        check('selfupdate: Repair screen shows "Version 9.9.9 is available." with an "Update to 9.9.9" link', gui.SU_OFFER % '9.9.9' in t
+              and app.w['selfupdate'].text == gui.SU_LINK % '9.9.9' and app.primary.text == 'REPAIR', t)
+        check('selfupdate: the check sent only GET /v1/latest (nothing downloaded before the click)', [r['path'] for r in srv.requests] == ['/v1/latest'],
+              srv.requests)
+        check('selfupdate: the offer screen fits', not layout_problems(app), layout_problems(app))
+        snap(root, SHOTS / 'selfupdate-offer.png'); owner_shot(root, '30-selfupdate-offer.png')
+        app.w['selfupdate'].invoke(); pump(root, 0.05)
+        check('selfupdate: the download screen (title, words, Cancel)', app.screen == 'selfupdate' and gui.SU_KICKER % '9.9.9' in screen_text(app)
+              and gui.SU_BODY in screen_text(app), screen_text(app))
+        until(root, lambda: launched and app.closing, 30)
+        check('selfupdate: verified, the new installer is started for this folder, the window closes', launched and app.closing
+              and Path(launched[0][2]) == dest and launched[0][1] == srv.sha and launched[0][3] is None
+              and Path(launched[0][0]).read_bytes() == srv.payload, launched)
+        shutil.rmtree(Path(launched[0][0]).parent, ignore_errors=True)
+        # the download screen mid-way, then Cancel
+        srv.mode = 'slow'
+        root, app = rig.make(); until(root, lambda: 'selfupdate' in app.w, 10); pump(root, 0.1)
+        app.w['selfupdate'].invoke()
+        until(root, lambda: app.su.get('done', 0) > 0, 20); pump(root, 0.1)
+        t = screen_text(app)
+        check('selfupdate: progress shows MB done of the size', ' of 3 MB' in t, t)
+        check('selfupdate: the download screen fits', not layout_problems(app), layout_problems(app))
+        snap(root, SHOTS / 'selfupdate-download.png'); owner_shot(root, '31-selfupdate-download.png')
+        app.w['su_cancel'].invoke(); until(root, lambda: app.screen == 'stop', 20); pump(root, 0.1)
+        t = screen_text(app)
+        check('selfupdate: Cancel -> "cancelled, nothing was changed" + the releases page link + BACK', selfupdate.text('cancelled') in t
+              and selfupdate.LINK_TEXT in t and app.primary.text == 'BACK', t)
+        app.primary.invoke(); pump(root, 0.2)
+        check('selfupdate: BACK returns to the install with the offer still there', app.screen == 'setup' and 'selfupdate' in app.w)
+        root.destroy()
+        # each failure: one sentence, the link, nothing left behind
+        tmp_before = set(Path(tempfile.gettempdir()).glob(selfupdate.TEMP_PREFIX + '*'))
+        for mode, cause in (('mismatch', 'mismatch'), ('evil', 'host'), ('500', 'server'), ('long', 'size')):
+            srv.mode = mode
+            root, app = rig.make(); until(root, lambda: 'selfupdate' in app.w, 10); pump(root, 0.1)
+            app.w['selfupdate'].invoke(); until(root, lambda: app.screen == 'stop', 30); pump(root, 0.1)
+            t = screen_text(app)
+            check('selfupdate: %s -> one sentence + "%s"' % (mode, selfupdate.LINK_TEXT), selfupdate.text(cause) in t and selfupdate.LINK_TEXT in t
+                  and gui.SU_FAILED_KICKER in t and 'send' not in app.w, t)
+            if mode == 'mismatch':
+                check('selfupdate: the failure screen fits', not layout_problems(app), layout_problems(app))
+                snap(root, SHOTS / 'selfupdate-failed.png'); owner_shot(root, '32-selfupdate-failed.png')
+                opened = []; real_web = app.web; app.web = lambda u: opened.append(u)
+                app.w['stop_link0'].invoke(); app.web = real_web
+                check('selfupdate: the link opens the releases page', opened == [selfupdate.RELEASES_PAGE], opened)
+            root.destroy()
+        check('selfupdate: no download folder is left after the failures',
+              set(Path(tempfile.gettempdir()).glob(selfupdate.TEMP_PREFIX + '*')) <= tmp_before)
+        check('selfupdate: no hand-over happened on a failure', len(launched) == 1, launched)
+        # relay down / not newer: nothing is offered
+        for relay in ('down', 'older', 'nohash'):
+            srv.relay = relay
+            root, app = rig.make(); until(root, lambda: app.su.get('state') in ('none', 'offer'), 10); pump(root, 0.2)
+            check('selfupdate: relay %s -> no offer' % relay, 'selfupdate' not in app.w and gui.SU_OFFER % '9.9.9' not in screen_text(app))
+            root.destroy()
+        srv.relay = 'ok'
+        # the off switch: nothing asked at all
+        os.environ['MA2_SELF_UPDATE'] = '0'; n = len(srv.requests)
+        root, app = rig.make(); until(root, lambda: app.folder is not None, 10); pump(root, 1.0)
+        check('selfupdate: MA2_SELF_UPDATE=0 -> no offer and no request', 'selfupdate' not in app.w and len(srv.requests) == n)
+        root.destroy(); os.environ['MA2_SELF_UPDATE'] = '1'
+        # a fresh install (nothing installed) is never offered an update
+        d2 = fresh_env(); n = len(srv.requests)
+        root, app = rig.make(); pump(root, 1.0)
+        check('selfupdate: a fresh install asks nothing', app.mode == 'install' and len(srv.requests) == n and 'selfupdate' not in app.w)
+        root.destroy()
+        # the new installer, started by the hand-over: opens on that folder (an older install) and starts the update by itself
+        d3 = fresh_env(); old = d3 / 'Games' / 'MA2 old'
+        dummy_install(old, {'kit_id': 'oldkit', 'version': '2026.10.22', 'public_version': '1.1.2'})
+        os.environ['MA2_SELF_UPDATE_DEST'] = str(old); os.environ['MA2_HANDOFF_WAIT'] = '1'
+        n = len(srv.requests)
+        root, app = rig.make()
+        check('handoff: the window opens on the handed-over folder as an update', Path(app.dest) == old and app.mode == 'update' and app.handoff)
+        check('handoff: the hand-over variables are read once', 'MA2_SELF_UPDATE_DEST' not in os.environ and 'MA2_HANDOFF_WAIT' not in os.environ)
+        app.facts['compiler'] = {'state': 'ready'}
+        check('handoff: the update starts by itself and finishes', run_to(root, app, 'done', 90), app.screen)
+        check('handoff: no second self-update check', len(srv.requests) == n and 'selfupdate' not in app.w)
+        root.destroy()
+        # handed over to a folder that is already this version: Repair is shown, nothing starts by itself
+        dummy_install(old, {'kit_id': install.KIT_ID, 'version': install.VERSION, 'public_version': install.PUBLIC_VERSION})
+        os.environ['MA2_SELF_UPDATE_DEST'] = str(old)
+        root, app = rig.make(); pump(root, 1.5)
+        check('handoff: an up-to-date folder waits for the player (no automatic run)', app.mode == 'maintain' and app.screen == 'setup' and not app.worker)
+        root.destroy()
+    finally:
+        selfupdate.launch = real_launch
+        srv.stop()
+        for k, v in saved.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+        os.environ.pop('MA2_SELF_UPDATE_DEST', None); os.environ.pop('MA2_HANDOFF_WAIT', None)
+
 def scenario_maintain():
     d = fresh_env(); dest = d / 'Games' / 'MechAssault 2'
     dummy_install(dest, {'kit_id': install.KIT_ID, 'version': install.VERSION, 'public_version': install.PUBLIC_VERSION}); remember(dest)
@@ -432,11 +597,11 @@ def scenario_stops():
     t = screen_text(app)
     check('stops: not enough space: CHOOSE DRIVE, a red total and the drive named', app.primary.text == 'CHOOSE DRIVE' and 'needs' in t and '3.0 GB' in t, t)
     owner_shot(root, '11-setup-not-enough-space.png')
-    r.findings = [precheck.Finding('error', 'notempty', 'This folder already has other files. Choose an empty folder or a new name.', str(d / 'x' / 'MechAssault 2'))]
+    r.findings = [precheck.Finding('error', 'notempty', 'This folder already has other files. Choose an empty folder or a new name.', str(d / 'x' / precheck.FOLDER_NAME))]
     app.render(); pump(root, 0.2)
     check('stops: a folder problem: CHOOSE FOLDER and a one-click fix link', app.primary.text == 'CHOOSE FOLDER' and 'fix' in app.w, screen_text(app))
     app.w['fix'].invoke(); until(root, lambda: app.folder is not None, 10)
-    check('stops: the fix link uses the folder inside', app.dest.endswith('MechAssault 2') and app.folder.ok, app.dest)
+    check('stops: the fix link uses the folder inside', app.dest.endswith(precheck.FOLDER_NAME) and app.folder.ok, app.dest)
     # Smart App Control: one neutral strip after the disc is ready
     app.facts['sac'] = 'enforce'; app.folder.findings = []; app.render(); pump(root, 0.2)
     check('stops: Smart App Control is one neutral strip with Learn more, INSTALL still works', gui.SAC_TEXT in screen_text(app) and 'sac' in app.w and app.primary.text == 'INSTALL' and app.primary.enabled)
@@ -503,6 +668,7 @@ def scenario_tools():
         import collections
         U = collections.namedtuple('usage', 'total used free'); realdu = shutil.disk_usage
         root, app = rig.make(); ready_disc(root, app, d); app.facts['compiler'] = None
+        app.recheck_folder = lambda: None         # (1.2.1: Install re-checks the folder; this fake makes EVERY drive full, the folder's too)
         shutil.disk_usage = lambda p: U(100 * precheck.GB, 97 * precheck.GB, 3 * precheck.GB)
         try:
             app.primary.invoke(); run_to(root, app, 'stop', 20); pump(root, 0.2)
@@ -819,6 +985,162 @@ def scenario_eta():
     check('eta: never goes up (stretches), goes down at once', a == 600 or abs(a - 600) < 2 and b <= a and c <= 301, (a, b, c))
     app.model = None; root.destroy()
 
+def scenario_overrun():
+    """1.1.6 (I1): an estimate that has run out says so ("still working") instead of "Less than a minute left"; the build step says
+    that high CPU use and fan noise are normal."""
+    d = fresh_env(); os.environ['MA2_FAKE_SPEED'] = '20'
+    root, app = rig.make(); ready_disc(root, app, d)
+    app.facts['compiler'] = {'state': 'ready'}; app.primary.invoke(); until(root, lambda: app.model is not None, 20)
+    until(root, lambda: app.model.current == 'build', 60); pump(root, 0.3)
+    check('overrun: the build step says high CPU use and fan noise are normal', gui.BUILD_NOTE in screen_text(app), screen_text(app))
+    app.shown_eta = (5.0, time.monotonic() - 60); app.model.eta = lambda: 900.0; app.update_progress()
+    t = app.cv.itemcget(app.prog['eta'], 'text')
+    check('overrun: an estimate that ran out reads "Taking longer than estimated, still working"', t == gui.OVERRUN, t)
+    check('overrun: still inside the window', not layout_problems(app), layout_problems(app))
+    app.shown_eta = (600.0, time.monotonic()); app.update_progress()
+    t = app.cv.itemcget(app.prog['eta'], 'text')
+    check('overrun: a running estimate is unchanged', t.startswith('About ') and t.endswith(' left'), t)
+    app.event('status', 'taking longer: low memory, building more slowly'); app.update_progress()
+    check('overrun: the engine\'s own slow phrase still wins over the build note', 'Taking longer: low memory' in screen_text(app), screen_text(app))
+    app.cancel_install(); until(root, lambda: app.screen == 'setup', 30)
+    root.destroy()
+
+def scenario_report():
+    """1.1.6 Send report: the failure screen's button, the one page, a local mock relay (sent / busy / server error / timeout / nothing
+    listening), a build without a relay address (Save only), the Help menu / Done / Update entries, no request without a click, and
+    faults that must land on 1.1.5's Collect diagnostics. Layout at 100 % and 200 %."""
+    import socket, zipfile
+    import report
+    from mock_relay import MockRelay
+    relay = MockRelay().start()
+    real_web, real_cfg, real_timeout = gui.App.web, report.CONFIG, report.TIMEOUT
+    gui.App.web = lambda self, url: self.launches.append(('web', url))
+    try:
+        # 1. a failed install: SEND REPORT next to TRY AGAIN, the page, What's included, Send, the number
+        for scale in (1.0, 2.0):
+            d = fresh_env(); os.environ['MA2_FAKE_FAIL'] = 'build:build_failed'; os.environ['MA2_REPORT_RELAY'] = relay.url
+            relay.requests.clear(); relay.mode = 'ok'
+            root, app = rig.make(scale=scale); ready_disc(root, app, d)
+            app.primary.invoke(); run_to(root, app, 'stop', 60); pump(root, 0.3)
+            tag = 'report[%d]' % int(scale * 100)
+            check('%s: the failure screen has SEND REPORT next to TRY AGAIN (still the primary)' % tag, 'send' in app.w and app.w['send'].text == 'SEND REPORT'
+                  and app.primary.text == 'TRY AGAIN' and 'help' in app.w, list(app.w))
+            check('%s: the failure screen fits' % tag, not layout_problems(app), layout_problems(app))
+            if scale == 1.0: snap(root, SHOTS / 'report-1-failed.png'); owner_shot(root, '26-failed-send-report.png')
+            check('%s: no request without a click' % tag, relay.requests == [])
+            app.w['send'].invoke(); pump(root, 0.3)
+            check('%s: Send report opens one page with the text box focused' % tag, app.screen == 'report' and getattr(focused(root), 'key', None) == 'r_text',
+                  (app.screen, getattr(focused(root), 'key', None)))
+            t = screen_text(app)
+            check('%s: the page says what is sent, offers What\'s included and Save a copy' % tag, 'No names or personal files' in t and 'What happened? (optional)' in t
+                  and 'r_what' in app.w and 'r_save' in app.w and app.primary.text == 'SEND', t)
+            check('%s: the page fits' % tag, not layout_problems(app), layout_problems(app))
+            if scale == 1.0: snap(root, SHOTS / 'report-2-page.png'); owner_shot(root, '27-send-report.png')
+            box = app.w['r_text']; box.insert('1.0', 'It stopped while compiling.'); box.event_generate('<KeyRelease>'); pump(root, 0.1)
+            app.on_return(type('E', (), {'widget': box})())
+            check('%s: Return in the text box does not send' % tag, relay.requests == [] and not app.rep['busy'])
+            app.w['r_what'].invoke(); until(root, lambda: app.rep['preview'] is not None, 60); pump(root, 0.3)
+            t = screen_text(app)
+            check('%s: What\'s included lists the real files and sizes' % tag, 'system.txt' in t and 'KB' in t, t)
+            check('%s: the list fits' % tag, not layout_problems(app), layout_problems(app))
+            check('%s: the typed text survives the redraw' % tag, app.w['r_text'].get('1.0', 'end-1c') == 'It stopped while compiling.')
+            check('%s: still no request' % tag, relay.requests == [])
+            app.primary.invoke(); until(root, lambda: app.rep['result'] is not None, 90); pump(root, 0.3)
+            r = app.rep['result']; t = screen_text(app)
+            ok = isinstance(r, dict) and r.get('sent') and r['sent'].get('ok')
+            check('%s: sent: "Report sent. Your report number is MA2-..."' % tag, ok and ('Your report number is %s' % r['sent']['id']) in t, t)
+            q = relay.requests[-1] if relay.requests else {'fields': {}}
+            check('%s: one request: install-fail, signature build:build_failed, the player\'s words, a zip' % tag, len(relay.requests) == 1
+                  and q['fields'].get('kind') == 'install-fail' and q['fields'].get('signature') == 'build:build_failed'
+                  and q['fields'].get('text') == 'It stopped while compiling.' and (q.get('zip') or b'').startswith(b'PK'), q['fields'].keys())
+            check('%s: the report is also saved on this PC (LocalAppData)' % tag, ok and Path(r['path']).is_file() and str(r['path']).startswith(os.environ['LOCALAPPDATA']))
+            check('%s: the result fits' % tag, not layout_problems(app), layout_problems(app))
+            if scale == 1.0: snap(root, SHOTS / 'report-3-sent.png'); owner_shot(root, '28-report-sent.png')
+            app.w['r_copy'].invoke(); check('%s: Copy number' % tag, ok and root.clipboard_get() == r['sent']['id'])
+            app.primary.invoke(); pump(root, 0.2)
+            check('%s: DONE goes back to the failure screen' % tag, app.screen == 'stop')
+            root.destroy(); os.environ.pop('MA2_FAKE_FAIL', None)
+        # 2. not sent: busy, server error, timeout, nothing listening (manual report from the Help menu); the zip is kept
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); dead = 'http://127.0.0.1:%d' % s.getsockname()[1]; s.close()
+        for mode, url in (('429', relay.url), ('500', relay.url), ('slow', relay.url), ('ok', dead)):
+            d = fresh_env(); os.environ['MA2_REPORT_RELAY'] = url; relay.mode = mode; relay.slow_seconds = 3; report.TIMEOUT = 1
+            n0 = len(relay.requests)
+            root, app = rig.make(); pump(root, 0.3)
+            app.open_menu(); pump(root, 0.1)
+            check('notsent[%s]: the Help menu has Report a problem' % mode, 'm_report' in app.w)
+            app.w['m_report'].invoke(); pump(root, 0.2)
+            check('notsent[%s]: a manual report: SEND A REPORT, "What happened?"' % mode, app.screen == 'report' and 'SEND A REPORT' in screen_text(app)
+                  and 'What happened?' in screen_text(app) and app.rep['kind'] == 'manual', screen_text(app))
+            app.primary.invoke(); until(root, lambda: app.rep['result'] is not None, 60); pump(root, 0.3)
+            r = app.rep['result']; t = screen_text(app)
+            check('notsent[%s]: "Could not send" and where the zip was saved' % mode, isinstance(r, dict) and not r['sent']['ok'] and 'Could not send' in t
+                  and 'saved to' in t and Path(r['path']).is_file(), t)
+            check('notsent[%s]: Open folder and the issues page' % mode, 'r_folder' in app.w and ('r_issues' in app.w) == bool(precheck.MA2_SUPPORT_URL))
+            app.w['r_folder'].invoke(); check('notsent[%s]: Open folder shows the zip' % mode, app.launches[-1] == ('select', str(r['path'])), app.launches[-1:])
+            if 'r_issues' in app.w: app.w['r_issues'].invoke(); check('notsent[%s]: the issues page opens' % mode, app.launches[-1][0] == 'web')
+            check('notsent[%s]: fits' % mode, not layout_problems(app), layout_problems(app))
+            if mode == '429':
+                check('notsent[429]: the relay\'s own words are shown', 'Too many reports' in t, t)
+                snap(root, SHOTS / 'report-4-busy.png'); owner_shot(root, '29-report-not-sent.png')
+            if mode != 'ok': check('notsent[%s]: exactly one request' % mode, len(relay.requests) == n0 + 1, len(relay.requests) - n0)
+            app.on_escape(); pump(root, 0.1); check('notsent[%s]: Esc goes back' % mode, app.screen == 'setup')
+            root.destroy()
+        report.TIMEOUT = real_timeout; relay.mode = 'ok'
+        # 3. a build without a relay address: SAVE REPORT, Save only, nothing sent
+        os.environ.pop('MA2_REPORT_RELAY', None); report.CONFIG = WORK / 'tmp' / 'no-report-config.json'
+        d = fresh_env(); os.environ['MA2_FAKE_FAIL'] = 'build:build_failed'; n0 = len(relay.requests)
+        root, app = rig.make(); ready_disc(root, app, d); app.primary.invoke(); run_to(root, app, 'stop', 60); pump(root, 0.3)
+        check('unset: the failure screen offers SAVE REPORT', app.w.get('send') is not None and app.w['send'].text == 'SAVE REPORT')
+        app.w['send'].invoke(); pump(root, 0.2); t = screen_text(app)
+        check('unset: SAVE A REPORT, "Nothing is sent", no Save-a-copy link', 'SAVE A REPORT' in t and 'Nothing is sent' in t and 'r_save' not in app.w and app.primary.text == 'SAVE', t)
+        app.primary.invoke(); until(root, lambda: app.rep['result'] is not None, 60); pump(root, 0.3)
+        r = app.rep['result']; t = screen_text(app)
+        check('unset: "Report saved." with the folder; nothing sent', 'Report saved.' in t and isinstance(r, dict) and Path(r['path']).is_file()
+              and len(relay.requests) == n0, t)
+        owner_shot(root, '30-report-saved.png')
+        root.destroy(); os.environ.pop('MA2_FAKE_FAIL', None); report.CONFIG = real_cfg
+        # 4. Done and Update / Repair: a quiet Report a problem; a whole install makes no request
+        d = fresh_env(); os.environ['MA2_REPORT_RELAY'] = relay.url; n0 = len(relay.requests)
+        root, app = rig.make(); ready_disc(root, app, d); app.facts['compiler'] = {'state': 'ready'}
+        app.primary.invoke(); run_to(root, app, 'done', 90); pump(root, 0.3)
+        check('entries: a whole install sends nothing', len(relay.requests) == n0)
+        check('entries: Done has Report a problem', 'report' in app.w and not layout_problems(app), layout_problems(app))
+        app.w['report'].invoke(); pump(root, 0.2)
+        check('entries: it opens the report page (manual)', app.screen == 'report' and app.rep['kind'] == 'manual')
+        app.on_escape(); pump(root, 0.1); check('entries: Esc goes back to Done', app.screen == 'done')
+        for m in ('update', 'maintain', 'resume'):
+            app.mode = m; app.go('setup'); pump(root, 0.15)
+            check('entries: %s has Report a problem and fits' % m, 'report' in app.w and not layout_problems(app), (list(app.w), layout_problems(app)))
+        root.destroy()
+        # 5. faults: they land on Collect diagnostics
+        d = fresh_env(); root, app = rig.make(); pump(root, 0.2)
+        real = report.make_and_send
+        report.make_and_send = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('simulated'))
+        try:
+            app.open_report(); pump(root, 0.1); app.primary.invoke(); until(root, lambda: app.screen == 'diag' and app.diag.get('result'), 60); pump(root, 0.2)
+            r = app.diag.get('result')
+            check('fault[report collect]: lands on Collect diagnostics with the zip saved', app.screen == 'diag' and isinstance(r, dict) and Path(r['path']).is_file(), (app.screen, r))
+        finally:
+            report.make_and_send = real
+        real = gui.App._scr_report
+        gui.App._scr_report = lambda self: (_ for _ in ()).throw(RuntimeError('simulated'))
+        try:
+            app.go('setup'); app.open_report(); pump(root, 0.2)
+            check('fault[report page]: the page failing shows Collect diagnostics', app.screen == 'diag' and 'COLLECT DIAGNOSTICS' in screen_text(app) and app.primary.text == 'COLLECT')
+            app.on_escape(); pump(root, 0.1); check('fault[report page]: Esc goes back', app.screen == 'setup')
+        finally:
+            gui.App._scr_report = real
+        real = report.available
+        report.available = lambda: (_ for _ in ()).throw(RuntimeError('simulated'))
+        try:
+            check('fault[relay check]: counts as no relay (Save only)', gui.report_available() is False)
+        finally:
+            report.available = real
+        root.destroy()
+    finally:
+        relay.stop(); gui.App.web = real_web; report.CONFIG = real_cfg; report.TIMEOUT = real_timeout
+        for k in ('MA2_REPORT_RELAY', 'MA2_FAKE_FAIL'): os.environ.pop(k, None)
+
 def scenario_found():
     """A disc image already in Downloads opens Setup on Disc ready (read-only search)."""
     d = fresh_env(); dl = d / 'Downloads'; dl.mkdir()
@@ -871,7 +1193,8 @@ if __name__ == '__main__':
     if '--shots' in args:
         i = args.index('--shots'); OWNER_SHOTS = Path(args[i + 1]); OWNER_SHOTS.mkdir(parents=True, exist_ok=True); del args[i:i + 2]
     names = args or ['happy', 'engine', 'fail', 'cancel', 'update', 'elsewhere', 'maintain', 'resume', 'extras', 'stops', 'tools', 'blocked', 'menu', 'keyboard',
-                     'drop', 'faults', 'startup', 'layout', 'dpi', 'hooks', 'memwait', 'eta', 'found', 'plain', 'fonts', 'errors']
+                     'drop', 'faults', 'startup', 'layout', 'dpi', 'hooks', 'memwait', 'eta', 'found', 'plain', 'fonts', 'errors',
+                     'overrun', 'report', 'quick', 'selfupdate']
     for n in names:
         print('== %s' % n, flush=True)
         try:

@@ -1,0 +1,11 @@
+{
+  "about": "recomp-install.json as the game reads it: build identity log, own version, managed_by",
+  "kind": "c",
+  "src": "install_json.c",
+  "slices": [["kit/source/game/src/main.c", ["json_field", "log_build_identity"]]],
+  "include": ["kit/source/game/src", "kit/source/runtime/src"],
+  "libs": ["user32.lib", "advapi32.lib"],
+  "max_len": 70000,
+  "timeout": 10,
+  "seed_globs": ["**/*.json"]
+}

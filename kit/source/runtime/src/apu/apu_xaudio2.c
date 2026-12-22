@@ -19,6 +19,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <xaudio2.h>
+#include "../platform/pc_switch.h"   /* [Audio] OutputCheck */
 
 #pragma comment(lib, "xaudio2.lib")
 #pragma comment(lib, "ole32.lib")
@@ -41,6 +42,9 @@ static HANDLE                  g_xa2_buffer_event;
 static int                     g_xa2_started;
 static unsigned                g_xa2_starved, g_xa2_backpressure;
 static int                     g_xa2_was_empty;
+/* 1.1.6 [HEALTH]: session totals. g_xa2_starved/backpressure restart at every (re)open; these do not.
+ * APU thread only (written in xa2_submit_samples, read through xa2_health_counters). */
+static unsigned                g_xa2_starved_total, g_xa2_bp_total;
 
 /* ---- EW-B3: device-loss handling -------------------------------------
  * A lost output device used to freeze the APU thread for ever: OnBufferEnd
@@ -71,6 +75,98 @@ static int                     g_xa2_hook_fail_done, g_xa2_hook_init_logged;
 
 static int  xa2_open(void);
 static void xa2_teardown(int close_event);
+
+/* 1.1.6: one line per (re)open describing the default output endpoint's shared-mode mix format and
+ * its form factor (speakers, headphones, headset, HDMI/display, ...). A Bluetooth headset in
+ * hands-free mode shows as a 8000/16000 Hz mono mix. No device name, no device ID (privacy).
+ * Plain COM on the APU thread, already in the MTA; any failure prints nothing. */
+#include <mmdeviceapi.h>
+static const GUID xa2_clsid_enum = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
+static const GUID xa2_iid_enum   = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
+static const PROPERTYKEY xa2_pkey_format = {{0xF19F064D,0x082C,0x4E27,{0xBC,0x73,0x68,0x82,0xA1,0xBB,0x8E,0x4C}},0};
+static const PROPERTYKEY xa2_pkey_form   = {{0x1DA5D803,0xD492,0x4EDD,{0x8C,0x23,0xE0,0xC0,0xFF,0xEE,0x7F,0x0E}},0};
+static void xa2_log_endpoint(void)
+{
+    static const char *const forms[] = {"network","speakers","line","headphones","microphone","headset",
+                                        "handset","digital","spdif","display","unknown"};
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IPropertyStore *ps = NULL;
+    PROPVARIANT v;
+    unsigned rate = 0, ch = 0, form = 10;
+    if (FAILED(CoCreateInstance(&xa2_clsid_enum, NULL, CLSCTX_ALL, &xa2_iid_enum, (void **)&en)) || !en) return;
+    if (SUCCEEDED(en->lpVtbl->GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) && dev &&
+        SUCCEEDED(dev->lpVtbl->OpenPropertyStore(dev, STGM_READ, &ps)) && ps) {
+        PropVariantInit(&v);
+        if (SUCCEEDED(ps->lpVtbl->GetValue(ps, &xa2_pkey_format, &v)) && v.vt == VT_BLOB &&
+            v.blob.cbSize >= sizeof(WAVEFORMATEX) && v.blob.pBlobData) {
+            const WAVEFORMATEX *w = (const WAVEFORMATEX *)v.blob.pBlobData;
+            rate = w->nSamplesPerSec; ch = w->nChannels;
+        }
+        PropVariantClear(&v);
+        PropVariantInit(&v);
+        if (SUCCEEDED(ps->lpVtbl->GetValue(ps, &xa2_pkey_form, &v)) && v.vt == VT_UI4 && v.ulVal <= 10)
+            form = v.ulVal;
+        PropVariantClear(&v);
+        fprintf(stderr, "[XA2] output device: mix=%u Hz %u ch, form=%s\n", rate, ch, forms[form]);
+    }
+    if (ps) ps->lpVtbl->Release(ps);
+    if (dev) dev->lpVtbl->Release(dev);
+    en->lpVtbl->Release(en);
+}
+
+/* 1.2.4 (MA2-XRCFPU "no sound"): the two Windows volume controls between the game and the player's
+ * ears, read from the default output endpoint: the device's own volume and mute, and this program's
+ * slider and mute in the Windows volume mixer (Windows keeps that one per program, across runs).
+ * Printed at every (re)open and again from the output check when a value changed. No device name.
+ * Same plain COM as xa2_log_endpoint; any failure prints nothing. force=0 prints only on a change. */
+#include <endpointvolume.h>
+#include <audiopolicy.h>
+static const GUID xa2_iid_endpoint_volume = {0x5CDF2C82,0x841E,0x4546,{0x97,0x22,0x0C,0xF7,0x40,0x78,0x22,0x9A}};
+static const GUID xa2_iid_session_manager = {0xBFA971F1,0x4D5E,0x40BB,{0x93,0x5E,0x96,0x70,0x39,0xBF,0xBE,0xE4}};
+static void xa2_log_levels_ex(int force)
+{
+    static int last_dev = -2, last_dev_mute = -2, last_app = -2, last_app_mute = -2;
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IAudioEndpointVolume *ev = NULL;
+    IAudioSessionManager *sm = NULL;
+    ISimpleAudioVolume *sv = NULL;
+    int dev_pct = -1, dev_mute = -1, app_pct = -1, app_mute = -1;
+    float f = 0.0f;
+    BOOL b = FALSE;
+    if (FAILED(CoCreateInstance(&xa2_clsid_enum, NULL, CLSCTX_ALL, &xa2_iid_enum, (void **)&en)) || !en) return;
+    if (SUCCEEDED(en->lpVtbl->GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) && dev) {
+        if (SUCCEEDED(dev->lpVtbl->Activate(dev, &xa2_iid_endpoint_volume, CLSCTX_ALL, NULL, (void **)&ev)) && ev) {
+            if (SUCCEEDED(ev->lpVtbl->GetMasterVolumeLevelScalar(ev, &f))) dev_pct = (int)(f * 100.0f + 0.5f);
+            if (SUCCEEDED(ev->lpVtbl->GetMute(ev, &b))) dev_mute = b ? 1 : 0;
+        }
+        if (SUCCEEDED(dev->lpVtbl->Activate(dev, &xa2_iid_session_manager, CLSCTX_ALL, NULL, (void **)&sm)) && sm &&
+            SUCCEEDED(sm->lpVtbl->GetSimpleAudioVolume(sm, NULL, FALSE, &sv)) && sv) {
+            if (SUCCEEDED(sv->lpVtbl->GetMasterVolume(sv, &f))) app_pct = (int)(f * 100.0f + 0.5f);
+            if (SUCCEEDED(sv->lpVtbl->GetMute(sv, &b))) app_mute = b ? 1 : 0;
+        }
+    }
+    if (sv) sv->lpVtbl->Release(sv);
+    if (sm) sm->lpVtbl->Release(sm);
+    if (ev) ev->lpVtbl->Release(ev);
+    if (dev) dev->lpVtbl->Release(dev);
+    en->lpVtbl->Release(en);
+    if (dev_pct < 0 && app_pct < 0) return;
+    if (!force && dev_pct == last_dev && dev_mute == last_dev_mute && app_pct == last_app && app_mute == last_app_mute)
+        return;
+    last_dev = dev_pct; last_dev_mute = dev_mute; last_app = app_pct; last_app_mute = app_mute;
+    fprintf(stderr, "[XA2] output levels: device volume %d%% muted=%d, this game in the Windows volume mixer %d%% muted=%d%s\n",
+            dev_pct, dev_mute, app_pct, app_mute,
+            dev_mute == 1 ? " (the output device is muted in Windows: no sound will be heard)" :
+            app_mute == 1 ? " (the game is muted in the Windows volume mixer: no sound will be heard)" :
+            dev_pct == 0  ? " (the output device volume is 0: no sound will be heard)" :
+            app_pct == 0  ? " (the game's volume in the Windows volume mixer is 0: no sound will be heard)" : "");
+}
+void xa2_log_levels(void)
+{
+    if (g_xa2_initialized) xa2_log_levels_ex(0);
+}
 
 static void xa2_read_hooks(void)
 {
@@ -216,6 +312,8 @@ static int xa2_open(void)
 
     fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers)\n",
             XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES);
+    xa2_log_endpoint();
+    if (pc_switch("RECOMP_AUDIO_OUTPUT_CHECK", "Audio", "OutputCheck", 1)) xa2_log_levels_ex(1);
     return 1;
 
 fail:
@@ -329,15 +427,17 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
         num_samples <= 0 || num_samples > XA2_BUF_SAMPLES) return 0;
 
     IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-    if (g_xa2_started && !state.BuffersQueued && !g_xa2_was_empty)
+    if (g_xa2_started && !state.BuffersQueued && !g_xa2_was_empty) {
         g_xa2_starved++;
+        g_xa2_starved_total++;
+    }
     g_xa2_was_empty = !state.BuffersQueued;
 
     idx = g_xa2_next_buf;
     for (int tried = 0; tried < XA2_NUM_BUFS; tried++) {
         if (!InterlockedCompareExchange(&g_xa2_busy[idx], 1, 0)) break;
         idx = (idx + 1) % XA2_NUM_BUFS;
-        if (tried == XA2_NUM_BUFS - 1) { g_xa2_backpressure++; return 0; }
+        if (tried == XA2_NUM_BUFS - 1) { g_xa2_backpressure++; g_xa2_bp_total++; return 0; }
     }
     copy_samples = num_samples;
     memcpy(g_xa2_bufs[idx], samples, copy_samples * XA2_CHANNELS * sizeof(int16_t));
@@ -419,13 +519,35 @@ int xa2_get_buffer_size(void)
     return XA2_BUF_SAMPLES;
 }
 
+/* 1.1.6 [HEALTH] (APU thread): session totals, unaffected by device reopens. */
+void xa2_health_counters(unsigned *underruns, unsigned *backpressure, unsigned *dropped,
+                         unsigned *stalls, unsigned *reopens)
+{
+    if (underruns) *underruns = g_xa2_starved_total;
+    if (backpressure) *backpressure = g_xa2_bp_total;
+    if (dropped) *dropped = g_xa2_dropped;
+    if (stalls) *stalls = g_xa2_stalls;
+    if (reopens) *reopens = g_xa2_reopens;
+}
+
+/* 1.1.6 (APU thread): the APU thread was idle (guest stopped the APU, or mcpx_apu_hold) and the
+ * output queue ran dry on purpose; do not count the first empty queue after it as an underrun. */
+void xa2_note_idle(void)
+{
+    g_xa2_was_empty = 1;
+}
+
 #else /* !_WIN32 -- POSIX stubs (no audio output yet) */
 
 int  xa2_init(void)                                   { return 0; }
 void xa2_shutdown(void)                               {}
 int  xa2_is_active(void)                              { return 0; }
 int  xa2_submit_samples(const int16_t *s, int n)      { (void)s; (void)n; return 0; }
+void xa2_log_levels(void)                             {}
 int  xa2_get_buffer_size(void)                        { return 0; }
+void xa2_health_counters(unsigned *u, unsigned *b, unsigned *d, unsigned *s, unsigned *r)
+{ if (u) *u = 0; if (b) *b = 0; if (d) *d = 0; if (s) *s = 0; if (r) *r = 0; }
+void xa2_note_idle(void)                              {}
 int  xa2_wait_for_space(int milliseconds)             { (void)milliseconds; return -1; }
 
 #endif /* _WIN32 */

@@ -1,0 +1,15 @@
+{
+  "about": "bot navigation: text graph (retail *_Mech.map, BotNav gen_*.map) and the traversal cache file",
+  "kind": "c",
+  "src": "bot_nav.c",
+  "include": ["kit/source/game/src/bots"],
+  "slices": [["kit/source/game/src/bots/ma2_bot_nav.c",
+              ["Ma2Nav", "dist3", "nav_free_arrays", "ma2_nav_free", "nav_finalize", "IdPair", "idpair_cmp",
+               "ma2_nav_load_text", "nearest_in", "ma2_nav_nearest", "TG_CELL", "NAVC_MAGIC", "NavcHdr", "NavcView",
+               "navc_hash", "navc_total", "navc_view", "navc_payload_hash", "ma2_trav_cache_read"]]],
+  "libs": ["user32.lib"],
+  "max_len": 1048576,
+  "max_seed_bytes": 1048576,
+  "timeout": 20,
+  "seed_globs": ["**/*.map", "**/*.navc"]
+}

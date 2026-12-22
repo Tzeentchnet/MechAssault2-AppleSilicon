@@ -1,0 +1,7 @@
+{
+  "about": "installer: stamp, state, manifest, cache, previous and installer.json records of an earlier run",
+  "kind": "python",
+  "src": "inst_manifest.py",
+  "max_seed_bytes": 65536,
+  "seed_globs": ["*.json"]
+}

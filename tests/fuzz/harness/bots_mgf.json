@@ -1,0 +1,13 @@
+{
+  "about": "bots' level archive reader (MGF + inflate) and its Pathfinding *_Mech.map lookup",
+  "kind": "c",
+  "src": "bots_mgf.c",
+  "slices": [["kit/source/game/src/bots/ma2_bots_core.c",
+              ["Inf", "Huff", "inf_bits", "huff_build", "huff_decode", "k_lbase", "k_lext", "k_dbase", "k_dext",
+               "inf_codes", "inf_block_stored", "inf_block_fixed", "inf_block_dynamic", "zlib_inflate",
+               "Mgf", "mgf_close", "mgf_open", "mgf_read", "mgf_find_file"]]],
+  "max_len": 262144,
+  "max_seed_bytes": 262144,
+  "timeout": 20,
+  "seed_globs": ["**/*.mgf", "**/*.ma2map"]
+}

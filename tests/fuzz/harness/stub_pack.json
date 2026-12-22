@@ -1,0 +1,13 @@
+{
+  "about": "installer stub: trailer, MA2KIT01 index, LZMA unpack, paths kept inside the unpack folder",
+  "kind": "cpp",
+  "src": "stub_pack.cpp",
+  "slices": [["installer-exe/stub.cpp",
+              ["Trailer", "widen", "Unpack", "read_at", "trailer_at", "certificate_table", "read_trailer",
+               "running_under_wine", "kit_path_ok", "kMaxKitFile", "unpack_files", "unpack"]]],
+  "include": ["installer-exe"],
+  "libs": ["cabinet.lib"],
+  "max_len": 262144,
+  "timeout": 20,
+  "seed_globs": ["*.bin"]
+}

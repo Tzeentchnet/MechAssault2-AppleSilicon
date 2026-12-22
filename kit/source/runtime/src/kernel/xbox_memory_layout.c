@@ -15,7 +15,13 @@
 #include "xbox_memory_layout.h"
 #include "kernel.h"
 #include "guest_vmem.h"
+#include "xbox_heap_segment.h"   /* the heap-segment reservation rule */
+#include "xbox_layout_pick.h"   /* a free base when the fixed ones fail (Wine/Proton; Windows since 1.2.2) */
+#ifdef _WIN32
+#include <psapi.h>              /* K32GetMappedFileNameW: naming what is in the way */
+#endif
 #include "nv2a_gpu_memory.h"
+#include "../platform/pc_wine.h"     /* Wine/Proton: in-process naps */
 #include "../platform/pc_cpu_topo.h"
 #include "../platform/pc_switch.h"   /* T2-2: [Render] ExecWake */
 #include "../platform/host_cpu.h"
@@ -25,6 +31,9 @@
 #include <setjmp.h>
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>   /* _dyld_get_image_header (RECOMP_HEAP_TRACE) */
+#endif
 #include "../platform/posix_mmio.h"
 #endif
 
@@ -75,6 +84,11 @@ static HANDLE g_mapping_handle = NULL;
 
 /* Mirror view pointers for cleanup */
 static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
+#ifdef _WIN32
+/* Wine/Proton only: the mirror slots, reserved as soon as a scanned base is mapped, so nothing Wine allocates while the
+ * rest of the layout is set up can land in them (seen under Proton 11: mirror 1 lost to a later allocation). */
+static void *g_wine_mirror_hold[XBOX_NUM_MIRRORS] = {0};
+#endif
 
 /* The base view and its 28 mirrors occupy one contiguous span. Reserving that
  * span up front is what makes the mirrors placeable at all: each one sits at
@@ -1164,7 +1178,9 @@ static void nv2a_idle_wait(int active, volatile uint32_t *regs)
         int64_t pt = nv2a_prof_ticks();
         /* 250 us, relative; T2-2: the shorter tail inside the traffic window, poll modes only */
         due.QuadPart = window && s_exec_wake ? -10LL * s_exec_window_us : -2500;
-        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        if (pc_wine_nap(-due.QuadPart)) {
+            s_wake.timers++;   /* Wine/Proton: the same nap in-process (pc_wine.h); a timer there waits >= 1 ms */
+        } else if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
             WaitForSingleObject(timer, 5);
             s_wake.timers++;
         } else {
@@ -2081,6 +2097,205 @@ static int mirror_conflicts_with_aperture(unsigned mirror)
 }
 #endif
 
+/* 1.2.2 (report OQJ672): holding the layout from the first line of WinMain, and naming what is in the way.
+ *
+ * On Windows the fixed bases were 0x10000, 8, 16 and 32 MB, then 256 MB. The 256 MB base can never work there: its
+ * 27th RAM mirror covers host 0x7C000000-0x80000000, and every Windows process has the shared user data page at
+ * 0x7FFE0000. So once anything sat in the low 96 MB (in that report: all three launches mapped the base at 256 MB and
+ * lost mirror 27 with error 487), the game could not start at all.
+ *
+ * xbox_MemoryLayoutEarlyHold(), called first thing in WinMain, picks the lowest base whose every window is free
+ * (xbox_layout_pick.h; 0x10000 on a normal PC, so the layout is exactly what it was) and reserves those windows, so
+ * nothing the game does before xbox_MemoryLayoutInit (threads, the update check, DLLs) can land in them. Each hold is
+ * released just before its window is mapped. If low memory is already taken before main (a DLL loaded into the
+ * process, or Windows placing allocations low), the pick is simply a higher free base. Under Wine nothing here runs:
+ * Wine keeps its own search below. If the layout still fails, layout_report_occupants() logs what holds each window
+ * (module name, mapped file name or kind of memory; names only, no folders). */
+#ifdef _WIN32
+typedef struct { void *p; uintptr_t lo, hi; } LayoutHold;
+static LayoutHold s_hold[XBOX_NUM_MIRRORS + 8];
+static int s_hold_count, s_hold_wanted;
+static uintptr_t s_hold_base;          /* the base the holds were made for, 0 = none */
+static uintptr_t s_hold_pick;          /* what the early scan picked (0 = no base fits, or not run) */
+static int s_hold_ran, s_layout_legacy;
+static char s_blocker[64];             /* the first DLL found in the way, for the message box */
+static char s_test_note[256];          /* what the test hooks did (logged later: the log is not open yet) */
+
+static void layout_hold_release(uintptr_t lo, uintptr_t hi)
+{
+    for (int i = 0; i < s_hold_count; i++)
+        if (s_hold[i].p && s_hold[i].lo < hi && lo < s_hold[i].hi) {
+            VirtualFree(s_hold[i].p, 0, MEM_RELEASE);
+            s_hold[i].p = NULL;
+        }
+}
+
+static void layout_hold_release_all(void) { layout_hold_release(0, UINTPTR_MAX); }
+
+static void layout_hold_add(uintptr_t lo, size_t size)
+{
+    if (s_hold_count >= (int)(sizeof s_hold / sizeof s_hold[0])) return;
+    s_hold_wanted++;
+    void *p = VirtualAlloc((LPVOID)lo, size, MEM_RESERVE, PAGE_NOACCESS);
+    if (p && (uintptr_t)p != lo) { VirtualFree(p, 0, MEM_RELEASE); p = NULL; }
+    if (!p) return;
+    s_hold[s_hold_count].p = p; s_hold[s_hold_count].lo = lo; s_hold[s_hold_count].hi = lo + size;
+    s_hold_count++;
+}
+
+/* Reserve every window of the layout at `base` (the RAM slot and each mirror slot separately, so each can be released
+ * on its own). skip_base: the base slot is already mapped. */
+static void layout_hold_windows(uintptr_t base, size_t map_size, int skip_base)
+{
+    XboxBusyRange w[6];
+    size_t nw = xbox_layout_windows(map_size, XBOX_NUM_MIRRORS, w);
+    for (uint64_t off = skip_base ? map_size : 0; off + map_size <= w[0].hi; off += map_size)
+        layout_hold_add(base + (uintptr_t)off, map_size);
+    for (size_t i = 1; i < nw; i++)
+        layout_hold_add(base + (uintptr_t)w[i].lo, (size_t)(w[i].hi - w[i].lo));
+}
+
+static int layout_is_ours(const void *alloc)
+{
+    if (!alloc) return 0;
+    if (alloc == g_memory_base || alloc == g_contig_memory || alloc == g_tiled_view || alloc == g_nv2a_memory ||
+        alloc == g_mcpx_memory || alloc == g_flash_memory)
+        return 1;
+    for (int m = 0; m < XBOX_NUM_MIRRORS; m++)
+        if (alloc == g_mirror_views[m]) return 1;
+    return 0;
+}
+
+static const wchar_t *layout_basename(const wchar_t *path)
+{
+    const wchar_t *b = path;
+    for (const wchar_t *s = path; *s; s++)
+        if (*s == L'\\' || *s == L'/') b = s + 1;
+    return b;
+}
+
+/* What holds [lo, hi) of one window of the layout at `base`, one line per allocation (at most `*budget` lines). */
+static void layout_report_window(uintptr_t base, const char *what, uint64_t guest_lo, uint64_t guest_hi, int *budget)
+{
+    uintptr_t a = base + (uintptr_t)guest_lo, hi = base + (uintptr_t)guest_hi;
+    const void *last = NULL;
+    while (a < hi && *budget > 0) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((LPCVOID)a, &m, sizeof m)) break;
+        uintptr_t rlo = (uintptr_t)m.BaseAddress, rhi = rlo + m.RegionSize;
+        if (rhi <= a) break;
+        if (m.State != MEM_FREE && m.AllocationBase != last && !layout_is_ours(m.AllocationBase)) {
+            wchar_t path[MAX_PATH] = L"";
+            char name[96] = "";
+            const char *kind;
+            last = m.AllocationBase;
+            if (m.Type == MEM_IMAGE) {
+                kind = "DLL";
+                if (!GetModuleFileNameW((HMODULE)m.AllocationBase, path, MAX_PATH))
+                    K32GetMappedFileNameW(GetCurrentProcess(), m.AllocationBase, path, MAX_PATH);
+            } else if (m.Type == MEM_MAPPED) {
+                kind = "mapped file";
+                if (!K32GetMappedFileNameW(GetCurrentProcess(), m.AllocationBase, path, MAX_PATH)) kind = "shared memory";
+            } else if (rlo >= 0x7FFE0000u && rhi <= 0x7FFF0000u) {
+                kind = "a Windows shared page (fixed in every process)";
+            } else {
+                kind = m.State == MEM_COMMIT ? "private memory (in use)" : "private memory (reserved)";
+            }
+            if (path[0]) WideCharToMultiByte(CP_UTF8, 0, layout_basename(path), -1, name, sizeof name, NULL, NULL);
+            fprintf(stderr, "[LAYOUT] in the way: %p-%p in the %s window (guest 0x%08llX): %s%s%s\n",
+                    (void *)rlo, (void *)rhi, what, (unsigned long long)(rlo - base), kind, name[0] ? " " : "", name);
+            if (m.Type == MEM_IMAGE && name[0] && !s_blocker[0])
+                snprintf(s_blocker, sizeof s_blocker, "%s", name);
+            (*budget)--;
+        }
+        a = rhi;
+    }
+}
+
+/* Logged when the layout fails: what holds the windows of the layout at 0x10000 (the one a normal PC uses) and, if
+ * the game was trying another base, of that one too. Our own views are left out. */
+static void layout_report_occupants(void)
+{
+    static const char *names[6] = {"RAM", "contiguous", "tiled", "NV2A", "MCPX", "flash"};
+    uintptr_t bases[2] = {XBOX_BASE_ADDRESS, g_memory_base ? (uintptr_t)g_memory_base : s_hold_pick};
+    size_t size = g_memory_size ? g_memory_size : (g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram);
+    int budget = 24, before;
+    layout_hold_release_all();
+    fprintf(stderr, "[LAYOUT] early hold: base %p, %d/%d windows held; scan pick %p%s\n", (void *)s_hold_base,
+            s_hold_count, s_hold_wanted, (void *)s_hold_pick, s_layout_legacy ? " (legacy order, test)" : "");
+    before = budget;
+    for (int b = 0; b < 2; b++) {
+        XboxBusyRange w[6];
+        size_t nw;
+        if (!bases[b] || (b == 1 && bases[1] == bases[0])) continue;
+        nw = xbox_layout_windows(size, XBOX_NUM_MIRRORS, w);
+        fprintf(stderr, "[LAYOUT] windows of the layout at %p:\n", (void *)bases[b]);
+        for (size_t i = 0; i < nw; i++)
+            layout_report_window(bases[b], names[i], w[i].lo, w[i].hi, &budget);
+    }
+    if (budget == before) fprintf(stderr, "[LAYOUT] nothing in the way now (taken while starting, then freed)\n");
+    if (s_blocker[0]) fprintf(stderr, "[LAYOUT] blocker: %s\n", s_blocker);
+}
+
+/* RECOMP_TEST_LAYOUT_OCCUPY=<addr>[:<size>][,...] (hex) reserves those ranges, and RECOMP_TEST_LAYOUT_OCCUPY_DLL=<path>
+ * loads that DLL, before the early hold: something already in low memory before main, as on the OQJ672 PC.
+ * RECOMP_TEST_LAYOUT_LEGACY=1 skips the early hold and the Windows search: the 1.2.1 order, to show the failure. */
+static void layout_test_occupy(void)
+{
+    const char *s = getenv("RECOMP_TEST_LAYOUT_OCCUPY");
+    while (s && *s) {
+        char *end;
+        unsigned long long lo = strtoull(s, &end, 16), size = 0x1000000;
+        if (end == s) break;
+        if (*end == ':') size = strtoull(end + 1, &end, 16);
+        void *p = VirtualAlloc((LPVOID)(uintptr_t)lo, (SIZE_T)size, MEM_RESERVE, PAGE_NOACCESS);
+        size_t used = strlen(s_test_note);
+        snprintf(s_test_note + used, sizeof s_test_note - used, " occupied %p+%llX:%s", (void *)(uintptr_t)lo, size,
+                 p ? "yes" : "no");
+        s = end;
+        while (*s == ',' || *s == ' ') s++;
+    }
+    s = getenv("RECOMP_TEST_LAYOUT_OCCUPY_DLL");
+    if (s && *s && getenv("RECOMP_SAVE_DIR")) {          /* harness runs only */
+        HMODULE h = LoadLibraryA(s);
+        size_t used = strlen(s_test_note);
+        snprintf(s_test_note + used, sizeof s_test_note - used, " DLL at %p", (void *)h);
+    }
+}
+#endif
+
+void xbox_MemoryLayoutEarlyHold(void)
+{
+#ifdef _WIN32
+    size_t size = g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram;
+    if (s_hold_ran) return;
+    s_hold_ran = 1;
+    layout_test_occupy();
+    if (getenv("RECOMP_TEST_LAYOUT_LEGACY")) { s_layout_legacy = 1; return; }
+    if (xbox_layout_under_wine()) return;              /* Wine/Proton: unchanged, see xbox_layout_pick.h */
+    s_hold_pick = xbox_layout_scan_base(size, XBOX_NUM_MIRRORS);
+    if (!s_hold_pick) return;                          /* no base fits now: the fixed bases are tried as before */
+    layout_hold_windows(s_hold_pick, size, 0);
+    if (s_hold_count && s_hold[0].p && s_hold[0].lo == s_hold_pick) s_hold_base = s_hold_pick;
+    else layout_hold_release_all();
+#endif
+}
+
+const char *xbox_MemoryLayoutBlocker(void)
+{
+#ifdef _WIN32
+    return s_blocker[0] ? s_blocker : NULL;
+#else
+    return NULL;
+#endif
+}
+
+#ifdef _WIN32
+#define LAYOUT_HOLD_RELEASE(lo, size) layout_hold_release((uintptr_t)(lo), (uintptr_t)(lo) + (uintptr_t)(size))
+#else
+#define LAYOUT_HOLD_RELEASE(lo, size) ((void)0)
+#endif
+
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     if (!xbe_data || xbe_size < XBE_TLS_ADDR_OFFSET + sizeof(uint32_t)) {
@@ -2103,6 +2318,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     }
     s_layout_failed = 0;
     g_apu_mmio_trapped = 0;
+#ifdef _WIN32
+    if (s_test_note[0]) fprintf(stderr, "[LAYOUT] test:%s\n", s_test_note);
+    if (s_hold_ran)
+        fprintf(stderr, "[LAYOUT] early hold: base %p, %d/%d windows held%s\n", (void *)s_hold_base, s_hold_count,
+                s_hold_wanted, s_layout_legacy ? " (legacy order, test)" : "");
+#endif
 
     /*
      * Calculate the full range we need to map.
@@ -2215,8 +2436,56 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         }
 #endif
 
+#ifdef _WIN32
+        /* 1.2.2: the base held since the start of WinMain (0x10000 on a normal PC: the same layout as before). */
+        if (s_hold_base) {
+            LAYOUT_HOLD_RELEASE(s_hold_base, g_memory_size);
+            g_memory_base = MapViewOfFileEx(g_mapping_handle, FILE_MAP_ALL_ACCESS, 0, 0, g_memory_size, (LPVOID)s_hold_base);
+            if (g_memory_base && (uintptr_t)g_memory_base != s_hold_base) { UnmapViewOfFile(g_memory_base); g_memory_base = NULL; }
+            if (!g_memory_base || s_hold_base != XBOX_BASE_ADDRESS)
+                fprintf(stderr, "xbox_MemoryLayoutInit: base %p held from start (%d/%d windows held): %s\n",
+                        (void *)s_hold_base, s_hold_count, s_hold_wanted, g_memory_base ? "used" : "lost, trying the fixed bases");
+            if (!g_memory_base) layout_hold_release_all();
+        }
+#endif
         const size_t n_bases = sizeof(try_bases) / sizeof(try_bases[0]);
         for (size_t i = 0; !g_memory_base && i < n_bases; i++) {
+#ifdef _WIN32
+            /* Windows (1.2.2): the 256 MB base cannot work here (its mirror 27 covers the shared user data page at
+             * 0x7FFE0000), so first a base chosen from the free address space, every window checked. */
+            if (try_bases[i] == 0x10000000 && !s_layout_legacy && !xbox_layout_under_wine()) {
+                uintptr_t pick = xbox_layout_scan_base(g_memory_size, XBOX_NUM_MIRRORS);
+                if (pick) {
+                    g_memory_base = MapViewOfFileEx(g_mapping_handle, FILE_MAP_ALL_ACCESS, 0, 0, g_memory_size, (LPVOID)pick);
+                    if (g_memory_base && (uintptr_t)g_memory_base != pick) { UnmapViewOfFile(g_memory_base); g_memory_base = NULL; }
+                }
+                fprintf(stderr, "xbox_MemoryLayoutInit: fixed low bases taken; free base %p %s\n",
+                        (void *)pick, g_memory_base ? "used" : "not usable, trying the next fixed base");
+                if (g_memory_base) {
+                    layout_hold_windows(pick, g_memory_size, 1);
+                    break;
+                }
+            }
+            /* Wine/Proton only (never on Windows): before the 256 MB base, whose mirrors and tiled aperture collide
+             * with Wine 11's own reservations, a base chosen from the real free address space (xbox_layout_pick.h). */
+            if (try_bases[i] == 0x10000000 && xbox_layout_under_wine()) {
+                uintptr_t pick = xbox_layout_scan_base(g_memory_size, XBOX_NUM_MIRRORS);
+                if (pick) {
+                    g_memory_base = MapViewOfFileEx(g_mapping_handle, FILE_MAP_ALL_ACCESS, 0, 0, g_memory_size, (LPVOID)pick);
+                    if (g_memory_base && (uintptr_t)g_memory_base != pick) { UnmapViewOfFile(g_memory_base); g_memory_base = NULL; }
+                }
+                fprintf(stderr, "xbox_MemoryLayoutInit: Wine: fixed low bases taken; free base %p %s\n",
+                        (void *)pick, g_memory_base ? "used" : "not usable, trying the next fixed base");
+                if (g_memory_base) {
+                    for (int m = 0; m < XBOX_NUM_MIRRORS; m++) {
+                        uintptr_t slot = (uintptr_t)g_memory_base + (uintptr_t)(m + 1) * g_memory_size;
+                        if (slot - (uintptr_t)g_memory_base >= 0x80000000u) break;     /* mirrors past the contiguous window are skipped */
+                        g_wine_mirror_hold[m] = VirtualAlloc((LPVOID)slot, g_memory_size, MEM_RESERVE, PAGE_NOACCESS);
+                    }
+                    break;
+                }
+            }
+#endif
             LPVOID hint = try_bases[i] ? (LPVOID)try_bases[i] : NULL;
             g_memory_base = MapViewOfFileEx(
                 g_mapping_handle,
@@ -2240,6 +2509,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     if (!g_memory_base) {
         fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
                 g_memory_size / 1024);
+#ifdef _WIN32
+        layout_report_occupants();
+#endif
         CloseHandle(g_mapping_handle);
         g_mapping_handle = NULL;
         return FALSE;
@@ -2719,6 +2991,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      */
     {
         uintptr_t contig_native = XBOX_CONTIG_BASE + g_memory_offset;
+        LAYOUT_HOLD_RELEASE(contig_native, XBOX_CONTIG_SIZE);
         g_contig_mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
             0, (DWORD)XBOX_CONTIG_SIZE, NULL);
@@ -2764,6 +3037,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      */
     {
         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
+        LAYOUT_HOLD_RELEASE(nv2a_native, XBOX_NV2A_SIZE);
         g_nv2a_memory = VirtualAlloc(
             (LPVOID)nv2a_native,
             XBOX_NV2A_SIZE,
@@ -2809,6 +3083,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     {
         uintptr_t mcpx_native = XBOX_MCPX_BASE + g_memory_offset;
 #if defined(_WIN32)
+        LAYOUT_HOLD_RELEASE(mcpx_native, XBOX_MCPX_SIZE);
         g_mcpx_memory = VirtualAlloc(
             (LPVOID)mcpx_native,
             XBOX_MCPX_SIZE,
@@ -2965,6 +3240,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     /* Flash ROM aperture -- see XBOX_FLASH_BASE for why. */
     {
         uintptr_t flash_native = XBOX_FLASH_BASE + g_memory_offset;
+        LAYOUT_HOLD_RELEASE(flash_native, XBOX_FLASH_SIZE);
 
         g_flash_memory = VirtualAlloc(
             (LPVOID)flash_native,
@@ -3000,6 +3276,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         #define XBOX_KERNEL_BASE 0x80010000u
         #define KERNEL_PAGE_SIZE 4096
         uintptr_t kernel_native = XBOX_KERNEL_BASE + g_memory_offset;
+        if (!g_contig_memory) LAYOUT_HOLD_RELEASE(kernel_native, KERNEL_PAGE_SIZE);
         /* Already committed if the contiguous window above succeeded -
          * 0x80010000 sits inside it - so just use that storage. */
         g_kernel_memory = g_contig_memory
@@ -3084,6 +3361,16 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 s_layout_failed |= 0x20;
                 continue;
             }
+#else
+            if (g_span_base)
+                VirtualFree((LPVOID)mirror_base, g_memory_size, MEM_RELEASE);
+#endif
+            LAYOUT_HOLD_RELEASE(mirror_base, g_memory_size);
+#ifdef _WIN32
+            if (g_wine_mirror_hold[m]) {                /* Wine only: our own hold on this slot, released just before the view */
+                VirtualFree(g_wine_mirror_hold[m], 0, MEM_RELEASE);
+                g_wine_mirror_hold[m] = NULL;
+            }
 #endif
             g_mirror_views[m] = MapViewOfFileEx(
                 g_mapping_handle,
@@ -3147,6 +3434,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          */
         if (tiled_size > XBOX_CONTIG_SIZE)
             tiled_size = XBOX_CONTIG_SIZE;
+        LAYOUT_HOLD_RELEASE(tiled_native, tiled_size);
         g_tiled_view = g_contig_mapping
             ? MapViewOfFileEx(
                 g_contig_mapping,
@@ -3199,8 +3487,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         const char *t = getenv("RECOMP_TEST_LAYOUT_FAIL");
         if (t && *t) s_layout_failed |= (unsigned)strtoul(t, NULL, 0);
     }
+#ifdef _WIN32
+    layout_hold_release_all();          /* anything not mapped over (a skipped mirror) goes back */
+#endif
     if (s_layout_failed) {
         fprintf(stderr, "xbox_MemoryLayoutInit: required windows failed mask=%02X\n", s_layout_failed);
+#ifdef _WIN32
+        layout_report_occupants();
+#endif
         xbox_MemoryLayoutShutdown();
         return FALSE;
     }
@@ -3494,9 +3788,49 @@ static int g_heap_alloc_count = 0;
  * in bump order, so index order is address order and coalescing is a
  * neighbour check. */
 #define XBOX_HEAP_MAX_BLOCKS 65536
-static struct { uint32_t addr; uint32_t size; uint8_t free; }
+/* gen/gret/hret: who took a live block and when (xbox_HeapReport). gen = the
+ * report count when it was taken; gret = the first guest return address on the
+ * guest stack, hret = the host caller (exe RVA), both only under
+ * RECOMP_HEAP_TRACE. A free block carries zeros. */
+static struct { uint32_t addr; uint32_t size; uint8_t free; uint16_t gen; uint32_t gret, hret; }
     g_heap_blocks[XBOX_HEAP_MAX_BLOCKS];
 static int g_heap_block_count = 0;
+static uint16_t g_heap_gen;
+static int heap_trace_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_HEAP_TRACE");
+        on = v && *v && *v != '0';
+    }
+    return on;
+}
+static uint32_t heap_guest_caller(void)
+{
+    uint32_t sp = g_esp;
+    for (uint32_t k = 0; k < 64 && sp >= 0x10000 && sp < 0x03FFFF00; k++) {
+        uint32_t v = *(const uint32_t *)((uintptr_t)g_xbox_mem_offset + sp + k * 4);
+        if (v >= 0x00011000 && v < 0x00460000) return v;
+    }
+    return 0;
+}
+static void *g_heap_host_caller;   /* set by xbox_HeapAlloc under the lock */
+static void heap_tag(int i)
+{
+    g_heap_blocks[i].gen = g_heap_gen;
+    g_heap_blocks[i].gret = 0; g_heap_blocks[i].hret = 0;
+    if (heap_trace_enabled()) {
+#if defined(_WIN32)
+        HMODULE m = GetModuleHandleW(NULL);
+#elif defined(__APPLE__)
+        const void *m = _dyld_get_image_header(0);
+#else
+        const void *m = NULL;
+#endif
+        g_heap_blocks[i].gret = heap_guest_caller();
+        g_heap_blocks[i].hret = (uint32_t)((uintptr_t)g_heap_host_caller - (uintptr_t)m);
+    }
+}
 
 /* Guest threads allocate at once (audio, movie and streaming threads next to
  * the main one), and the table above is shared state. */
@@ -3532,6 +3866,7 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
     g_heap_blocks[at].addr = addr;
     g_heap_blocks[at].size = size;
     g_heap_blocks[at].free = 1;
+    g_heap_blocks[at].gen = 0; g_heap_blocks[at].gret = 0; g_heap_blocks[at].hret = 0;
     return 1;
 }
 
@@ -3698,6 +4033,7 @@ static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
         g_heap_blocks[i].addr = start;
         g_heap_blocks[i].size = size;
         g_heap_blocks[i].free = 0;
+        heap_tag(i);
         if (back && !heap_insert_free(i + 1, start + size, back))
             g_heap_blocks[i].size += back;   /* table full: keep it attached */
         memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
@@ -3719,8 +4055,9 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 #define XBOX_THREAD_STACK_SIZE  (512 * 1024)
 #define XBOX_MAX_THREAD_STACKS  8
 
-static int g_thread_stacks_used = 0;
-static SRWLOCK g_thread_stacks_lock = SRWLOCK_INIT;
+/* Threads are created and end on several host threads at once; a plain
+ * ++/-- could lose an update and let the pool drift or overshoot its limit. */
+static volatile LONG g_thread_stacks_used = 0;
 
 /* A TIB and TLS block for a newly spawned guest thread.
  *
@@ -3773,9 +4110,9 @@ uint32_t xbox_AllocThreadStack(void)
 {
     uint32_t base;
 
-    AcquireSRWLockExclusive(&g_thread_stacks_lock);
-    if (g_thread_stacks_used >= XBOX_MAX_THREAD_STACKS) {
-        ReleaseSRWLockExclusive(&g_thread_stacks_lock);
+    /* Reserve a slot first, so two callers cannot both pass the limit. */
+    if (InterlockedIncrement(&g_thread_stacks_used) > XBOX_MAX_THREAD_STACKS) {
+        InterlockedDecrement(&g_thread_stacks_used);
         return 0;
     }
 
@@ -3795,11 +4132,9 @@ uint32_t xbox_AllocThreadStack(void)
      */
     base = xbox_HeapAlloc(XBOX_THREAD_STACK_SIZE, 4096);
     if (!base) {
-        ReleaseSRWLockExclusive(&g_thread_stacks_lock);
+        InterlockedDecrement(&g_thread_stacks_used);
         return 0;
     }
-    g_thread_stacks_used++;
-    ReleaseSRWLockExclusive(&g_thread_stacks_lock);
 
     /* Top of the slice, 16-byte aligned, growing down. */
     return base + XBOX_THREAD_STACK_SIZE - 16;
@@ -3823,11 +4158,16 @@ void xbox_FreeThreadStack(uint32_t stack_top)
 {
     if (!stack_top)
         return;
-    AcquireSRWLockExclusive(&g_thread_stacks_lock);
     xbox_HeapFree(stack_top + 16 - XBOX_THREAD_STACK_SIZE);
-    if (g_thread_stacks_used > 0)
-        g_thread_stacks_used--;
-    ReleaseSRWLockExclusive(&g_thread_stacks_lock);
+    {   /* decrement, but never below zero */
+        LONG n = g_thread_stacks_used;
+        while (n > 0) {
+            LONG seen = InterlockedCompareExchange(&g_thread_stacks_used, n - 1, n);
+            if (seen == n)
+                break;
+            n = seen;
+        }
+    }
 }
 
 /* Bump allocator over the contiguous window mapped at XBOX_CONTIG_BASE.
@@ -3923,8 +4263,10 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
         if (size > XBOX_CONTIG_SIZE)
             return 0;
     }
+    /* Locked in both modes: the bump pointer alone, unlocked, gave two
+     * threads the same block. */
+    AcquireSRWLockExclusive(&g_contig_lock);
     if (reclaim) {
-        AcquireSRWLockExclusive(&g_contig_lock);
         size = (size + 4095u) & ~4095u;
         if (size == 0) size = 4096;
 
@@ -3960,8 +4302,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
                     size, g_contig_next - XBOX_CONTIG_BASE,
                     (unsigned)XBOX_CONTIG_SIZE);
             fflush(stderr);
-            if (reclaim)
-                ReleaseSRWLockExclusive(&g_contig_lock);
+            ReleaseSRWLockExclusive(&g_contig_lock);
             return 0;
         }
         if (reclaim) {
@@ -3972,8 +4313,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
         }
         g_contig_next = result + size;
     }
-    if (reclaim)
-        ReleaseSRWLockExclusive(&g_contig_lock);
+    ReleaseSRWLockExclusive(&g_contig_lock);
 
     /* MmFreeContiguousMemory releases page protection as well as ownership.
      * The physical view stays mapped in this runtime, so a former read-only
@@ -4070,6 +4410,7 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
     uint32_t r;
 
     AcquireSRWLockExclusive(&g_heap_lock);
+    g_heap_host_caller = _ReturnAddress();
     r = heap_alloc_locked(size, alignment);
     ReleaseSRWLockExclusive(&g_heap_lock);
     return r;
@@ -4115,6 +4456,12 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
 
     if (alignment < 4) alignment = 4;
 
+    /* Larger than the whole heap can never fit. Without this, the reclaim
+     * path's 16-byte round-up wrapped a size of 0xFFFFFFF1 or more to 0 and
+     * handed back a live block. */
+    if (size > XBOX_HEAP_TOP - XBOX_HEAP_BASE)
+        return 0;
+
     /* Enforce minimum allocation size.
      * The Xbox D3D8 code sometimes computes resource sizes from GPU
      * capabilities that return 0 (since we don't have real NV2A hardware),
@@ -4144,6 +4491,7 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
                 continue;   /* wrong alignment for this request */
             }
             g_heap_blocks[i].free = 0;
+            heap_tag(i);
             result = g_heap_blocks[i].addr;
             memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
             return result;
@@ -4214,6 +4562,7 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
         g_heap_blocks[g_heap_block_count].addr = result;
         g_heap_blocks[g_heap_block_count].size = size;
         g_heap_blocks[g_heap_block_count].free = 0;
+        heap_tag(g_heap_block_count);
         g_heap_block_count++;
     }
 
@@ -4343,6 +4692,146 @@ void xbox_HeapFree(uint32_t xbox_va)
         return;
     }
     ReleaseSRWLockExclusive(&g_heap_lock);
+}
+
+/* One line on the guest heap: called at each level mount and unmount
+ * (ma2_scn_level_load / _unload), so a report's log shows how the free space
+ * and its largest run change from level to level. RECOMP_HEAP_TRACE=1 adds the
+ * address-ordered map: each live island between free runs, its big blocks and
+ * who took them (gen = the report count then, guest and host callers). */
+void xbox_HeapReport(const char *what)
+{
+    uint64_t live = 0, free_bytes = 0;
+    uint32_t largest = 0, second = 0;
+    int runs = 0, nlive = 0;
+    AcquireSRWLockExclusive(&g_heap_lock);
+    for (int i = 0; i < g_heap_block_count; i++) {
+        uint32_t sz = g_heap_blocks[i].size;
+        if (!sz) continue;
+        if (g_heap_blocks[i].free) {
+            free_bytes += sz; runs++;
+            if (sz > largest) { second = largest; largest = sz; }
+            else if (sz > second) second = sz;
+        } else { live += sz; nlive++; }
+    }
+    {
+        uint32_t tail = (uint32_t)(XBOX_HEAP_TOP - g_heap_next);
+        uint32_t big = tail > largest ? tail : largest;
+        uint64_t contig = 0;
+        AcquireSRWLockShared(&g_contig_lock);
+        for (int c = 0; c < g_contig_block_count; c++)
+            if (!g_contig_blocks[c].free) contig += g_contig_blocks[c].size;
+        ReleaseSRWLockShared(&g_contig_lock);
+        fprintf(stderr, "[HEAP] %s #%u: live %llu KB in %d blocks, free %llu KB in %d runs + tail %u KB, "
+                        "largest free %u KB (next %u KB); contiguous %llu KB\n",
+                what ? what : "report", (unsigned)g_heap_gen, (unsigned long long)(live / 1024), nlive,
+                (unsigned long long)(free_bytes / 1024), runs, tail / 1024, big / 1024,
+                (tail > largest ? largest : (tail > second ? tail : second)) / 1024,
+                (unsigned long long)(contig / 1024));
+    }
+    if (heap_trace_enabled()) {
+        int i = 0;
+        while (i < g_heap_block_count) {
+            int j = i, n = 0;
+            uint64_t bytes = 0;
+            if (!g_heap_blocks[i].size) { i++; continue; }
+            if (g_heap_blocks[i].free) {
+                for (; j < g_heap_block_count && (!g_heap_blocks[j].size || g_heap_blocks[j].free); j++)
+                    bytes += g_heap_blocks[j].size;
+                if (bytes >= 64 * 1024)
+                    fprintf(stderr, "[HEAP-MAP]   free %08X %6llu KB\n", g_heap_blocks[i].addr,
+                            (unsigned long long)(bytes / 1024));
+                i = j;
+                continue;
+            }
+            for (; j < g_heap_block_count && (!g_heap_blocks[j].size || !g_heap_blocks[j].free); j++)
+                if (g_heap_blocks[j].size) { bytes += g_heap_blocks[j].size; n++; }
+            fprintf(stderr, "[HEAP-MAP] live %08X %6llu KB in %d\n", g_heap_blocks[i].addr,
+                    (unsigned long long)(bytes / 1024), n);
+            {   /* the big ones each; the small ones grouped by (gen, guest caller, host caller) */
+                struct { uint16_t gen; uint32_t gret, hret, n, bytes; } grp[8];
+                int ng = 0, other = 0; uint32_t other_bytes = 0;
+                for (int k = i; k < j; k++) {
+                    if (!g_heap_blocks[k].size) continue;
+                    if (g_heap_blocks[k].size >= 64 * 1024) {
+                        fprintf(stderr, "[HEAP-MAP]      %08X %7u gen %u g %08X h %08X\n",
+                                g_heap_blocks[k].addr, g_heap_blocks[k].size, (unsigned)g_heap_blocks[k].gen,
+                                g_heap_blocks[k].gret, g_heap_blocks[k].hret);
+                        continue;
+                    }
+                    int g = 0;
+                    while (g < ng && !(grp[g].gen == g_heap_blocks[k].gen && grp[g].gret == g_heap_blocks[k].gret &&
+                                       grp[g].hret == g_heap_blocks[k].hret)) g++;
+                    if (g == ng) {
+                        if (ng == 8) { other++; other_bytes += g_heap_blocks[k].size; continue; }
+                        grp[ng].gen = g_heap_blocks[k].gen; grp[ng].gret = g_heap_blocks[k].gret;
+                        grp[ng].hret = g_heap_blocks[k].hret; grp[ng].n = 0; grp[ng].bytes = 0; ng++;
+                    }
+                    grp[g].n++; grp[g].bytes += g_heap_blocks[k].size;
+                }
+                for (int g = 0; g < ng; g++)
+                    fprintf(stderr, "[HEAP-MAP]      %u small, %u B, gen %u g %08X h %08X\n", grp[g].n, grp[g].bytes,
+                            (unsigned)grp[g].gen, grp[g].gret, grp[g].hret);
+                if (other)
+                    fprintf(stderr, "[HEAP-MAP]      %d small, %u B, other\n", other, other_bytes);
+            }
+            i = j;
+        }
+    }
+    g_heap_gen++;
+    ReleaseSRWLockExclusive(&g_heap_lock);
+    fflush(stderr);
+}
+
+/* Heap segment reservations (see the header). */
+static uint32_t g_seg_sites[8];
+static int g_seg_nsites;
+static uint32_t g_seg_margin, g_seg_floor;
+void xbox_HeapSegmentPolicy(const uint32_t *sites, int n, uint32_t margin_bytes, uint32_t floor_bytes)
+{
+    if (n < 0) n = 0;
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++) g_seg_sites[i] = sites[i];
+    g_seg_margin = margin_bytes;
+    g_seg_floor = floor_bytes;
+    g_seg_nsites = n;
+}
+int xbox_HeapRefuseSegment(uint32_t size, uint32_t caller)
+{
+    int site = 0;
+    uint64_t largest = 0, run = 0;
+    uint32_t run_end = 0;
+    if (!g_seg_nsites || size <= g_seg_floor || !xbox_HeapReclaimEnabled())
+        return 0;
+    for (int i = 0; i < g_seg_nsites && !site; i++)
+        site = g_seg_sites[i] == caller;
+    if (!site)
+        return 0;
+    /* Largest free range: free blocks in address order, adjacent ones joined,
+     * and the unused tail above the bump pointer (a free block ending there
+     * joins it, as heap_join_free_tail does). */
+    AcquireSRWLockShared(&g_heap_lock);
+    for (int i = 0; i < g_heap_block_count; i++) {
+        if (!g_heap_blocks[i].size) continue;
+        if (!g_heap_blocks[i].free) { run = 0; continue; }
+        if (!run || g_heap_blocks[i].addr != run_end) run = 0;
+        run += g_heap_blocks[i].size;
+        run_end = g_heap_blocks[i].addr + g_heap_blocks[i].size;
+        if (run > largest) largest = run;
+    }
+    {
+        uint64_t tail = XBOX_HEAP_TOP > g_heap_next ? XBOX_HEAP_TOP - g_heap_next : 0;
+        if (run && run_end == g_heap_next) tail += run;
+        if (tail > largest) largest = tail;
+    }
+    ReleaseSRWLockShared(&g_heap_lock);
+    if (!xbox_segment_should_refuse(size, largest, g_seg_margin, g_seg_floor))
+        return 0;
+    fprintf(stderr, "[HEAP] heap segment reservation of %u KB refused (largest free range %llu KB, "
+                    "keeping %u KB free): the title asks again for half\n",
+            size / 1024, (unsigned long long)(largest / 1024), g_seg_margin / 1024);
+    fflush(stderr);
+    return 1;
 }
 
 HANDLE xbox_GetMappingHandle(void)

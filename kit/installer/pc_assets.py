@@ -6,8 +6,10 @@ files replaced or added, made the same way as the release's:
   1. build_pc_assets.py: the PC settings pages (Display, Volume, Controls) in the game's own blue
      panels and fonts, keyboard/mouse legends in place of the controller button icons; with
      build_pc_assets_bots.py's Bots rows in the Multiplayer New Game form
-  2. the Display page's 13th row (Pre-load shaders on loading screens), rows 23 units apart from y=90
-  3. the keyboard/mouse quick-time-event icons, interface/PC/QTE/*.tif (qte_icons.py)
+  2. the Display page's 13th and 14th rows (Pre-load shaders on loading screens; 1.2.5 Field of view), rows 21 units
+     apart from y=88 (13 rows were 23 apart from y=90; the 14 end at y=382, above the footer at 416)
+  3. the quick-time-event sprites for keyboard, mouse and PlayStation, interface/PC/QTE/*.tif (qte_icons.py), the list
+     of keys they cover (qte-glyphs.txt) and their 2x/4x copies for the installed enhanced packs (texture_packs/<n>x)
   4. the hub's Game Demos button as Custom Scenarios (scenario_assets.py)
 
 Every replaced or added file is then checked against data/pc-overlay.json (the release's SHA-256
@@ -28,7 +30,7 @@ import qte_icons                                  # noqa: E402
 import scenario_assets                            # noqa: E402
 
 DISPLAY = 'interface/menus/calibration/calibration.ggf'
-TOP, STEP = 90, 23            # pc_native_settings.cpp row_top()/row_step()
+TOP, STEP = 88, 21            # pc_native_settings.cpp row_top()/row_step()
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -37,21 +39,23 @@ def crc(data):
     return zlib.crc32(data) ^ 0xffffffff        # MGF keeps the un-finalized CRC accumulator
 
 def display_rows(objects):
-    """Twelve Display rows -> thirteen (action 9112, the next text id), re-laid; slider follows row 7."""
+    """Twelve Display rows -> fourteen (actions 9112 and 9113, the next text ids), re-laid; slider follows row 7."""
     get, put = base.get, base.put
     rows = sorted((o for o in objects if 9100 <= get(o, base.ACTION) < 9200), key=lambda o: get(o, base.ACTION))
     if len(rows) != 12: raise ValueError('unexpected Display page (%d rows)' % len(rows))
-    last = rows[-1]; new = copy.deepcopy(last)
-    new_id = max(get(o, base.ID) for o in objects) + 1
-    put(new, base.ID, new_id); put(new, base.ACTION, 9112); put(new, base.TEXT, get(last, base.TEXT) + 1)
-    put(new, base.NEXT, get(last, base.NEXT)); put(last, base.NEXT, new_id)
-    objects.insert(objects.index(last) + 1, new)
-    for i, row in enumerate(rows + [new]):
+    added = []
+    for action in (9112, 9113):
+        last = (rows + added)[-1]; new = copy.deepcopy(last)
+        new_id = max(get(o, base.ID) for o in objects) + 1
+        put(new, base.ID, new_id); put(new, base.ACTION, action); put(new, base.TEXT, get(last, base.TEXT) + 1)
+        put(new, base.NEXT, get(last, base.NEXT)); put(last, base.NEXT, new_id)
+        objects.insert(objects.index(last) + 1, new); added.append(new)
+    for i, row in enumerate(rows + added):
         base.rectangle(row, 76, TOP + i * STEP, 490, STEP)
     for o in objects:
         if get(o, base.ACTION) in (9301, 9302):
             x, w, h = (struct.unpack('<i', o[1][k][1])[0] for k in (base.X, base.W, base.H))
-            base.rectangle(o, x, TOP + 7 * STEP + 5, w, h)
+            base.rectangle(o, x, TOP + 7 * STEP + (STEP - h) // 2, w, h)
     return objects
 
 def replace(target, name, payload):
@@ -73,7 +77,7 @@ def _path_hash(name):
     return crc(('\\' + name.replace('/', '\\').strip('\\').lower()).encode('ascii'))
 
 def add_qte(target, assets):
-    """Add interface/PC/QTE/<icon>.tif: two directory nodes, 24 file nodes and records (the same
+    """Add interface/PC/QTE/<icon>.tif: two directory nodes, one file node and record per sprite (the same
     layout as the release; the original records and payloads are kept as they are)."""
     source = Mgf(target); before = source.read(0, source.size)
     header = list(struct.unpack_from('<11I', before))
@@ -144,11 +148,13 @@ def build(install, log=print):
         next(n for n in Mgf(target).files if n.lower() == DISPLAY)))))))
     disc = Mgf(disc_path)
     add_qte(target, qte_icons.icons(disc))
+    (target.parent / 'qte-glyphs.txt').write_text(qte_icons.glyph_list(), encoding='ascii', newline='\n')
     hub = next(n for n in Mgf(target).files if n.lower() == scenario_assets.NAME)
     replace(target, scenario_assets.NAME, scenario_assets.transform(Mgf(target).file(hub), base))
     got = verify_overlay(disc, target)
     (target.parent / 'cache.version').write_bytes(base.cache_version(target.read_bytes()))
     log('PC menu overlay built: %d files changed or added, all match the release.' % len(got))
+    qte_icons.write_packs(install, log=log)
 
 def make(disc_common, release_overlay):
     got = overlay_changes(Mgf(disc_common), Mgf(release_overlay))

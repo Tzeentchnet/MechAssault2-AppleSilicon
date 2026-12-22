@@ -5,6 +5,9 @@ with hashes):
 
   capstone  kit/toolkit/vendor/capstone          tools/deps.lock.json        (disassembler used by the toolkit;
                                                                             packed into the installer)
+  sdl3      kit/defaults/SDL3                    tools/deps.lock.json        (1.2.2: SDL3.dll, PlayStation and other
+                                                                            non-XInput controllers; packed into the
+                                                                            installer, placed beside the game)
   ffmpeg    kit/source/game/vendor/ffmpeg-9.0.2-full_build-shared            (cutscene playback; GPL-3.0 build)
                                                  kit/installer/data/ffmpeg.json
             NOT packed into the installer: the installer downloads the same build on the player's PC and checks
@@ -15,7 +18,7 @@ Usage:
   python tools/fetch_deps.py                      download what is missing (needs internet), verify, install
   python tools/fetch_deps.py --from ffmpeg=<dir>  use an already-extracted copy instead of downloading
   python tools/fetch_deps.py --verify             only check what is in kit/ now (FFmpeg: only if present)
-  python tools/fetch_deps.py --only capstone      just one package (a release build needs only capstone)
+  python tools/fetch_deps.py --only capstone      just one package (a release build needs capstone and sdl3)
 
 A file whose hash differs from the lock stops the build: the release must be made from exactly the
 files the lock names.

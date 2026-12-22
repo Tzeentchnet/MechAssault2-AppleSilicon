@@ -1,0 +1,221 @@
+{
+ "pack": "t62_rel125_1207",
+ "title": "1.2.5 fixes: NeuroHack race, VTOL hits at high fps, launcher logs",
+ "facts": [
+  {
+   "id": "qte-cue-lasts-whole-window",
+   "title": "A NeuroHack cue lasts its whole response window even when answered at once",
+   "subject": {
+    "kind": "function",
+    "id": "0018ED25"
+   },
+   "addresses": [
+    "0018ED25",
+    "0018F27B",
+    "0018EF60",
+    "0018EEBB"
+   ],
+   "related": [
+    "ma2_qte_response.h",
+    "t62.qte-ai-side-answer-and-creep"
+   ],
+   "fact": "The per-frame QTE tick 0x18ED25 counts the window (+4) down by dt; a right answer only sets result flag 1 (0x18EF60, which adds +0xAC to the bar +0x18 and may step the stage +0xC). The next cue (0x18F27B, window = the stage's authored float at +0x4C + stage*0x24) comes only when the window runs out (0x18EEBB). So the round's pace is the window length, not the player's speed: about 0.76 s a cue as authored.",
+   "how_to_use": "RECOMP_TEST_HIJACK + _NOFILL + _OPPFREE + _PROMPT print [TEST-QTE] lines for both sides; D:/ma2/work/rel-125/tools/qte_race.py summarises rounds.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/game/src/ma2_qte_response.h",
+     "line": 6
+    }
+   ],
+   "tags": [
+    "qte",
+    "neurohack",
+    "hijack"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "qte-ai-side-answer-and-creep",
+   "title": "The AI side of a NeuroHack answers in its first frame and its bar also fills with time",
+   "subject": {
+    "kind": "function",
+    "id": "0018EE67"
+   },
+   "addresses": [
+    "0018EE67",
+    "0018EDFA"
+   ],
+   "related": [
+    "t62.qte-cue-lasts-whole-window"
+   ],
+   "fact": "For a QTE object with +0xC4 clear and +0xC5 set (the AI side; bots get +0xC4 = 0 from the cue-sound patch), 0x18EE67 rolls once per cue in its first frame: below 0.5 right (pressed = cue), below 0.9 flag 4 (no answer), else wrong. 0x18EDFA adds +0x2C x min(dt, 0.05) to its bar every frame after a start delay (about 1.25 a second in Deliverance tests). AI target +0xA8 is 10, the player's 12, +2 per right cue. Both are time based, not frame based.",
+   "how_to_use": "",
+   "status": "current",
+   "confidence": "code-confirmed",
+   "source": [
+    {
+     "file": "kit/source/game/src/ma2_qte_response.h",
+     "line": 6
+    }
+   ],
+   "tags": [
+    "qte",
+    "neurohack",
+    "ai"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "qte-kbm-forgiveness-slowed-the-race",
+   "title": "1.2.2's keyboard/mouse QTE forgiveness made the AI win at the player's last cue (fixed 1.2.5)",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/game/src/ma2_qte_response.h"
+   },
+   "addresses": [
+    "0018F27B",
+    "0018EF60"
+   ],
+   "related": [
+    "t62.qte-cue-lasts-whole-window",
+    "t62.qte-ai-side-answer-and-creep"
+   ],
+   "fact": "The x1.25 window for keyboard and mouse was applied to every QTE object, the AI's too, so every cue took 0.95 s instead of 0.76 s and the AI's time-based bar got 25% more time: the AI won about 80% of rounds, during the player's fifth or sixth cue (report QLCI35, 'fails on the last input'). 1.2.5 stretches only a local player's cue (+0xC4 set) and, on a right answer, takes the extra quarter off what is left (ma2_qte_answered at 0x18EF60), so the pace is the original and the extra time only helps a late answer.",
+   "how_to_use": "Before/after logs: D:/ma2/work/rel-125/runs/qte (cadence 0.95 -> 0.76 s).",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/game/src/ma2_qte_response.h",
+     "line": 6
+    }
+   ],
+   "tags": [
+    "qte",
+    "keyboard",
+    "fix"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "bot-vtol-hit-no-highfps-speedup",
+   "title": "Bot-flown VTOLs do not speed up when hit at 144 fps",
+   "subject": {
+    "kind": "env_var",
+    "id": "RECOMP_TEST_VTOL_HITWATCH"
+   },
+   "addresses": [
+    "001922B8"
+   ],
+   "related": [
+    "mechassault2-vtol-flight-model"
+   ],
+   "fact": "CTF bot matches (map 0, 4v4) with RECOMP_TEST_VTOL_HITWATCH: the flight component's velocity (actor+0x8C, +0x50) after a hit peaked at 61.8 m/s at 30 fps (24 hits) and 62.5 m/s at 144 fps (32 hits); the mean speed over the 2 s after a hit was 32.6 and 34.3 m/s. One-frame position jumps of 200-1200 m/s seen in position deltas happen at both rates and are not flight. Report QLCI35's 'Osprey-style' craft were campaign AI flyers (Mission_06b/07), not checked.",
+   "how_to_use": "RECOMP_TEST_VTOL_HITWATCH=1 prints [TEST-VHIT] per hit (bot or human VTOLs only).",
+   "status": "open-question",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/game/src/bots/ma2_bots_core.c",
+     "line": 6362
+    }
+   ],
+   "tags": [
+    "vtol",
+    "high-fps",
+    "hit"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "launcher-redirect-own-log",
+   "title": "A launcher's stderr redirect no longer replaces the game's own dated log (1.2.5)",
+   "subject": {
+    "kind": "env_var",
+    "id": "RECOMP_WINE_LOG_FILE"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_SAVE_DIR"
+   ],
+   "fact": "RecompLauncher redirects stderr to mechassault2-pc-recomp.log in the Logs folder and rewrites it every launch, so on Windows a launcher run left no dated log (report 64G4GA). configure_logging now also writes the dated log on Windows when stderr is a file directly in %LOCALAPPDATA%\\MechAssault2\\Logs (stderr_in_own_logs compares final paths), unless RECOMP_SAVE_DIR is set (test harnesses) or RECOMP_WINE_LOG_FILE=0; the redirect gets one [LOG] line naming it. Any other Windows redirect (a pipe, or a file elsewhere) is still followed: the first version took every redirect and release.py's audio_ab check, which reads the game's stderr from a file, saw only the [LOG] line (tests/game/own_log_test.c). The [PACING] line also names where PresentPacing came from; the install folder's pc_settings.ini is read when the user's has no value.",
+   "how_to_use": "",
+   "status": "current",
+   "confidence": "code-confirmed",
+   "source": [
+    {
+     "file": "kit/source/game/src/main.c",
+     "line": 148
+    }
+   ],
+   "tags": [
+    "log",
+    "launcher",
+    "pacing"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "pacing-modes-in-game-1207",
+   "title": "PresentPacing 3 and 4 in a real game: no clear gain over 0 at cap = refresh (144 Hz)",
+   "subject": {
+    "kind": "env_var",
+    "id": "RECOMP_PRESENT_PACING"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_PACE_TRACE",
+    "t14.sp-test-load-confound"
+   ],
+   "fact": "First in-game runs of modes 3 and 4 (earlier only replayed): TD 2v2 bot match, cap 144 on a 144 Hz screen, VSync off, RECOMP_PACE_TRACE + pace.py. Quiet machine, 40 s windows: mode 0 present-interval |dev|>0.5 ms 22.8%, steady-frame judder >0.5 ms 19.4%, simulated repeated refreshes 4.0/s; mode 3 7.0%, 10.8%, 5.6/s; mode 4 78%, 29%, 22.3/s (that run's game thread did ~2x the CPU work per frame, so it is confounded). Runs taken while the machine was busy had 20-35 presents over 2x the period per 20 s in every mode, and game frames that waited rather than worked; quiet runs had 1-3. Run-to-run spread is larger than the mode difference, so no default changed in 1.2.5 (B2 stays on hold).",
+   "how_to_use": "Compare modes only on a quiet machine, several runs each; RECOMP_TEST_FRAMECPU=15 tells a frame's work (game-thread CPU) from waiting. Logs: D:/ma2/work/rel-125/runs/pace.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/runtime/src/kernel/nv2a_gpu_d3d11.c",
+     "line": 2964
+    }
+   ],
+   "tags": [
+    "pacing",
+    "stutter",
+    "measurement"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "fov-setting",
+   "title": "[Display] FieldOfView (1.2.5): horizontal degrees for a 50 degree camera, gameplay cameras only",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/game/src/ma2_cinematic.c"
+   },
+   "addresses": [
+    "00044CD3",
+    "001C494E"
+   ],
+   "related": [
+    "RECOMP_FOV"
+   ],
+   "fact": "Every perspective view's lens passes ma2_cine_fov (hooked before the projection call at 0x44CD3). FieldOfView (60..130, 0 = original) multiplies the tangent of every gameplay lens by one factor so a 50 degree (4:3) lens shows FieldOfView degrees across the current screen; narrower lenses keep their ratio. Cinema shots (display-aspect caller 0x1C494E in the last 0.5 s), cinematic-only missions and views under a fifth of the screen keep the authored lens. Measured at 4:3: the default third-person camera is about 54 degrees across; FieldOfView=100 shrinks the pilot 2.36x (tan 50 / tan 27).",
+   "how_to_use": "RECOMP_FOV=<deg> overrides the ini; the log says [PC-FOV] once.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/game/src/ma2_cinematic.c",
+     "line": 280
+    }
+   ],
+   "tags": [
+    "fov",
+    "display",
+    "camera"
+   ],
+   "date": "2026-12-07"
+  }
+ ]
+}

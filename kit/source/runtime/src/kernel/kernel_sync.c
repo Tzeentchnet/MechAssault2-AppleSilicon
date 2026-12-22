@@ -188,9 +188,12 @@ static NTSTATUS xbox_wait_result_to_ntstatus(DWORD result, ULONG count)
     switch (result) {
         case WAIT_TIMEOUT:          return STATUS_TIMEOUT;
         case WAIT_IO_COMPLETION:    return STATUS_ALERTED;
-        case WAIT_ABANDONED_0:      return STATUS_ABANDONED;
         case WAIT_FAILED:           return STATUS_UNSUCCESSFUL;
-        default:                    return STATUS_UNSUCCESSFUL;
+        default:
+            /* STATUS_ABANDONED_WAIT_0 + n, like STATUS_WAIT_0 + n above */
+            if (result >= WAIT_ABANDONED_0 && result < WAIT_ABANDONED_0 + count)
+                return (NTSTATUS)(STATUS_ABANDONED + (result - WAIT_ABANDONED_0));
+            return STATUS_UNSUCCESSFUL;
     }
 }
 

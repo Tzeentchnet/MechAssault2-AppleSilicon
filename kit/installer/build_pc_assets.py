@@ -125,7 +125,9 @@ def patch_legends(objects,template):
             x,y,w,h=(get(caption,k) for k in (X,Y,W,H))
             rectangle(caption,x,y,w,h);put(caption,WIDESCREEN_MODE,2)
             put(t,VERTICAL_JUSTIFICATION,get(caption,VERTICAL_JUSTIFICATION))
-            rectangle(t,x-64,y,56,h)
+            # 1.2.2: the key name ends 5 units before its caption (was 8), so a
+            # long one ("Cross", "Circle") keeps clear of the caption before it.
+            rectangle(t,x-61,y,56,h)
         else:
             x=struct.unpack('<i',o[1][X][1])[0]
             rectangle(t,x-12,get(o,Y),56,get(o,H))

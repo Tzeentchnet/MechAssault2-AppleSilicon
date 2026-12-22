@@ -17,7 +17,9 @@ int pc_frontend_message(void *window, unsigned message, uintptr_t wparam, intptr
 int pc_frontend_captured(void);
 void pc_frontend_capture(int captured);
 enum PcSetting { PC_VSYNC, PC_FRAME_LIMIT, PC_ASPECT, PC_FILTER, PC_VOLUME,
-    PC_MOUSE_AIM, PC_MOUSE_SENSITIVITY, PC_INVERT_Y, PC_KEYBOARD, PC_RENDER_SCALE, PC_SHOW_FPS, PC_DRAW_DISTANCE, PC_TEXTURE_QUALITY, PC_FMV_QUALITY, PC_INVERT_FLIGHT, PC_SHADER_PRELOAD, PC_SETTING_COUNT };
+    PC_MOUSE_AIM, PC_MOUSE_SENSITIVITY, PC_INVERT_Y, PC_KEYBOARD, PC_RENDER_SCALE, PC_SHOW_FPS, PC_DRAW_DISTANCE, PC_TEXTURE_QUALITY, PC_FMV_QUALITY, PC_INVERT_FLIGHT, PC_SHADER_PRELOAD,
+    PC_BUTTON_PROMPTS /* 1.2.2: 0 Automatic, 1 Xbox, 2 PlayStation (pc_prompt_style.h) */,
+    PC_FIELD_OF_VIEW /* 1.2.5: [Display] FieldOfView, 0 Original or 60..130 horizontal degrees (ma2_cinematic.c) */, PC_SETTING_COUNT };
 int pc_setting_get(enum PcSetting setting, int fallback);
 void pc_setting_set(enum PcSetting setting, int value);
 void pc_display_size(unsigned width, unsigned height);
@@ -52,6 +54,10 @@ unsigned pc_display_render_width(unsigned width, unsigned scale);
 enum PcBinding { PC_START, PC_BACK, PC_A, PC_B, PC_X, PC_Y, PC_WHITE, PC_BLACK,
     PC_LEFT_TRIGGER, PC_RIGHT_TRIGGER, PC_MOVE_LEFT, PC_MOVE_RIGHT, PC_MOVE_BACK,
     PC_MOVE_FORWARD, PC_LEFT_THUMB, PC_RIGHT_THUMB, PC_MOUSE_FIRE, PC_MOUSE_ALT_FIRE, PC_BINDING_COUNT };
+/* 1.2.2: the mouse wheel as bindable buttons. Two virtual-key codes Windows leaves unassigned (0x0E, 0x0F);
+ * each wheel notch is a short tap of that key (fb_present.c). */
+#define PC_VK_WHEEL_UP 0x0E
+#define PC_VK_WHEEL_DOWN 0x0F
 int pc_binding_get(enum PcBinding action, int fallback);
 void pc_binding_set(enum PcBinding action, int key);
 enum PcInputDevice { PC_INPUT_KEYBOARD_MOUSE, PC_INPUT_GAMEPAD };
@@ -62,7 +68,14 @@ typedef void (*PcInputOutputPolicyCallback)(void);
 void pc_input_register_output_policy_callback(PcInputOutputPolicyCallback callback);
 void pc_input_set_context(enum PcInputContext context);
 enum PcInputContext pc_input_context(void);
+/* 1.2.2: the game's main menu (hub) is up and idle: a pad's START opens Player Options there, as the
+ * White button (RB / R1) does. The game calls the setter every menu frame with its own millisecond
+ * clock; the flag lapses 250 ms after the last 'on'. */
+void pc_input_set_hub_menu(int on, unsigned now_ms);
+int pc_input_hub_menu(unsigned now_ms);
 void pc_input_note_keyboard(void);
+void pc_input_note_keyboard_press(void);          /* a key or mouse button: also player 1's device (split screen) */
+enum PcInputDevice pc_input_p1_device(void);       /* keyboard/mouse or pad, by the last key, click or pad press */
 void pc_input_note_gamepad(unsigned buttons, unsigned left_trigger, unsigned right_trigger,
     int left_x, int left_y, int right_x, int right_y);
 enum PcInputDevice pc_input_device(void);

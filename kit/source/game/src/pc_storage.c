@@ -1,11 +1,14 @@
 #define COBJMACROS
 #include "pc_storage.h"
 #include "pc_firstrun.h"
+#include "pc_path.h"
+#include "platform/atomic_file.h"
 #include "platform/pc_cpu_topo.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <winioctl.h>
 #include <dxgi1_6.h>
+#pragma comment(lib, "advapi32.lib")   /* IsTextUnicode (ma2_pc_ini_whole) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +29,7 @@ static int create_directory(const char *path)
 static int copy_directory(const char *source, const char *destination)
 {
     WIN32_FIND_DATAA entry;
-    char pattern[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
+    char pattern[PC_PATH_BYTES], from[PC_PATH_BYTES], to[PC_PATH_BYTES];
     int copied = 0;
     if (!create_directory(destination) ||
         snprintf(pattern, sizeof(pattern), "%s\\*", source) >= sizeof(pattern)) return -1;
@@ -57,14 +60,14 @@ static int copy_directory(const char *source, const char *destination)
 
 int ma2_pc_copy_missing(const char *source, const char *destination)
 {
-    char absolute_source[MAX_PATH], absolute_destination[MAX_PATH];
+    char absolute_source[PC_PATH_BYTES], absolute_destination[PC_PATH_BYTES];
     DWORD attributes = GetFileAttributesA(source);
     if (attributes == INVALID_FILE_ATTRIBUTES) return 0;
     if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
-    DWORD source_length = GetFullPathNameA(source, MAX_PATH, absolute_source, NULL);
-    DWORD destination_length = GetFullPathNameA(destination, MAX_PATH, absolute_destination, NULL);
-    if (!source_length || source_length >= MAX_PATH ||
-        !destination_length || destination_length >= MAX_PATH) return -1;
+    DWORD source_length = GetFullPathNameA(source, sizeof(absolute_source), absolute_source, NULL);
+    DWORD destination_length = GetFullPathNameA(destination, sizeof(absolute_destination), absolute_destination, NULL);
+    if (!source_length || source_length >= sizeof(absolute_source) ||
+        !destination_length || destination_length >= sizeof(absolute_destination)) return -1;
     /* A destination inside the source would make recursive copying unbounded. */
     if (!_strnicmp(absolute_source, absolute_destination, source_length) &&
         (!absolute_destination[source_length] || absolute_destination[source_length] == '\\')) return -1;
@@ -124,14 +127,14 @@ static int detect_gpu(unsigned *vram_mb)
  * Unknown on any failure. */
 static int detect_disk(const char *path_on_game_volume)
 {
-    char full[MAX_PATH], device[16];
+    char full[PC_PATH_BYTES], device[16];
     HANDLE volume;
     STORAGE_PROPERTY_QUERY query;
     DEVICE_SEEK_PENALTY_DESCRIPTOR penalty;
     DWORD returned = 0;
     int result = PC_DISK_UNKNOWN;
-    DWORD n = GetFullPathNameA(path_on_game_volume, MAX_PATH, full, NULL);
-    if (!n || n >= MAX_PATH || full[1] != ':') return PC_DISK_UNKNOWN;
+    DWORD n = GetFullPathNameA(path_on_game_volume, sizeof(full), full, NULL);
+    if (!n || n >= sizeof(full) || full[1] != ':') return PC_DISK_UNKNOWN;
     snprintf(device, sizeof(device), "\\\\.\\%c:", full[0]);
     volume = CreateFileA(device, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (volume == INVALID_HANDLE_VALUE) return PC_DISK_UNKNOWN;
@@ -168,9 +171,198 @@ static void hardware_override(PcHardware *hw, const char *spec)
     }
 }
 
+/* ---- pc_settings.ini written whole (task/atomic-writes) ----
+ * WritePrivateProfileString rewrites the whole file in place for every key, so a crash, a power cut or a full disk during a
+ * settings save could leave a short or zero-filled pc_settings.ini (every setting and key binding back to the built-in
+ * defaults). Now the keys are written to a copy (<ini>.<pid>.tmp, same folder, same Windows call, so the bytes are what they
+ * were) and the copy replaces the file in one flushed rename (atomic_file.h). A batch (begin ... end) writes many keys with
+ * one replace. After each replace the file is mirrored to <ini>.ma2bak, the last good copy that ma2_pc_ini_repair restores. */
+static CRITICAL_SECTION ini_lock;
+static INIT_ONCE ini_lock_once = INIT_ONCE_STATIC_INIT;
+static int ini_depth;                    /* batch nesting on the thread that holds ini_lock */
+static int ini_failed;                   /* a key of the open batch could not be written */
+static DWORD ini_error;
+static wchar_t ini_target[MAX_PATH], ini_temp[MAX_PATH + 32];
+static char ini_temp_narrow[MAX_PATH * 3];
+
+static BOOL CALLBACK ini_lock_init(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+    (void)once; (void)parameter; (void)context;
+    InitializeCriticalSection(&ini_lock);
+    return TRUE;
+}
+
+int ma2_pc_ini_begin(const char *ini)
+{
+    wchar_t target[MAX_PATH];
+    InitOnceExecuteOnce(&ini_lock_once, ini_lock_init, NULL, NULL);
+    EnterCriticalSection(&ini_lock);
+    if (ini_depth++) return 1;
+    ini_failed = 0; ini_error = 0; ini_temp[0] = 0; ini_temp_narrow[0] = 0;
+    if (!atomic_file_widen(ini, target, MAX_PATH) || !atomic_file_temp_name(target, ini_temp, MAX_PATH + 32) ||
+        !WideCharToMultiByte(CP_ACP, 0, ini_temp, -1, ini_temp_narrow, sizeof(ini_temp_narrow), NULL, NULL)) {
+        ini_temp[0] = 0;                 /* not representable: written in place, as before */
+        return 1;
+    }
+    wcscpy_s(ini_target, MAX_PATH, target);
+    atomic_file_sweep(target);                                          /* <ini>.<pid>.tmp of a run that crashed */
+    if (!CopyFileW(target, ini_temp, FALSE)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND) DeleteFileW(ini_temp);       /* a new file: the first key creates the copy */
+        else if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) {
+            ini_failed = 1; ini_error = error; ini_temp[0] = 0;         /* nothing written: the old file stays whole */
+            fprintf(stderr, "[SETTINGS] cannot save the settings: the disk is full (the old settings are kept)\n");
+        } else ini_temp[0] = 0;                                         /* copy refused: in place, as before */
+    }
+    SetFileAttributesW(ini_temp, FILE_ATTRIBUTE_NORMAL);
+    return 1;
+}
+
+int ma2_pc_ini_put(const char *ini, const char *section, const char *key, const char *value)
+{
+    int ok;
+    ma2_pc_ini_begin(ini);
+    if (ini_failed && !ini_temp[0]) ok = 0;
+    else {
+        ok = WritePrivateProfileStringA(section, key, value, ini_temp[0] ? ini_temp_narrow : ini) != 0;
+        if (!ok && !ini_failed) { ini_failed = 1; ini_error = GetLastError(); }
+    }
+    ok = ma2_pc_ini_end(ini) && ok;
+    return ok;
+}
+
+int ma2_pc_ini_end(const char *ini)
+{
+    int ok = 1;
+    (void)ini;
+    if (!ini_depth) return 0;
+    if (--ini_depth) { LeaveCriticalSection(&ini_lock); return 1; }
+    if (ini_temp[0]) {
+        wchar_t bak[MAX_PATH + 16];
+        if (ini_failed) DeleteFileW(ini_temp);                          /* keep the whole old file */
+        else if (GetFileAttributesW(ini_temp) == INVALID_FILE_ATTRIBUTES) { /* nothing was written */ }
+        else if (!atomic_file_commit(ini_temp, ini_target)) { ini_failed = 1; ini_error = GetLastError(); }
+        else if (_snwprintf_s(bak, MAX_PATH + 16, _TRUNCATE, L"%s.ma2bak", ini_target) > 0)
+            CopyFileW(ini_target, bak, FALSE);                          /* the last good copy (ma2_pc_ini_repair) */
+    }
+    if (ini_failed) {
+        ok = 0;
+        SetLastError(ini_error);
+        fprintf(stderr, "[SETTINGS] settings not saved (Windows error %lu); the file keeps the settings it had\n",
+                (unsigned long)ini_error);
+    }
+    ini_temp[0] = 0;
+    LeaveCriticalSection(&ini_lock);
+    return ok;
+}
+
+#ifndef PC_INI_READ                                      /* tests/game/atomic_file_test.c injects read failures */
+#define PC_INI_READ(f, buffer, size, got) ReadFile((f), (buffer), (size), (got), NULL)
+#endif
+
+/* UTF-16 text without a BOM: Windows' profile functions take a file for Unicode by its contents (IsTextUnicode) and then
+ * write their keys in UTF-16, so a settings save can leave such a file; read as bytes it has NUL bytes. 1 = whole as
+ * UTF-16 (even length, no NUL character, a [section]). A zero-filled or torn file has NUL characters either way. */
+static int ini_whole_utf16(const unsigned char *b, DWORD n)
+{
+    int section = 0;
+    if (n < 2 || n % 2) return 0;
+    for (DWORD i = 0; i < n; i += 2) {
+        unsigned c = b[i] | (unsigned)b[i + 1] << 8;
+        if (!c) return 0;
+        if (c == '[' && (i == 0 || (b[i - 2] == '\n' && !b[i - 1]))) section = 1;
+    }
+    return section;
+}
+
+/* 1 = the file reads as an ini (some text and a [section]; UTF-16, with a BOM or without, when it is whole as UTF-16:
+ * a [section], no NUL, whole units), 0 = damaged (empty, zero-filled, NUL bytes, no section), -1 = absent. Only a read that worked can
+ * say "damaged": a file that cannot be opened or read right now (another program writing it holds a byte-range lock, a
+ * sharing violation, a disk hiccup) counts as whole and is left alone (release review S2); the read is retried briefly first. */
+int ma2_pc_ini_whole(const wchar_t *path)
+{
+    static char buffer[65536];
+    static SRWLOCK lock = SRWLOCK_INIT;
+    DWORD got = 0;
+    int result = 0, section = 0, read = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? -1 : 1;
+    AcquireSRWLockExclusive(&lock);
+    for (int attempt = 0; attempt < 10 && !read; attempt++) {
+        LARGE_INTEGER zero = {0};
+        if (attempt) Sleep(20);
+        SetFilePointerEx(f, zero, NULL, FILE_BEGIN);
+        got = 0;
+        read = PC_INI_READ(f, buffer, sizeof(buffer), &got) != 0;
+    }
+    if (!read) result = 1;                               /* unreadable right now: not "damaged" */
+    else if (got) {
+        /* UTF-16 with a BOM: whole only when its text after the BOM is (a [section], no NUL, whole units); before 1.2.4
+         * any file starting FF FE counted as whole, so a damaged one was kept and Windows read no keys from it (fuzz2) */
+        if (got >= 2 && (unsigned char)buffer[0] == 0xFF && (unsigned char)buffer[1] == 0xFE)
+            /* 1.2.5 (parser fuzz, round 11's two open inputs): and only when Windows reads it as Unicode too. A BOM file with
+             * characters Unicode does not allow (U+FFFE) fails IsTextUnicode, the profile functions then treat it as bytes and
+             * a settings save appended ANSI lines, so the next start found it damaged (and lost every setting with its copy). */
+            result = ini_whole_utf16((const unsigned char *)buffer + 2, got - 2) && IsTextUnicode(buffer, (int)got, NULL);
+        else {
+            result = 1;
+            for (DWORD i = 0; i < got; i++) {
+                int line_start = i == 0 || buffer[i - 1] == '\n' || (i == 3 && !memcmp(buffer, "\xEF\xBB\xBF", 3));
+                if (!buffer[i]) { result = 0; break; }
+                if (buffer[i] == '[' && line_start) section = 1;
+            }
+            if (!section) result = 0;
+            /* parser-fuzz-1204: only a file Windows itself takes for Unicode (the profile functions' own test): a byte file
+             * with NULs that merely parses as UTF-16 got ANSI keys appended by the next save and read as damaged then */
+            if (!result && ini_whole_utf16((const unsigned char *)buffer, got) && IsTextUnicode(buffer, (int)got, NULL)) result = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    CloseHandle(f);
+    return result;
+}
+
+/* At start, before anything reads it: a damaged pc_settings.ini (a write cut short by a crash or power cut in an older build,
+ * or a disk error) is kept aside as <ini>.damaged and replaced by the last good copy (<ini>.ma2bak). Without a good copy it
+ * is removed, so the caller creates it again from the packaged defaults, as on a first start (one log line either way).
+ * Returns 1 when it changed the file. A whole or absent file is left alone. */
+int ma2_pc_ini_repair(const char *ini)
+{
+    wchar_t path[MAX_PATH], bak[MAX_PATH + 16], aside[MAX_PATH + 16], temp[MAX_PATH + 32];
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!atomic_file_widen(ini, path, MAX_PATH) || ma2_pc_ini_whole(path) != 0) return 0;
+    Sleep(100);                                          /* damaged twice: not a write of another program caught midway */
+    if (ma2_pc_ini_whole(path) != 0) return 0;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) info.nFileSizeLow = 0;
+    if (_snwprintf_s(bak, MAX_PATH + 16, _TRUNCATE, L"%s.ma2bak", path) <= 0 ||
+        _snwprintf_s(aside, MAX_PATH + 16, _TRUNCATE, L"%s.damaged", path) <= 0) return 0;
+    /* Nothing is replaced or removed unless the damaged file was kept aside first (release review S2). */
+    if (!CopyFileW(path, aside, FALSE)) {
+        fprintf(stderr, "[SETTINGS] pc_settings.ini looks damaged (%lu bytes) but could not be kept aside (Windows error %lu): "
+                "left as it is\n", (unsigned long)info.nFileSizeLow, GetLastError());
+        return 0;
+    }
+    if (ma2_pc_ini_whole(bak) == 1 && atomic_file_temp_name(path, temp, MAX_PATH + 32) && CopyFileW(bak, temp, FALSE)) {
+        SetFileAttributesW(temp, FILE_ATTRIBUTE_NORMAL);
+        if (atomic_file_commit(temp, path)) {
+            fprintf(stderr, "[SETTINGS] pc_settings.ini was damaged (%lu bytes): restored the last good copy (the damaged "
+                    "file is kept as pc_settings.ini.damaged)\n", (unsigned long)info.nFileSizeLow);
+            return 1;
+        }
+    }
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    if (DeleteFileW(path)) {
+        fprintf(stderr, "[SETTINGS] pc_settings.ini was damaged (%lu bytes) and has no good copy: using the default settings "
+                "(the damaged file is kept as pc_settings.ini.damaged)\n", (unsigned long)info.nFileSizeLow);
+        return 1;
+    }
+    return 0;
+}
+
 static void first_run_write(const char *ini, const char *section, const char *key, const char *value)
 {
-    if (!WritePrivateProfileStringA(section, key, value, ini))
+    if (!ma2_pc_ini_put(ini, section, key, value))
         fprintf(stderr, "[FIRST-RUN] cannot write %s/%s (Windows error %lu)\n", section, key, GetLastError());
 }
 
@@ -215,6 +407,7 @@ static void apply_first_run_defaults(const char *ini, const char *defaults)
             choice.texture_quality = tq;
         }
     }
+    ma2_pc_ini_begin(ini);                                  /* one replace for all the keys below */
     if (choice.fullscreen >= 0) {
         snprintf(text, sizeof(text), "%d", choice.fullscreen);
         first_run_write(ini, "Display", "Fullscreen", text);
@@ -236,13 +429,80 @@ static void apply_first_run_defaults(const char *ini, const char *defaults)
         first_run_write(ini, "Display", "PreloadShaders", text);
     }
     if (choice.audio_threads) first_run_write(ini, "Audio", "Threads", choice.audio_threads);
+    ma2_pc_ini_end(ini);
     fprintf(stderr, "[FIRST-RUN] chose TextureQuality=%d FrameLimit=%d PreloadShaders=%d Audio.Threads=%s "
             "Fullscreen=%d Window=%dx%d (-1 = packaged default kept)\n", choice.texture_quality, choice.frame_limit,
             choice.preload_shaders, choice.audio_threads ? choice.audio_threads : "(auto)",
             choice.fullscreen, choice.window_w, choice.window_h);
 }
 
+/* RecompLauncher on Linux (Wine/Proton only; never on Windows).
+ *
+ * recomplauncher.json's config lists {local}/MechAssault2/pc_settings.ini first ("if" it exists), then the install folder's
+ * pc_settings.ini. On Windows {local} is %LOCALAPPDATA%, so the launcher's Settings tab edits the file this game reads. On
+ * Linux the launcher fills {local} with ~/.local/share, outside the Proton prefix, so it edits the install folder's copy,
+ * which the game stops reading once %LOCALAPPDATA%\MechAssault2\pc_settings.ini (inside the prefix) exists.
+ *
+ * So under Wine, when RecompLauncher starts the game, the keys the launcher's Settings tab manages are taken from the
+ * install folder's copy WHEN THE LAUNCHER CHANGED THEM: each start compares them with what this function saw last time
+ * (recomplauncher-seen.ini next to the per-user file) and writes only the changed ones into the per-user file. Changes the
+ * player made in the game stay, and new installer defaults for other keys never override the player's file. The list must
+ * match recomplauncher.json "settings" (tests/installer/test_layout_pick.py checks it). */
+static int ma2_pc_settings_path_resolve(const char *defaults, char *path, size_t capacity);
+static const char *const launcher_keys[][2] = {
+    {"Display", "Fullscreen"}, {"Display", "PreserveAspect"}, {"Display", "FrameLimit"},
+    {"Display", "VSync"}, {"Display", "DrawDistance"}, {"Display", "ShowFPS"},
+};
+
+static int running_under_wine(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version") != NULL;
+}
+
+static void wine_launcher_settings(const char *install_ini, const char *user_ini, const char *directory)
+{
+    char seen[PC_PATH_BYTES], value[64], last[64];
+    const char *launcher = getenv("RECOMPLAUNCHER");
+    int first, changed = 0;
+    size_t i;
+    if (!launcher || !*launcher || !running_under_wine()) return;
+    if (GetFileAttributesA(install_ini) == INVALID_FILE_ATTRIBUTES) return;
+    if (snprintf(seen, sizeof(seen), "%s\\recomplauncher-seen.ini", directory) >= (int)sizeof(seen)) return;
+    first = GetFileAttributesA(seen) == INVALID_FILE_ATTRIBUTES;
+    ma2_pc_ini_begin(user_ini);                              /* one replace for every changed key */
+    for (i = 0; i < sizeof(launcher_keys) / sizeof(launcher_keys[0]); i++) {
+        const char *section = launcher_keys[i][0], *key = launcher_keys[i][1];
+        GetPrivateProfileStringA(section, key, "\x01", value, sizeof(value), install_ini);
+        if (value[0] == '\x01') continue;                    /* the launcher has not written this key */
+        GetPrivateProfileStringA(section, key, "\x01", last, sizeof(last), seen);
+        if (!first && strcmp(value, last) != 0) {
+            ma2_pc_ini_put(user_ini, section, key, value);
+            fprintf(stderr, "[SETTINGS] RecompLauncher set %s/%s=%s (Wine: copied from the install folder's settings)\n",
+                    section, key, value);
+            changed++;
+        }
+        WritePrivateProfileStringA(section, key, value, seen);
+    }
+    ma2_pc_ini_end(user_ini);
+    if (first) fprintf(stderr, "[SETTINGS] RecompLauncher under Wine: launcher settings are followed from now on\n");
+    else if (!changed) fprintf(stderr, "[SETTINGS] RecompLauncher under Wine: no launcher setting changed\n");
+}
+
 int ma2_pc_settings_path(const char *defaults, char *path, size_t capacity)
+{
+    int ok = ma2_pc_settings_path_resolve(defaults, path, capacity);
+    if (ok && strcmp(path, defaults) != 0 && !getenv("RECOMP_PC_SETTINGS_INI")) {
+        char directory[PC_PATH_BYTES];
+        const char *slash;
+        snprintf(directory, sizeof(directory), "%s", path);
+        slash = strrchr(directory, '\\');
+        if (slash) { directory[slash - directory] = 0; wine_launcher_settings(defaults, path, directory); }
+    }
+    return ok;
+}
+
+static int ma2_pc_settings_path_resolve(const char *defaults, char *path, size_t capacity)
 {
     const char *override = getenv("RECOMP_PC_SETTINGS_INI");
     if (override && *override) {
@@ -250,6 +510,7 @@ int ma2_pc_settings_path(const char *defaults, char *path, size_t capacity)
         /* Test only: RECOMP_FIRSTRUN_TEST=1 creates a missing override file from the defaults and runs
          * the first-run detector on it. */
         const char *test = getenv("RECOMP_FIRSTRUN_TEST");
+        if (fits) ma2_pc_ini_repair(path);
         if (fits && test && !strcmp(test, "1") && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES &&
             CopyFileA(defaults, path, TRUE)) {
             SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
@@ -257,11 +518,12 @@ int ma2_pc_settings_path(const char *defaults, char *path, size_t capacity)
         }
         return fits;
     }
-    char root[MAX_PATH], directory[MAX_PATH];
-    if (FAILED(SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, root)) ||
+    char root[PC_PATH_BYTES], directory[PC_PATH_BYTES];
+    if (!pc_local_appdata(root, sizeof(root)) ||
         snprintf(directory, sizeof(directory), "%s\\MechAssault2", root) >= sizeof(directory) ||
         !create_directory(directory) ||
         snprintf(path, capacity, "%s\\pc_settings.ini", directory) >= (int)capacity) return 0;
+    ma2_pc_ini_repair(path);                                /* a damaged file: last good copy, or the defaults below */
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return 1;
     if (CopyFileA(defaults, path, TRUE)) {
         SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);   /* a read-only packaged copy must stay writable */
@@ -297,7 +559,7 @@ static int prune_path_join(char *out, size_t capacity, const char *a, const char
 static int prune_remove_tree(const char *directory)
 {
     WIN32_FIND_DATAA entry;
-    char pattern[MAX_PATH], child[MAX_PATH];
+    char pattern[PC_PATH_BYTES], child[PC_PATH_BYTES];
     int removed = 0, failed = 0;
     HANDLE search;
     if (!prune_path_join(pattern, sizeof(pattern), directory, "*")) return -1;
@@ -341,7 +603,7 @@ typedef struct PruneCandidate {
 int ma2_pc_prune_cache_namespaces(const char *cache_directory, const char *current_namespace, int keep)
 {
     WIN32_FIND_DATAA entry;
-    char pattern[MAX_PATH], path[MAX_PATH], checkpoint[MAX_PATH];
+    char pattern[PC_PATH_BYTES], path[PC_PATH_BYTES], checkpoint[PC_PATH_BYTES];
     PruneCandidate list[64];
     int count = 0, removed_folders = 0;
     HANDLE search;
@@ -396,7 +658,7 @@ int ma2_pc_prune_cache_namespaces(const char *cache_directory, const char *curre
 static void prune_stale_namespaces(const char *save_directory, int explicit_save_directory)
 {
     const char *current = getenv("RECOMP_CACHE_NAMESPACE"), *setting = getenv("RECOMP_CACHE_PRUNE");
-    char cache[MAX_PATH];
+    char cache[PC_PATH_BYTES];
     if (!current || !*current) return;                                     /* no namespace: caches sit in Cache\ itself */
     if (setting && !strcmp(setting, "0")) return;
     if (explicit_save_directory && !(setting && !strcmp(setting, "1"))) return;   /* harness folders: opt in only */
@@ -413,8 +675,8 @@ void ma2_pc_storage_initialize(const char *game_directory)
         prune_stale_namespaces(override, 1);
         return;
     }
-    char root[MAX_PATH], save_directory[MAX_PATH];
-    if (FAILED(SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, root)) ||
+    char root[PC_PATH_BYTES], save_directory[PC_PATH_BYTES];
+    if (!pc_local_appdata(root, sizeof(root)) ||
         snprintf(save_directory, sizeof(save_directory), "%s\\MechAssault2\\Saved Games", root) >= sizeof(save_directory)) {
         xbox_path_init(game_directory, NULL);
         return;
@@ -423,7 +685,7 @@ void ma2_pc_storage_initialize(const char *game_directory)
     const char *legacy_names[] = { "UDATA", "TDATA" };
     const char *pc_names[] = { "UserData", "TitleData" };
     for (int i = 0; i < 2; i++) {
-        char destination[MAX_PATH], source[MAX_PATH];
+        char destination[PC_PATH_BYTES], source[PC_PATH_BYTES];
         snprintf(destination, sizeof(destination), "%s\\%s\\4d53006b", save_directory, pc_names[i]);
         snprintf(source, sizeof(source), "%s\\%s\\4d53006b", game_directory, legacy_names[i]);
         int copied = ma2_pc_copy_missing(source, destination);

@@ -25,4 +25,14 @@ int xa2_wait_for_space(int milliseconds);
 /* Get the preferred buffer size in stereo frames. */
 int xa2_get_buffer_size(void);
 
+/* 1.1.6 [HEALTH], APU thread only: session totals (not reset by a device reopen). Any pointer may be NULL. */
+void xa2_health_counters(unsigned *underruns, unsigned *backpressure, unsigned *dropped,
+                         unsigned *stalls, unsigned *reopens);
+/* 1.1.6, APU thread only: the APU was idle on purpose; the next empty queue is not an underrun. */
+void xa2_note_idle(void);
+
+/* 1.2.4, APU thread only: log the device volume/mute and this program's Windows volume-mixer
+ * volume/mute when they changed since the last line. */
+void xa2_log_levels(void);
+
 #endif /* APU_XAUDIO2_H */

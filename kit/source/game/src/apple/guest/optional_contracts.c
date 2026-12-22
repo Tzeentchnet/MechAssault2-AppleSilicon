@@ -447,6 +447,11 @@ void ma2_pc_ini_set_int(const char *section, const char *key, int value)
     (void)value;
 }
 
+void ma2_pc_ini_batch(int open)
+{
+    (void)open;
+}
+
 void ma2_pc_input_context_update(void)
 {
 }
@@ -561,6 +566,12 @@ void ma2_scn_mount(uint32_t filesystem)
 void ma2_scn_msg_execute(void)
 {
     sub_001A0991();
+}
+
+/* RECOMP_SEED_DRAWALL (scenario/ma2_scenario.c): the Windows install-time shader seed harvest. */
+int ma2_seed_drawall(void)
+{
+    return 0;
 }
 
 void ma2_scn_player_update(void)

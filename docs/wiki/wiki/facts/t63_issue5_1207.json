@@ -1,0 +1,219 @@
+{
+ "pack": "t63_issue5_1207",
+ "title": "1.2.5 issue #5: even game step, no shader loads in play, wave-bank reads off the game thread",
+ "facts": [
+  {
+   "id": "limiter-margin-learns-timer-lateness",
+   "title": "The frame limiter's early wake learns how late the waitable timer fires",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/runtime/src/kernel/nv2a_gpu_pacing.h"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_PACE_TRACE",
+    "RECOMP_HIGH_RES_PACING"
+   ],
+   "fact": "With PresentPacing 0 the game samples its clock about 0.05 ms after the limiter releases the present, so the game step is the release-to-release interval. The waitable timer fired more than 0.25 ms past its due time on about 20% of waits (p90 0.33 ms) on a 24-thread desktop, past the old fixed 0.25 ms margin, so the step jumped although frames were almost never late (work median 2 ms). nv2a_frame_pacer_learn raises the margin to the lateness seen plus 0.1 ms (0.25..1.5 ms) at once and lets it ease back by 1/32 per wait. Mission_01b, cap 144, mode 0: game_jumps 9.5% -> 2.6%, late_jumps 8.5% -> 5.1%; with 12 busy processes game_jumps 16.5% -> 9.2% and frames over 100 ms 10 -> 0.",
+   "how_to_use": "RECOMP_PACE_TRACE=<csv> logs F/P/Q/W/S events; the W-to-W interval is the game step. D:/ma2/work/rel-125/tools/pacing_matrix.py runs the cap/mode/load matrix. tests/game/frame_pacer_test.c covers the margin.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/runtime/src/kernel/nv2a_gpu_pacing.h",
+     "line": 29
+    }
+   ],
+   "tags": [
+    "pacing",
+    "frame-limit",
+    "jitter"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "shader-objects-made-by-compile-worker",
+   "title": "The shader compile worker makes the D3D11 objects; a level's first visit pre-creates the seed",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/runtime/src/kernel/nv2a_shader_cache.c"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_SHADER_CACHE_DIR",
+    "nv2a_gpu_d3d11.c"
+   ],
+   "fact": "On a fresh install the shipped shader-levels.txt holds only the shaders a short install-time harvest saw (125 of about 300 for Mission_01b), so the rest were read from the cache or compiled and then created on the render thread in play (42/3/11/1 loads per 20 s plus 17 compiles). Now job_make_object creates the shader (and, for vertex programs, the input layout) on the worker with the pre-creation device, nv2a_shader_job_object hands it to the render thread once (the full upgrade object when it exists; a device change drops it), and level_begin on a level with no levels/<lv>.txt also queues every seed shader not in the level list and keeps those objects. After: 0 loads on the render thread in every in-mission window.",
+   "how_to_use": "[SHADER-PLAY] every 20 s: first uses per source (pre-created / made in the background / created here / read and created here / draws waiting) and render-thread load time; 'created here' or 'read and created here' in play means a miss.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/runtime/src/kernel/nv2a_shader_cache.c",
+     "line": 654
+    },
+    {
+     "file": "kit/source/runtime/src/kernel/nv2a_gpu_d3d11.c",
+     "line": 518
+    }
+   ],
+   "tags": [
+    "shaders",
+    "hitch",
+    "cache"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "slow-read-log-and-read-faults",
+   "title": "[FILE] slow read names any guest file read that takes 50 ms or more; test faults slow or fail reads",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/runtime/src/kernel/kernel_file.c"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_SLOW_IO",
+    "RECOMP_TEST_SLOW_READ",
+    "RECOMP_TEST_READ_FAIL"
+   ],
+   "fact": "xbox_NtReadFile (Windows) times each read: '[FILE] slow read: <ms> ms for <bytes> bytes at <offset> in <path> (thread <tid>)', first 20 per run, threshold RECOMP_SLOW_IO (default 50 ms, 0 = off). It tied a 461.7 ms in-play hitch to a 458 ms cold read of Audio/Music.DVDxwb on the game thread. Test only: RECOMP_TEST_SLOW_READ=<name part>:<ms>:<every N> sleeps before every Nth read of a matching path, RECOMP_TEST_READ_FAIL=<name part>:<every N> fails every Nth read (STATUS_UNSUCCESSFUL); both log [TEST-READ].",
+   "how_to_use": "Match [FILE] slow read times against [HITCH] abs= lines; the thread id says whether the game thread waited.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/runtime/src/kernel/kernel_file.c",
+     "line": 1145
+    }
+   ],
+   "tags": [
+    "io",
+    "hitch",
+    "test"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "xwbread-stream-reads-off-game-thread",
+   "title": "XwbRead: streaming wave-bank reads run on a reader thread (FIFO), NtClose waits for a handle's reads",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/runtime/src/kernel/kernel_bridge.c"
+   },
+   "addresses": [
+    "002BD0D4",
+    "000BE620",
+    "003E574A"
+   ],
+   "related": [
+    "RECOMP_XWB_ASYNC_READ",
+    "t28.xact-one-packet-stream-xwbdefer"
+   ],
+   "fact": "XACT stream reads of a wave bank (the XwbDefer case: async handle, no event or APC, offset > 0) were synchronous on the game thread (sub_003E574A -> sub_000BE620 -> sub_002BD0D4 -> NtReadFile), so a cold read of Music.DVDxwb stalled the frame for its full length (191 and 461 ms seen). bridge_NtReadFile now returns STATUS_PENDING and queues the read (64-entry ring); xwb_read_thread reads in FIFO order on a duplicated handle (closed after each read) and completes the status block when the read lands or at the XwbDefer due time, whichever is later, so one-packet streams still see a pending read. bridge_NtClose calls xwb_read_drain, which waits (at most 5 s) until no read of that handle is queued or running. RECOMP_XWB_ASYNC_READ=0 restores the inline read; RECOMP_IO_TRACE also keeps it inline. Gate 12-07: stream starts/ends equal the inline build, 0 underruns/dropped/resyncs; injected 600 ms reads: frames over 100 ms 19 -> 0 (music), 20 -> 0 (voice). When a music read is very late (600 ms injected, or a real 1426 ms read) the game itself releases the music voices (VT release L748, then envelope force-release L1223) and starts new music about 1.2 s later, where the inline read froze the game for the read.",
+   "how_to_use": "Log: '[XWB-READ] wave bank stream reads run off the game thread' once; '[XWB-READ] handle X closed after its pending read landed (N ms)' when a close had to wait.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/runtime/src/kernel/kernel_bridge.c",
+     "line": 4173
+    }
+   ],
+   "tags": [
+    "audio",
+    "xact",
+    "io",
+    "hitch"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "hitch-all-sampler",
+   "title": "RECOMP_HITCH_ALL=1 samples thread stacks for every long frame, not only after a match-start mark",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/runtime/src/kernel/nv2a_pb_exec.c"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_HITCH"
+   ],
+   "fact": "RECOMP_HITCH=<ms> alone samples stalls only in the 40 s after a match-start mark. With RECOMP_HITCH_ALL=1 the sampler runs all game long and prints [HITCH] lines (abs=<ms since start> dt=<frame ms>) and [HITCH-S] stacks; resolve the stk: offsets against the exe's .map (preferred load address + offset).",
+   "how_to_use": "Diagnostic only; use with RECOMP_HITCH=25 for in-play spikes.",
+   "status": "current",
+   "confidence": "code-confirmed",
+   "source": [
+    {
+     "file": "kit/source/runtime/src/kernel/nv2a_pb_exec.c",
+     "line": 141
+    }
+   ],
+   "tags": [
+    "hitch",
+    "diagnostic"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "fov-display-row",
+   "title": "Display page row 11 'Field of view' (1.2.5): Original, 60..130 in 5s, live",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/game/src/pc_native_settings.cpp"
+   },
+   "addresses": [],
+   "related": [
+    "PC_FIELD_OF_VIEW",
+    "RECOMP_FOV",
+    "t62.fov-setting"
+   ],
+   "fact": "PC_FIELD_OF_VIEW (pc_frontend.h) holds [Display] FieldOfView (main.c maps it to RECOMP_FOV, 0..130; 1..59 read as 60). The Display page has 14 rows from y=88, 21 apart (pc_assets.py adds actions 9112 and 9113; row 11 is Field of view, 12 Apply, 13 Restore defaults, which sets it to 0). Left/Right step Original, 60, 65 .. 130 without wrapping. fov_gameplay reads the setting on every view, so a change applies at once; Apply writes the ini key. Cutscenes (pc_display_cinematic_active), picture-in-picture views and the front end's 3DLobby (the hub and menu backdrop; ma2_scn_front_end_level, set in ma2_scn_level_load from the world name) keep their own lens. Japanese label is 視界の広さ (視野角 needs glyphs the game font lacks).",
+   "how_to_use": "[PC-FOV] logs each change. gen_pc_strings.py --fonts <fontcov.json> checks new labels against the game fonts.",
+   "status": "current",
+   "confidence": "code-confirmed",
+   "source": [
+    {
+     "file": "kit/source/game/src/pc_native_settings.cpp",
+     "line": 1477
+    }
+   ],
+   "tags": [
+    "fov",
+    "display",
+    "settings"
+   ],
+   "date": "2026-12-07"
+  },
+  {
+   "id": "campaign-flyer-hit-watch",
+   "title": "Campaign AI flyers keep their cruise speed when hit, at 30 and 144 fps",
+   "subject": {
+    "kind": "file",
+    "id": "kit/source/game/src/bots/ma2_bots_core.c"
+   },
+   "addresses": [],
+   "related": [
+    "RECOMP_TEST_VTOL_HITWATCH",
+    "RECOMP_TEST_FLYER_BAIT"
+   ],
+   "fact": "ma2_bot_player_tick runs for the campaign player too, so flyer_hitwatch_campaign walks the scene tree (VA_GAME+0xA4 -> +4, siblings +8, children +0xC) once per step for MAFlyer actors. Mission_06b: 3 VTOL-bit flyers (1000 hp, nation 0) and 13 small flyers (50 hp, nation 5); Mission_07: two 13000-hp flyers and 50-hp flyers. With RECOMP_TEST_FLYER_BAIT=1 (SetNation vt+0xAC to the player's nation) the enemy shoots them: Mission_07 peak speed after a hit 51.3 m/s at 30 fps and 51.2 at 144 (flight component 51.0 both), i.e. the ~50 m/s cruise; no frame-rate difference. The 06b VTOLs were never hit.",
+   "how_to_use": "D:/ma2/work/rel-125/tools/fhit.py runs Mission_06b/07 and summarises [TEST-FHIT] lines.",
+   "status": "current",
+   "confidence": "verified-in-game",
+   "source": [
+    {
+     "file": "kit/source/game/src/bots/ma2_bots_core.c",
+     "line": 5597
+    }
+   ],
+   "tags": [
+    "vtol",
+    "flyer",
+    "a2a",
+    "test"
+   ],
+   "date": "2026-12-07"
+  }
+ ]
+}

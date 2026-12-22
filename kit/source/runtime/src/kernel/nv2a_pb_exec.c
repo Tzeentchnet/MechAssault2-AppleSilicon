@@ -149,7 +149,7 @@ const char *xbox_log_path(const char *path, char *out, size_t size);
 const char *xbox_log_pathw(const wchar_t *path, char *out, size_t size);
 void xbox_log_redact(char *text, size_t size);
 static struct {
-    int on, inited; double thresh_ms; LARGE_INTEGER freq;
+    int on, inited, all; double thresh_ms; LARGE_INTEGER freq;
     volatile LONG64 last_flip_q; volatile LONG64 mark_q; LONG64 base_q;
     volatile LONG serial;
     unsigned frames, over33, over50, over25, lines; double worst, worst_at; int reported;
@@ -162,6 +162,9 @@ int nv2a_hitch_enabled(void)
         const char *e=getenv("RECOMP_HITCH");
         s_hitch.inited=1;QueryPerformanceFrequency(&s_hitch.freq);s_hitch.base_q=hitch_q();
         if(e&&*e){s_hitch.on=1;s_hitch.thresh_ms=atof(e);if(s_hitch.thresh_ms<5)s_hitch.thresh_ms=25;}
+        /* RECOMP_HITCH_ALL=1: sample stalls all run long, not only in the 40 s after a match-start mark
+         * (campaign missions never set the mark). */
+        {const char *a=getenv("RECOMP_HITCH_ALL");s_hitch.all=s_hitch.on&&a&&*a&&*a!='0';}
     }
     return s_hitch.on;
 }
@@ -198,10 +201,10 @@ static DWORD WINAPI hitch_sampler(LPVOID unused)
     for(;;){
         Sleep(3);
         LONG64 lf=s_hitch.last_flip_q,m=s_hitch.mark_q;
-        if(!lf||!m)continue;
+        if(!lf||(!m&&!s_hitch.all))continue;
         if(lf!=seen){seen=lf;samples=0;continue;}
-        double rel=hitch_ms_since(m)/1000.0;
-        if(rel<0||rel>40.0)continue;
+        double rel=m?hitch_ms_since(m)/1000.0:hitch_ms_since(s_hitch.base_q)/1000.0;
+        if(m&&!s_hitch.all&&(rel<0||rel>40.0))continue;
         double stalled=hitch_ms_since(lf);
         if(samples>=14||stalled<s_hitch.thresh_ms+samples*35.0)continue;
         int o=0;
@@ -237,7 +240,10 @@ static DWORD WINAPI hitch_sampler(LPVOID unused)
             CloseHandle(th);
         }
         CloseHandle(snap);
-        DWORD wr;WriteFile(GetStdHandle(STD_ERROR_HANDLE),out,(DWORD)o,&wr,NULL);
+        /* 1.1.6: the CRT's stderr handle; after main.c's freopen GetStdHandle(STD_ERROR_HANDLE) is stale
+         * (no console in a GUI exe), so these samples were lost unless stderr was a pipe. */
+        DWORD wr;HANDLE eh=(HANDLE)_get_osfhandle(_fileno(stderr));
+        WriteFile(eh!=INVALID_HANDLE_VALUE&&eh?eh:GetStdHandle(STD_ERROR_HANDLE),out,(DWORD)o,&wr,NULL);
         samples++;
     }
     return 0;
@@ -277,7 +283,7 @@ static void hitch_flip(void)
         fprintf(stderr,"[HITCH-SUM] window=10s frames=%u worst=%.1fms at=%.2fs over25=%u over33=%u over50=%u\n",
                 s_hitch.frames,s_hitch.worst,s_hitch.worst_at,s_hitch.over25,s_hitch.over33,s_hitch.over50);
     }
-    if(dt>=s_hitch.thresh_ms&&s_hitch.lines<400&&(!m||rel<40.0)){
+    if(dt>=s_hitch.thresh_ms&&s_hitch.lines<400&&(!m||rel<40.0||s_hitch.all)){
         char line[1024];unsigned used=0;
         used+=snprintf(line+used,sizeof line-used,"[HITCH] abs=%.0fms t=%+.3fs dt=%.1fms frame=%llu",hitch_ms_since(s_hitch.base_q),rel,dt,frame_no);
         for(unsigned i=0;i<NV2A_CPU_PHASE_COUNT&&used<sizeof line-80;i++){
@@ -289,9 +295,147 @@ static void hitch_flip(void)
     }
 }
 
+/* 1.1.6 [HEALTH] (apu_core.c): an always-on frame-time histogram, one interlocked add per flip.
+ * Bucket i counts flip-to-flip times up to s_fh_edges[i] ms; the APU thread copies the counts with
+ * nv2a_frame_hist_take and works out fps/p50/p99 over its own interval. The edges must match
+ * s_health_edges in apu_core.c. */
+#define FH_BUCKETS 24
+static const float s_fh_edges[FH_BUCKETS] = {
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 17.5f, 20, 25, 33.4f, 40, 50, 67, 100, 150, 250, 500, 1000, 99999};
+static volatile LONG s_fh[FH_BUCKETS];
+static volatile LONG64 s_fh_flips;
+void nv2a_frame_hist_take(volatile LONG *out, int n, LONG64 *flips)
+{
+    for (int i = 0; i < n && i < FH_BUCKETS; i++) out[i] = InterlockedCompareExchange(&s_fh[i], 0, 0);
+    if (flips) *flips = InterlockedCompareExchange64(&s_fh_flips, 0, 0);
+}
+static void frame_hist_flip(void)
+{
+    static LARGE_INTEGER freq, prev;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    if (prev.QuadPart && freq.QuadPart) {
+        float ms = (float)((double)(q.QuadPart - prev.QuadPart) * 1000.0 / (double)freq.QuadPart);
+        int b = 0;
+        while (b < FH_BUCKETS - 1 && ms > s_fh_edges[b]) b++;
+        InterlockedIncrement(&s_fh[b]);
+    }
+    prev = q;
+    InterlockedIncrement64(&s_fh_flips);
+}
+
+/* RECOMP_PACE_TRACE=<file>: see nv2a_gpu_d3d11.h. Off unless the variable is set; one getenv. */
+void nv2a_pace_trace(char kind, double value, unsigned aux)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT; static int state; static FILE *f; static CRITICAL_SECTION cs;
+    BOOL pending = FALSE;
+    if (state < 0) return;
+    if (!state && InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+        const char *path = getenv("RECOMP_PACE_TRACE");
+        int ok = path && *path && (f = fopen(path, "w")) != NULL;
+        if (ok) {
+            setvbuf(f, NULL, _IOFBF, 1 << 20);
+            InitializeCriticalSection(&cs);
+            LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+            fprintf(f, "freq,%lld\n", (long long)fq.QuadPart);
+        }
+        state = ok ? 1 : -1;
+        InitOnceComplete(&once, 0, NULL);
+    }
+    if (state <= 0) return;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    EnterCriticalSection(&cs);
+    fprintf(f, "%c,%lld,%.9f,%u\n", kind, (long long)q.QuadPart, value, aux);
+    static unsigned n; if (++n % 4096 == 0) fflush(f);
+    LeaveCriticalSection(&cs);
+}
+
+typedef struct { double n, sum, sq, jumps, prev; } PaceAcc;
+static void pace_acc_add(PaceAcc *a, double v)
+{
+    if (a->n > 0 && fabs(v - a->prev) > 0.5) a->jumps++;
+    a->n++; a->sum += v; a->sq += v * v; a->prev = v;
+}
+static double pace_acc_mean(const PaceAcc *a) { return a->n > 0 ? a->sum / a->n : 0; }
+static double pace_acc_sd(const PaceAcc *a)
+{
+    if (a->n < 2) return 0;
+    double m = a->sum / a->n, v = a->sq / a->n - m * m;
+    return v > 0 ? sqrt(v) : 0;
+}
+static double pace_acc_jump_pct(const PaceAcc *a) { return a->n > 1 ? 100.0 * a->jumps / (a->n - 1) : 0; }
+static SRWLOCK s_pace_lock = SRWLOCK_INIT;
+static PaceAcc s_pace_game;        /* game thread: real-clock step, ms */
+void nv2a_pace_game_step(double elapsed_s)
+{
+    double ms = elapsed_s * 1000.0;
+    if (!(ms > 0.0 && ms < 200.0)) return;      /* loads and pauses are not pacing */
+    AcquireSRWLockExclusive(&s_pace_lock);
+    pace_acc_add(&s_pace_game, ms);
+    ReleaseSRWLockExclusive(&s_pace_lock);
+}
+/* [PACING] headroom (the presenting thread only, like nv2a_pace_present): the work per frame against the
+ * FrameLimit period, how often the limiter had nothing to wait for, and the Present intervals that a
+ * percentile hides (HEALTH's p99 cannot see fewer than 1 late frame in 100). */
+static PaceAcc s_pace_work;
+static double s_pace_work_max, s_pace_iv_max;
+static unsigned s_pace_waits, s_pace_nowait, s_pace_over15, s_pace_over2;
+void nv2a_pace_work(double work_ms)
+{
+    if (!(work_ms >= 0.0 && work_ms < 200.0)) return;   /* loads and pauses are not pacing */
+    pace_acc_add(&s_pace_work, work_ms);
+    if (work_ms > s_pace_work_max) s_pace_work_max = work_ms;
+}
+void nv2a_pace_wait(int waited)
+{
+    s_pace_waits++;
+    if (!waited) s_pace_nowait++;
+}
+void nv2a_pace_present(double offset_ms, double interval_ms, int cap, int vsync, int wait_first, unsigned hz)
+{
+    static PaceAcc off, iv;
+    static LONG64 t0, start, freq;
+    static int noted;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart; t0 = start = q.QuadPart; }
+    if (cap > 0 && interval_ms > 0.0 && interval_ms < 200.0) {
+        pace_acc_add(&off, offset_ms); pace_acc_add(&iv, interval_ms);
+        if (interval_ms > 1500.0 / cap) s_pace_over15++;
+        if (interval_ms > 2000.0 / cap) s_pace_over2++;
+        if (interval_ms > s_pace_iv_max) s_pace_iv_max = interval_ms;
+    }
+    if (!noted && cap > 0 && !vsync && hz && cap >= (int)hz - 1 && cap <= (int)hz + 1) {
+        noted = 1;
+        fprintf(stderr, "[PACING] note: FrameLimit %d is the screen's refresh rate (%u Hz) with VSync off: each frame "
+                "has to reach the screen inside its own refresh, so any lateness shows as a repeated frame\n", cap, hz);
+    }
+    if (q.QuadPart - start < freq * 20) return;
+    PaceAcc g;
+    AcquireSRWLockExclusive(&s_pace_lock);
+    g = s_pace_game; memset(&s_pace_game, 0, sizeof s_pace_game);
+    ReleaseSRWLockExclusive(&s_pace_lock);
+    if (off.n >= 100)
+        fprintf(stderr, "[PACING] t=%lld cap=%d hz=%u vsync=%d wait=%s frames=%.0f present_iv=%.2f/%.2fms "
+                "late=%.2f/%.2fms late_jumps=%.1f%% game_step=%.2f/%.2fms game_jumps=%.1f%%\n",
+                (long long)((q.QuadPart - t0) / freq), cap, hz, vsync, wait_first ? "before" : "after", off.n,
+                pace_acc_mean(&iv), pace_acc_sd(&iv), pace_acc_mean(&off), pace_acc_sd(&off), pace_acc_jump_pct(&off),
+                pace_acc_mean(&g), pace_acc_sd(&g), pace_acc_jump_pct(&g));
+    if (off.n >= 100)   /* headroom: work per frame against the period, and the late frames a percentile hides */
+        fprintf(stderr, "[PACING] headroom period=%.2fms work=%.2f/%.2fms max=%.2fms nowait=%.1f%% "
+                "present_over1.5x=%u over2x=%u max_iv=%.2fms\n",
+                1000.0 / cap, pace_acc_mean(&s_pace_work), pace_acc_sd(&s_pace_work), s_pace_work_max,
+                s_pace_waits ? 100.0 * s_pace_nowait / s_pace_waits : 0.0, s_pace_over15, s_pace_over2, s_pace_iv_max);
+    memset(&s_pace_work, 0, sizeof s_pace_work); s_pace_work_max = s_pace_iv_max = 0;
+    s_pace_waits = s_pace_nowait = s_pace_over15 = s_pace_over2 = 0;
+    memset(&off, 0, sizeof off); memset(&iv, 0, sizeof iv);
+    start = q.QuadPart;
+}
+
 static void perf_frame(void)
 {
     static double previous_flip;
+    frame_hist_flip();
     if (nv2a_hitch_enabled()) hitch_flip();
     double now = perf_clock_ms();
     if (!now || !getenv("RECOMP_PERF")) return;
@@ -1487,23 +1631,31 @@ static int clear_surface(uint32_t param)
         s_gpu.color_base = base;
     }
 
+    {
+    /* BUG-016: the CPU fallback clears what the D3D11 path clears -- the surface clip cut to
+     * SET_CLEAR_RECT (a split-screen view clears only its half). RECOMP_PB_CPU_CLEAR_RECT=0: the
+     * whole clip, as before. */
+    static int clear_rect_on = -1;
+    uint32_t cx = s_gpu.clip_x, cy = s_gpu.clip_y, cw = s_gpu.clip_w, ch = s_gpu.clip_h;
+    if (clear_rect_on < 0) { const char *v = getenv("RECOMP_PB_CPU_CLEAR_RECT"); clear_rect_on = !(v && *v == '0'); }
+    if (clear_rect_on && s_gpu.clear_rect_set == 3) {
+        uint32_t left = cx > s_gpu.clear_x ? cx : s_gpu.clear_x, top = cy > s_gpu.clear_y ? cy : s_gpu.clear_y;
+        uint32_t right = cx + cw, bottom = cy + ch;
+        if (right > s_gpu.clear_x + s_gpu.clear_w) right = s_gpu.clear_x + s_gpu.clear_w;
+        if (bottom > s_gpu.clear_y + s_gpu.clear_h) bottom = s_gpu.clear_y + s_gpu.clear_h;
+        if (right <= left || bottom <= top) return 1;
+        cx = left; cy = top; cw = right - left; ch = bottom - top;
+    }
     if (s_swz_on) {
         uint8_t *base = mem + s_gpu.color_base;
         uint32_t sw = 1u << ((s_gpu.format >> 16) & 15u);
         uint32_t sh = 1u << ((s_gpu.format >> 24) & 15u);
-        uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
-        uint32_t y0 = s_gpu.clip_y, y1 = s_gpu.clip_y + s_gpu.clip_h;
+        uint32_t x1 = cx + cw, y1 = cy + ch;
         uint16_t v16 = pack_surface16(s_gpu.clear_color);
-        if (s_gpu.clear_rect_set == 3) {
-            x0 = s_gpu.clear_x;
-            x1 = s_gpu.clear_x + s_gpu.clear_w;
-            y0 = s_gpu.clear_y;
-            y1 = s_gpu.clear_y + s_gpu.clear_h;
-        }
         if (x1 > sw) x1 = sw;
         if (y1 > sh) y1 = sh;
-        for (y = y0; y < y1; ++y)
-            for (x = x0; x < x1; ++x) {
+        for (y = cy; y < y1; ++y)
+            for (x = cx; x < x1; ++x) {
                 size_t index = swizzle_deposit(x, s_swz_mx)
                              | swizzle_deposit(y, s_swz_my);
                 if (bpp == 4)
@@ -1511,21 +1663,22 @@ static int clear_surface(uint32_t param)
                 else
                     ((uint16_t *)base)[index] = v16;
             }
-    } else for (y = 0; y < s_gpu.clip_h; y++) {
+    } else for (y = 0; y < ch; y++) {
         uint8_t *row = mem + s_gpu.color_base
-                     + (size_t)(s_gpu.clip_y + y) * s_gpu.pitch;
+                     + (size_t)(cy + y) * s_gpu.pitch;
         if (bpp == 4) {
-            uint32_t *p = (uint32_t *)row + s_gpu.clip_x;
-            for (x = 0; x < s_gpu.clip_w; x++)
+            uint32_t *p = (uint32_t *)row + cx;
+            for (x = 0; x < cw; x++)
                 p[x] = s_gpu.clear_color;
         } else if (bpp == 2) {
             /* The clear value is always given as A8R8G8B8; a 16-bit surface
              * takes the same colour reduced to 5:6:5, or its G:B for G8B8. */
             uint16_t v = pack_surface16(s_gpu.clear_color);
-            uint16_t *p = (uint16_t *)row + s_gpu.clip_x;
-            for (x = 0; x < s_gpu.clip_w; x++)
+            uint16_t *p = (uint16_t *)row + cx;
+            for (x = 0; x < cw; x++)
                 p[x] = v;
         }
+    }
     }
     s_gpu.clears++;
     /* Progress markers, interleaved with everything else in the log. The
@@ -3577,6 +3730,22 @@ static void cover_trace(void)
         first.pos[0],first.pos[1],first.pos[2],first.pos[3],first.d0[0],first.d0[1],first.d0[2],first.d0[3],first.tex[0][0],first.tex[0][1]);
 }
 
+/* MaterialDetail can use the same N.L lighting instructions as a unit.
+ * On Bogged Down its translucent moss lies just above the water. Changing
+ * its sun constants flashes the entire swamp. Keep the guest lighting for
+ * this RGB-only overlay: two projected textures, detail blend, then diffuse
+ * modulation. Opaque detail and the underlying water passes are distinct. */
+static int lightning_detail_overlay(const Nv2aGpuState *g)
+{
+    return g->blend_enable && g->blend_src == NV_BLEND_SRC_ALPHA &&
+           g->blend_dst == NV_BLEND_ONE_MINUS_SRC_ALPHA &&
+           g->depth_test && !g->depth_mask && g->alpha_test && !g->alpha_ref &&
+           g->color_mask == 0x00010101u && g->use_rc &&
+           (g->rc.control & 15) == 3 && g->rc.stage_program == 0x21u &&
+           g->rc.color_icw[0] == 0x08200000u && g->rc.color_icw[1] == 0x0911310Cu &&
+           g->rc.color_icw[2] == 0x0C040000u;
+}
+
 static void raster_batch_program(void)
 {
     cover_trace();
@@ -3604,6 +3773,7 @@ static void raster_batch_program(void)
             /* RECOMP_LIGHTNING_UNITS: 0 = B2 unit lightning boost off, 2 = old match-by-value boost (A/B), else N.L-lit only. */
             static int lt_units=-1;
             if(lt_units<0){const char *v=getenv("RECOMP_LIGHTNING_UNITS");lt_units=(v && *v=='0')?0:(v && *v=='2')?2:1;}
+            int flash=g_lt_flash_on && lt_units && !lightning_detail_overlay(&state);
             /* diag RECOMP_LT_PAINT_FILE (R27 tint3): the file holds program hashes (hex, one per line); draws of those
              * programs get +2 on the sun-colour registers they read, always, so a screenshot shows what they draw. */
             static const char *paint_path=(const char *)-1; static uint32_t paint[16], npaint, paint_flip=~0u;
@@ -3612,7 +3782,7 @@ static void raster_batch_program(void)
                 paint_flip=s_gpu.flips/30; npaint=0; FILE *pf=fopen(paint_path,"r");
                 if(pf){unsigned h; while(npaint<16 && fscanf(pf,"%x",&h)==1)paint[npaint++]=h; fclose(pf);}
             }
-            if ((g_lt_flash_on && lt_units) || npaint) {
+            if (flash || npaint) {
                 /* constants this program reads directly (a0-relative reads excluded) */
                 uint32_t rd[(NV2A_VSH_CONSTANTS+31)/32]={0},mad[(NV2A_VSH_CONSTANTS+31)/32]={0}; uint32_t hash=2166136261u; int dp3c=0;
                 for(uint32_t k=0;k<program.count;k++) {
@@ -3635,7 +3805,7 @@ static void raster_batch_program(void)
                         static const float pc[7][3]={{2,0,0},{0,2,0},{0,0,2},{2,2,0},{0,2,2},{2,0,2},{2,2,2}};
                         int painted=-1; for(unsigned j=0;j<npaint;j++)if(paint[j]==hash)painted=(int)j%7;
                         int lit=read && dp3c && ((mad[r>>5]>>(r&31))&1);   /* sun colour lights this draw through N.L */
-                        float add=(g_lt_flash_on && lt_units && (lt_units==2 || lit))?g_lt_flash_add:0.0f;
+                        float add=(flash && (lt_units==2 || lit))?g_lt_flash_add:0.0f;
                         if(painted>=0 && read) {
                             constants[r][0]+=pc[painted][0]; constants[r][1]+=pc[painted][1]; constants[r][2]+=pc[painted][2];
                             boosted=1;
@@ -4667,6 +4837,9 @@ static int s_exec_inited;   /* the 3D state defaults below were applied (first m
 /* T2-0 R0 executor counters (RECOMP_PERF), defined in xbox_memory_layout.c. Words per method class:
  * 0 idx16 1 idx32 2 draw_arrays 3 inline_array 4 imm_vertex(0x1500-0x17FF,0x1880-0x1AFF) 5 tex
  * 6 constants/program (bulk + non-bulk) 7 semaphore/sw 8 other 3D state 9 non-3D subchannel. */
+/* 1.2.4 (stall-124): GetTickCount()|1 while this thread is inside the host present (it writes the harness
+ * screenshot there), 0 outside; main.c's [HANG] report prints it. */
+volatile LONG g_nv2a_present_since;
 extern int g_nv2a_prof;
 extern uint64_t g_nv2a_prof_words[10];
 extern int64_t nv2a_prof_ticks(void);
@@ -5119,6 +5292,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 }
             }
         }
+        nv2a_pace_trace('F', 0.0, 0);
         perf_frame();
         nv2a_prof_flip();
         if (s_ftrace == 2)
@@ -5154,7 +5328,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 extern void *xbox_FramebufferWindowHandle(void);
                 extern void xbox_FramebufferWindowHardware(int);
                 int64_t prof_t=nv2a_prof_ticks();
+                InterlockedExchange(&g_nv2a_present_since,(long)(GetTickCount()|1u));   /* 1.2.4: for the [HANG] report */
                 int native=nv2a_dispatch_present(dma_resolve(done),pitch,xbox_FramebufferWindowHandle());
+                InterlockedExchange(&g_nv2a_present_since,0);
                 nv2a_prof_acc(4 /* present */,prof_t);
                 xbox_FramebufferWindowHardware(native);
                 xbox_FramebufferWindowSet(dma_resolve(done), pitch);

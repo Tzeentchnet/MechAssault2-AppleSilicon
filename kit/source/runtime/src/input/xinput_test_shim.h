@@ -162,7 +162,7 @@ static int xs_enabled(void)
 static void xs_pump_locked(void)
 {
     ULONGLONG now = xs_clock();
-    if (xs_file_path && now - xs_file_check >= 100) {
+    if (xs_file_path && now - xs_file_check >= 10) {   /* 1.2.2: 10 ms, so two shims can press together */
         xs_file_check = now;
         FILE *f = fopen(xs_file_path, "rb");
         if (f) {

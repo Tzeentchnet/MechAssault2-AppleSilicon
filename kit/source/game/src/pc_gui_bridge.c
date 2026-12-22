@@ -2,6 +2,7 @@
 #include "recomp/gen/recomp_types.h"
 #include "recomp/gen/recomp_funcs.h"
 #include "pc_settings.h"
+#include "pc_lang.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <windows.h>
@@ -63,7 +64,7 @@ uint32_t ma2_gui_dialog(uint32_t title,uint32_t message) {
     PUSH32(esp,0x001F35F5);RECOMP_ABI_CALL(0x001FB975,sub_001FB975);
     uint32_t result=eax;restore_registers(&r);
     uint32_t form=dialog_form(result);
-    ma2_gui_text(ma2_gui_find(form,0x466),ma2_pc_wide(L"Exit game"));
+    ma2_gui_text(ma2_gui_find(form,0x466),ma2_pc_wide(ma2_text(MA2_T_EXIT_ITEM)));
     return result;
 }
 uint32_t ma2_gui_dialog_result(uint32_t dialog) {
@@ -237,76 +238,75 @@ uint32_t ma2_gui_keyboard_pointer(uint32_t record,uint32_t object,float x,float 
     return 0;
 }
 
-/* Private QTE implementation candidate; no resources survive a draw. */
+/* 1.2.2: quick-time-event prompts for every input device (PLAN-1.2.2 items 2 and 3).
+ * The game draws the QTE button with its own sprite path; for keyboard/mouse and PlayStation prompts the
+ * sprite is swapped for one of the installer's PC sprites (kit/installer/qte_icons.py), which carry the
+ * key, mouse button or PlayStation shape in the sprite itself, in that device's colours:
+ *   \Interface\PC\QTE\K_<glyph>_<state>.tif  keyboard key      M_<part>_<state>.tif  mouse button / wheel
+ *   \Interface\PC\QTE\K_idle.tif              waiting keycap    P_<role>_<state>.tif  PlayStation
+ * Nothing is drawn on top (1.2.1 printed the key name over a letterless sprite; on one AMD setup the
+ * letters never showed, MA2-EVS34Z). Xbox prompts are the game's own sprites, untouched (this returns 0).
+ * Anything unexpected returns 0 as well, so the game draws its own sprite. */
 #include <math.h>
 #include "platform/pc_frontend.h"
 static RECOMP_TLS int qte_busy;
 static int qte_range(uint32_t p,unsigned n){return p>=0x10000&&p<0x03FFF000&&n<=0x03FFF000-p;}
-/* The prompt resolver retains full host key names. If its ASCII font/fit
- * contract rejects one, use the exact native binding with a compact name. */
-static const signed char qte_caption_advances[128]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,11,4,4,5,-1,7,10,8,3,4,4,5,7,4,4,4,4,7,7,7,7,7,7,7,7,7,7,4,4,7,-1,7,7,11,8,8,8,8,8,7,9,8,4,6,8,7,9,8,9,8,9,8,8,7,8,8,10,8,8,7,4,4,4,-1,6,-1,7,7,6,7,7,4,7,7,4,4,6,4,10,7,7,7,7,4,6,4,7,6,8,6,6,6,-1,-1,-1,-1,-1};
-static unsigned qte_caption_advance(const wchar_t *s){
-    unsigned n=0;for(;*s;s++){if(*s>=128||qte_caption_advances[*s]<0)return 0;n+=qte_caption_advances[*s];}return n;
+/* The button prompt style (controllers lane, pc_prompt_style.h): 0 keyboard/mouse, 1 Xbox, 2 PlayStation.
+ * Until that is linked in, the same choice as 1.2.1: keys while keyboard prompts are active, else Xbox.
+ * RECOMP_QTE_STYLE=0/1/2 forces one (tests). */
+int pc_prompt_style(int player);
+int ma2_qte_prompt_style_default(int player){return player>0||pc_input_device()==PC_INPUT_GAMEPAD?1:0;}   /* a guest plays on a pad */
+#pragma comment(linker,"/alternatename:pc_prompt_style=ma2_qte_prompt_style_default")
+static int qte_popcount4(unsigned m){return (m&1)+(m>>1&1)+(m>>2&1)+(m>>3&1);}
+static int qte_style(int player){
+    static int forced=-2;
+    if(forced==-2){const char *v=getenv("RECOMP_QTE_STYLE");forced=v&&v[0]>='0'&&v[0]<='2'&&!v[1]?v[0]-'0':-1;}
+    return forced>=0?forced:pc_prompt_style(player);
 }
-static int qte_binding_name(enum PcBinding action,int fallback,wchar_t short_name[8],wchar_t detail[24]){
-    int key=pc_binding_get(action,fallback);const wchar_t *name=NULL;detail[0]=0;
-    if(key<0||key>255){wcscpy_s(short_name,8,L"?");wcscpy_s(detail,24,L"Rebind");return 2;}
-    static const struct {int key;const wchar_t *name;} names[]={
-        {VK_LBUTTON,L"M1"},{VK_RBUTTON,L"M2"},{VK_MBUTTON,L"M3"},{VK_XBUTTON1,L"M4"},{VK_XBUTTON2,L"M5"},
-        {VK_SPACE,L"Spc"},{VK_RETURN,L"Ent"},{VK_BACK,L"Bksp"},{VK_PAUSE,L"Pau"},
-        {VK_TAB,L"Tab"},{VK_ESCAPE,L"Esc"},{VK_CONTROL,L"Ctrl"},{VK_SHIFT,L"Shft"},{VK_MENU,L"Alt"},
-        {VK_LCONTROL,L"LCtl"},{VK_RCONTROL,L"RCtl"},{VK_LSHIFT,L"LSh"},{VK_RSHIFT,L"RSh"},
-        {VK_LMENU,L"LAlt"},{VK_RMENU,L"RAlt"},{VK_LWIN,L"LWin"},{VK_RWIN,L"RWi"},{VK_APPS,L"App"},
-        {VK_PRIOR,L"PgU"},{VK_NEXT,L"PgD"},{VK_HOME,L"Hom"},{VK_END,L"End"},
-        {VK_LEFT,L"Left"},{VK_RIGHT,L"Rgt"},{VK_UP,L"Up"},{VK_DOWN,L"Dn"},
-        {VK_CAPITAL,L"Caps"},{VK_SNAPSHOT,L"Prt"},{VK_SCROLL,L"Scr"},{VK_NUMLOCK,L"Num"},
-        {VK_INSERT,L"Ins"},{VK_DELETE,L"Del"},{VK_MULTIPLY,L"N*"},{VK_ADD,L"N+"},
-        {VK_SUBTRACT,L"N-"},{VK_DIVIDE,L"N/"},{VK_DECIMAL,L"N."},{VK_SEPARATOR,L"N,"},
-        {VK_VOLUME_MUTE,L"Mute"},{VK_VOLUME_UP,L"Vol+"},{VK_VOLUME_DOWN,L"Vol-"},
-        {VK_MEDIA_NEXT_TRACK,L"Next"},{VK_MEDIA_PREV_TRACK,L"Prev"},{VK_MEDIA_STOP,L"Stop"},{VK_MEDIA_PLAY_PAUSE,L"Play"}};
-    if((key>='A'&&key<='Z')||(key>='0'&&key<='9')){short_name[0]=(wchar_t)key;short_name[1]=0;return 0;}
-    if(key>=VK_F1&&key<=VK_F24){swprintf_s(short_name,8,L"F%d",key-VK_F1+1);return 0;}
-    if(key>=VK_NUMPAD0&&key<=VK_NUMPAD9){swprintf_s(short_name,8,L"N%d",key-VK_NUMPAD0);return 0;}
-    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)if(key==names[i].key){name=names[i].name;break;}
-    if(name){wcscpy_s(short_name,8,name);return 0;}
-    static const int oem[]={VK_OEM_1,VK_OEM_2,VK_OEM_3,VK_OEM_4,VK_OEM_5,VK_OEM_6,VK_OEM_7,VK_OEM_8,VK_OEM_102};
-    for(unsigned i=0;i<sizeof(oem)/sizeof(oem[0]);i++)if(key==oem[i]){
-        if(i==8)wcscpy_s(short_name,8,L"O<");else swprintf_s(short_name,8,L"O%d",i+1);
-        swprintf_s(detail,24,L"OEM %d",i==8?102:i+1);return 1;
+/* The installer's list of key and mouse sprites (pc_assets/qte-glyphs.txt, "K <id>" / "M <id>"). */
+static char qte_glyphs[256][12];static unsigned qte_glyph_count;static int qte_glyphs_loaded;
+static int qte_glyph_known(char kind,const char *id){
+    if(!qte_glyphs_loaded){
+        qte_glyphs_loaded=1;FILE *f=fopen("pc_assets/qte-glyphs.txt","r");char line[64];
+        if(f){while(fgets(line,sizeof line,f)&&qte_glyph_count<256){
+            char k,name[16];if(line[0]=='#'||sscanf_s(line,"%c %10s",&k,1,name,(unsigned)sizeof name)!=2||(k!='K'&&k!='M'))continue;
+            qte_glyphs[qte_glyph_count][0]=k;strcpy_s(qte_glyphs[qte_glyph_count]+1,11,name);qte_glyph_count++;
+        }fclose(f);}
     }
-    /* An unnamed/nonstandard VK has no font-supported physical key name.
-     * Show its exact stored identity and an explicit rebind instruction. */
-    swprintf_s(short_name,8,L"K%02X",(unsigned)key);wcscpy_s(detail,24,L"Rebind");return 2;
+    for(unsigned i=0;i<qte_glyph_count;i++)if(qte_glyphs[i][0]==kind&&!strcmp(qte_glyphs[i]+1,id))return 1;
+    return 0;
 }
-static int qte_fitted_caption(unsigned mask,Ma2QteCaption *out,int *side){
-    *side=0;if(ma2_pc_qte_caption(mask,out))return 1;
-    if(pc_input_device()==PC_INPUT_GAMEPAD)return 0;
-    enum PcBinding primary,secondary=PC_A;int first,second=0,alternate=0;
-    switch(mask){
-    case 4:primary=PC_A;first=VK_SPACE;break;case 1:primary=PC_X;first='R';break;
-    case 2:primary=PC_Y;first='Q';break;case 0x40:primary=PC_B;first='F';break;
-    case 0x10:primary=PC_MOUSE_ALT_FIRE;first=VK_RBUTTON;secondary=PC_LEFT_TRIGGER;second='C';alternate=1;break;
-    case 0x20:primary=PC_MOUSE_FIRE;first=VK_LBUTTON;secondary=PC_RIGHT_TRIGGER;second='V';alternate=1;break;
-    default:return 0;
+extern void *xbox_FramebufferWindowHandle(void);
+/* The sprite of a bound key: 'K' + glyph id or 'M' + mouse part. Letters and digits are their own key;
+ * punctuation and accented keys show the character the keyboard layout puts on that key (AZERTY etc.). */
+static int qte_key_glyph(int key,char *kind,char id[12]){
+    static const struct {int key;char kind;const char *id;} named[]={
+        {VK_LBUTTON,'M',"L"},{VK_RBUTTON,'M',"R"},{VK_MBUTTON,'M',"M"},{VK_XBUTTON1,'M',"X1"},{VK_XBUTTON2,'M',"X2"},
+        {PC_VK_WHEEL_UP,'M',"WU"},{PC_VK_WHEEL_DOWN,'M',"WD"},
+        {VK_ESCAPE,'K',"Esc"},{VK_TAB,'K',"Tab"},{VK_CAPITAL,'K',"Caps"},{VK_SHIFT,'K',"Shift"},{VK_LSHIFT,'K',"Shift"},{VK_RSHIFT,'K',"Shift"},
+        {VK_CONTROL,'K',"Ctrl"},{VK_LCONTROL,'K',"Ctrl"},{VK_RCONTROL,'K',"Ctrl"},{VK_MENU,'K',"Alt"},{VK_LMENU,'K',"Alt"},{VK_RMENU,'K',"Alt"},
+        {VK_SPACE,'K',"Space"},{VK_RETURN,'K',"Enter"},{VK_BACK,'K',"Bksp"},{VK_UP,'K',"Up"},{VK_DOWN,'K',"Down"},{VK_LEFT,'K',"Left"},
+        {VK_RIGHT,'K',"Right"},{VK_INSERT,'K',"Ins"},{VK_DELETE,'K',"Del"},{VK_HOME,'K',"Home"},{VK_END,'K',"End"},{VK_PRIOR,'K',"PgUp"},
+        {VK_NEXT,'K',"PgDn"},{VK_NUMLOCK,'K',"Num"},{VK_LWIN,'K',"Win"},{VK_RWIN,'K',"Win"},{VK_APPS,'K',"Menu"},{VK_SNAPSHOT,'K',"Prt"},
+        {VK_PAUSE,'K',"Pause"},{VK_SCROLL,'K',"ScrLk"},{VK_MULTIPLY,'K',"NumMul"},{VK_ADD,'K',"NumAdd"},{VK_SUBTRACT,'K',"NumSub"},
+        {VK_DIVIDE,'K',"NumDiv"},{VK_DECIMAL,'K',"NumDec"}};
+    *kind='K';
+    for(unsigned i=0;i<sizeof named/sizeof named[0];i++)if(key==named[i].key){*kind=named[i].kind;strcpy_s(id,12,named[i].id);return qte_glyph_known(*kind,id);}
+    if(key>=VK_F1&&key<=VK_F24){sprintf_s(id,12,"F%d",key-VK_F1+1);return qte_glyph_known('K',id);}
+    if(key>=VK_NUMPAD0&&key<=VK_NUMPAD9){sprintf_s(id,12,"Num%d",key-VK_NUMPAD0);return qte_glyph_known('K',id);}
+    unsigned ch=0,lower=0;
+    if((key>='A'&&key<='Z')||(key>='0'&&key<='9'))ch=(unsigned)key;
+    else if(key>0&&key<256){
+        /* The layout the player types with in the game window (this guest thread has no window: its own
+         * layout can be the system default rather than the one picked for the game). */
+        HWND window=(HWND)xbox_FramebufferWindowHandle();
+        HKL layout=GetKeyboardLayout(window?GetWindowThreadProcessId(window,NULL):0);
+        ch=lower=MapVirtualKeyExW((UINT)key,MAPVK_VK_TO_CHAR,layout)&0xFFFF;  /* the layout's unshifted character */
+        if(ch){wchar_t up[2]={(wchar_t)ch,0};CharUpperW(up);if(up[0])ch=up[0];}   /* keycaps show capitals */
     }
-    wchar_t label[8],other[8],detail[24],other_detail[24],legend[64];
-    int kind=qte_binding_name(primary,first,label,detail),other_kind=0;
-    *out=(Ma2QteCaption){0};out->advance=(uint16_t)qte_caption_advance(label);
-    if(!out->advance||out->advance>28)return 0;
-    if(alternate&&pc_binding_get(primary,first)!=pc_binding_get(secondary,second)){
-        other_kind=qte_binding_name(secondary,second,other,other_detail);
-        if(kind==2||other_kind==2)swprintf_s(legend,64,L"Rebind %s/%s",label,other);
-        else swprintf_s(legend,64,L"%s / %s",kind==1?detail:label,other_kind==1?other_detail:other);
-        out->alternative=ma2_pc_wide(other);if(!out->alternative)return 0;
-    }else if(kind){
-        swprintf_s(legend,64,L"%s: %s",label,detail);*side=!alternate;
-    }else legend[0]=0;
-    if(legend[0]){
-        out->legend_advance=(uint16_t)qte_caption_advance(legend);
-        if(!out->legend_advance||out->legend_advance>(*side?84:108))return 0;
-        out->legend=ma2_pc_wide(legend);if(!out->legend)return 0;
-    }
-    out->label=ma2_pc_wide(label);out->revision=pc_input_revision();return out->label!=0;
+    if(ch){sprintf_s(id,12,"U%04X",ch);if(qte_glyph_known('K',id))return 1;}
+    if(lower&&lower!=ch){sprintf_s(id,12,"U%04X",lower);if(qte_glyph_known('K',id))return 1;}   /* e.g. micro sign, not Greek Mu */
+    strcpy_s(id,12,"U003F");return qte_glyph_known('K',id);            /* a key with no sprite: "?" */
 }
 static recomp_func_t qte_method(uint32_t object,unsigned slot){
     if(!qte_range(object,4))return NULL;
@@ -315,40 +315,39 @@ static recomp_func_t qte_method(uint32_t object,unsigned slot){
     uint32_t target=MEM32(vt+slot);
     return target>=g_xbox_code_lo&&target<g_xbox_code_hi?recomp_lookup(target):NULL;
 }
-/* Opt-in host log; two observations per reason/mask, 128 total per guest thread. */
 enum QteReason {
-    QTE_OK,QTE_REENTRY,QTE_WIDGET,QTE_CLASS,QTE_STATE,QTE_CAPTION,QTE_UV,
-    QTE_ORIGINAL_RELEASE,QTE_DEVICE_LOAD,QTE_FONT_SYSTEM,QTE_FONT_REGISTRY,QTE_STACK,
-    QTE_RECT,QTE_SIZE,QTE_LEGEND_KIND,QTE_LEGEND_BOX,QTE_FORM,QTE_ROOT,
-    QTE_TREE_RANGE,QTE_TREE_LIMIT,QTE_TREE_CYCLE,QTE_TREE_OWNER,QTE_TREE_BOX,
-    QTE_TREE_OVERLAP,QTE_TREE_MISSING,QTE_PATH,QTE_TEXTURE_RELEASE,QTE_TEXTURE_CLASS,
-    QTE_TEXTURE_SIZE_METHOD,QTE_TEXTURE_SIZE,QTE_FONT_LOOKUP,QTE_FONT_RELEASE,QTE_COMPACT,QTE_REASON_COUNT
+    QTE_OK,QTE_REENTRY,QTE_WIDGET,QTE_CLASS,QTE_STATE,QTE_ROLE,QTE_UV,QTE_ORIGINAL_RELEASE,QTE_DEVICE_LOAD,QTE_STACK,
+    QTE_RECT,QTE_SIZE,QTE_GLYPH,QTE_FORM,QTE_ROOT,QTE_TREE_RANGE,QTE_TREE_LIMIT,QTE_TREE_CYCLE,QTE_TREE_OWNER,QTE_TREE_MISSING,
+    QTE_PATH,QTE_TEXTURE_RELEASE,QTE_TEXTURE_CLASS,QTE_TEXTURE_SIZE_METHOD,QTE_TEXTURE_SIZE,QTE_REASON_COUNT
 };
+static const char *const qte_reason_names[]={"replaced","reentry","widget_range","foreign_class","state","role","sub_uv",
+    "original_release_method","device_load_method","scratch_stack","rect_bounds","symbol_size","no_sprite","form_range","root_range",
+    "tree_range","tree_limit","tree_cycle","tree_owner","tree_missing_qte_or_root","path","texture_release_method","texture_class",
+    "texture_size_method","texture_size"};
 static uint32_t qte_member(uint32_t object,unsigned offset){
     return qte_range(object,offset+4)?MEM32(object+offset):0;
 }
-static void qte_trace(enum QteReason reason,uint32_t w,const float *rect,uint32_t texture,uint32_t font){
-    static RECOMP_TLS int enabled=-1;
-    static RECOMP_TLS unsigned total;
-    static RECOMP_TLS unsigned char seen[QTE_REASON_COUNT][7];
-    if(enabled<0){const char *value=getenv("RECOMP_QTE_TRACE");enabled=value&&value[0]=='1';}
-    if(!enabled||total>=128)return;
+/* One line per session (MA2-EVS34Z: what a QTE did on the player's PC): the first prompt drawn for keyboard,
+ * mouse or PlayStation, and the first that fell back to the game's own sprite, if any. RECOMP_QTE_TRACE=1
+ * logs the first two of every reason and role, with the widget's details. */
+static void qte_log(enum QteReason reason,uint32_t w,int style,const char *sprite,const float *rect){
+    static int replaced_logged,fallback_logged,trace=-1;static unsigned traced;static unsigned char seen[QTE_REASON_COUNT][7];
+    if(trace<0){const char *value=getenv("RECOMP_QTE_TRACE");trace=value&&value[0]=='1';}
+    /* The hook sees every bitmap widget the game draws: only QTE buttons are worth a line. */
+    if(reason==QTE_WIDGET||reason==QTE_CLASS||reason==QTE_REENTRY)return;
     unsigned mask=qte_range(w,0xED)?MEM8(w+0xEC):0,role=6;
     switch(mask){case 4:role=0;break;case 1:role=1;break;case 2:role=2;break;case 0x40:role=3;break;case 0x10:role=4;break;case 0x20:role=5;break;}
-    if(seen[reason][role]>=2)return;
-    seen[reason][role]++;total++;
-    static const char *names[]={"replaced","reentry","widget_range","foreign_class","state","caption","sub_uv",
-        "original_release_method","device_load_method","font_system","font_registry_method","scratch_stack",
-        "rect_bounds","symbol_size","legend_kind","legend_bounds","form_range","root_range",
-        "tree_range","tree_limit","tree_cycle","tree_owner","tree_rect","legend_overlap","tree_missing_qte_or_root",
-        "path","texture_release_method","texture_class","texture_size_method","texture_size","font_lookup","font_release_method","compact_in_icon"};
-    uint32_t original=qte_member(w,0xB8),device=MEM32(0x50C704),system=MEM32(0x50C958);
-    uint32_t form=qte_member(w,0x8C),registry=qte_member(system,0x30);
-    fprintf(stderr,"[PC-QTE] reason=%s w=%08X authored_id=%u runtime_id=%u tab_id=%u mask=%02X state=%u input=%u revision=%u class=%08X mode=%u form=%08X root=%08X original=%08X original_vt=%08X original_release=%08X device=%08X load=%08X system=%08X registry=%08X registry_method=%08X texture=%08X texture_vt=%08X font=%08X font_release=%08X uv=%08X,%08X,%08X,%08X rect=%.7g,%.7g,%.7g,%.7g gui_width=%u\n",
-        names[reason],w,qte_member(w,8),qte_member(w,4),qte_member(w,0x6C),mask,qte_member(w,0xF0),pc_input_device(),pc_input_revision(),qte_member(w,0),qte_member(w,0x80),form,qte_member(form,0x38),
-        original,qte_member(original,0),qte_member(qte_member(original,0),0x30),device,qte_member(qte_member(device,0),0x60),system,registry,qte_member(qte_member(registry,0),8),
-        texture,qte_member(texture,0),font,qte_member(qte_member(font,0),0xC),qte_member(w,0xBC),qte_member(w,0xC0),qte_member(w,0xC4),qte_member(w,0xC8),
-        rect?rect[0]:0,rect?rect[1]:0,rect?rect[2]:0,rect?rect[3]:0,pc_display_render_width(640,1));
+    int *once=reason==QTE_OK?&replaced_logged:&fallback_logged;
+    int detail=trace&&traced<128&&seen[reason][role]<2;
+    if(*once&&!detail)return;
+    if(detail){seen[reason][role]++;traced++;}
+    *once=1;
+    static const char *styles[]={"keyboard","xbox","playstation"};
+    fprintf(stderr,"[PC-QTE] reason=%s style=%s sprite=%s mask=%02X state=%u textures=%d render=sprite gui_width=%u rect=%.4g,%.4g,%.4g,%.4g",
+        qte_reason_names[reason],style>=0&&style<=2?styles[style]:"?",sprite&&sprite[0]?sprite:"-",mask,qte_member(w,0xF0),
+        pc_setting_get(PC_TEXTURE_QUALITY,0),pc_display_render_width(640,1),rect?rect[0]:0,rect?rect[1]:0,rect?rect[2]:0,rect?rect[3]:0);
+    if(detail)fprintf(stderr," w=%08X authored_id=%u class=%08X form=%08X texture_device=%08X",w,qte_member(w,8),qte_member(w,0),qte_member(w,0x8C),MEM32(0x50C704));
+    fprintf(stderr,"\n");
 }
 static int qte_symbol_size(const float rect[4]){
     /* Original C1CCC10 mode 4 scales x/width by (4:3)/current aspect.
@@ -360,104 +359,16 @@ static int qte_box(const float r[4]){
     return isfinite(r[0])&&isfinite(r[1])&&isfinite(r[2])&&isfinite(r[3])&&
         r[0]>=0&&r[1]>=0&&r[2]>0&&r[3]>0&&r[0]+r[2]<=1.001f&&r[1]+r[3]<=1.001f;
 }
-static int qte_empty_untextured_bitmap(uint32_t widget,const float r[4]){
-    /* Both pinned original bitmap vtables draw through 001FE68D, which
-     * returns before painting when +B8 has no texture. Ignore only bounded
-     * empty geometry; unknown classes and malformed rectangles still fail. */
-    if(!qte_range(widget,0xBC)||(MEM32(widget)!=0x482C68&&MEM32(widget)!=0x48A828)||MEM32(widget+0xB8))return 0;
-    return isfinite(r[0])&&isfinite(r[1])&&isfinite(r[2])&&isfinite(r[3])&&
-        r[0]>=0&&r[1]>=0&&r[2]>=0&&r[3]>=0&&(r[2]==0||r[3]==0)&&
-        r[0]+r[2]<=1.001f&&r[1]+r[3]<=1.001f;
-}
-static int qte_overlap(const float a[4],const float b[4]){
-    return a[0]<b[0]+b[2]&&b[0]<a[0]+a[2]&&a[1]<b[1]+b[3]&&b[1]<a[1]+a[3];
-}
-static unsigned qte_tint_channel(unsigned color,unsigned tint){
-    unsigned value=color*tint/128;return value>255?255:value;
-}
-/* Read-only opt-in rejection evidence, bounded for the guest thread lifetime. */
-static void qte_tree_rect_trace(uint32_t w,uint32_t other,const float rect[4],uint32_t form,uint32_t root){
-    static RECOMP_TLS int enabled=-1;
-    static RECOMP_TLS uint32_t offenders[16];static RECOMP_TLS unsigned count;
-    if(enabled<0){const char *value=getenv("RECOMP_QTE_TRACE");enabled=value&&value[0]=='1';}
-    if(!enabled||count==16)return;
-    for(unsigned i=0;i<count;i++)if(offenders[i]==other)return;
-    offenders[count++]=other;
-    fprintf(stderr,"[PC-QTE-TREE] target=%08X target_id=%u mask=%02X aspect=%.7g gui_width=%u other=%08X other_id=%u class=%08X visibility=%08X mode=%u rect=%.7g,%.7g,%.7g,%.7g owner=%08X form=%08X root=%08X record=%u\n",
-        w,MEM32(w+8),MEM8(w+0xEC),pc_display_aspect(4.f/3),pc_display_render_width(640,1),other,MEM32(other+8),MEM32(other),MEM32(other+0x74),MEM32(other+0x80),
-        rect[0],rect[1],rect[2],rect[3],MEM32(other+0x8C),form,root,count);
-}
 static int qte_runtime_root(uint32_t node){
     /* Actual loaded GuiRootComponent: both original draw and post-draw
      * callbacks are no-ops. Its children still undergo every tree check. */
     return qte_range(node,0x90)&&MEM32(node)==0x47FD90&&MEM32(node+8)==1;
 }
-static enum QteReason qte_caption_box_reason(uint32_t w,const float legend[4],unsigned kind){
-    if(!qte_box(legend))return QTE_LEGEND_BOX;
-    uint32_t form=MEM32(w+0x8C);
-    if(!qte_range(form,0x5C))return QTE_FORM;
-    uint32_t pending[512],seen[512];unsigned count=0,nseen=0;int found=0,root_seen=0;
-    uint32_t root=MEM32(form+0x38);if(!qte_range(root,0x90))return QTE_ROOT;
-    pending[count++]=root;
-    while(count){
-        uint32_t p=pending[--count];
-        if(!qte_range(p,0x90))return QTE_TREE_RANGE;
-        if(nseen==512)return QTE_TREE_LIMIT;
-        for(unsigned i=0;i<nseen;i++)if(seen[i]==p)return QTE_TREE_CYCLE;
-        seen[nseen++]=p;found|=p==w;
-        if(MEM32(p+0x8C)!=form)return QTE_TREE_OWNER;
-        unsigned pid=MEM32(p+8);
-        static const unsigned roots[]={2,34,2},first[]={189,96,8},second[]={190,97,9},last[]={215,114,26};
-        root_seen|=pid==roots[kind]||(p==root&&qte_runtime_root(p));
-        /* The authored full-screen container and three neurohack background
-         * layers intentionally contain this legend, not another control. */
-        int background=((p==root&&qte_runtime_root(p))||pid==roots[kind]||pid==first[kind]||pid==second[kind]||pid==last[kind]||
-            (kind==2&&pid==3)); /* Mech's second authored full-screen container. */
-        if(!background&&(MEM32(p+0x74)&2)){
-            float other[4];widget_rect(p,other);
-            if(!qte_box(other)){
-                if(!qte_empty_untextured_bitmap(p,other)){qte_tree_rect_trace(w,p,other,form,root);return QTE_TREE_BOX;}
-            }else if(qte_overlap(legend,other))return QTE_TREE_OVERLAP;
-        }
-        uint32_t next=MEM32(p+0x18),child=MEM32(p+0x1C);
-        if(next){if(count==512)return QTE_TREE_LIMIT;pending[count++]=next;}
-        if(child){if(count==512)return QTE_TREE_LIMIT;pending[count++]=child;}
-    }
-    return found&&root_seen?QTE_OK:QTE_TREE_MISSING;
-}
-static enum QteReason qte_legend_reason(uint32_t w,const float r[4],float legend[4]){
-    /* Xbox 330C0 retains authored ID at +8; +4 may be remapped, +6C is tab_id. */
-    unsigned id=MEM32(w+8),mask=MEM8(w+0xEC);int x,y,start;
-    if(mask==0x10&&id>=207&&id<=210){x=id<209?341:343;y=id<209?402:403;start=323;}
-    else if(mask==0x20&&id>=211&&id<=214){x=id<213?265:263;y=id<213?402:403;start=207;}
-    else return QTE_LEGEND_KIND;
-    float ux=r[2]/32.0f,uy=r[3]/32.0f;
-    legend[0]=r[0]+(start-x)*ux;legend[1]=r[1]+(444-y)*uy;legend[2]=112*ux;legend[3]=16*uy;
-    return qte_caption_box_reason(w,legend,0);
-}
-static enum QteReason qte_side_reason(uint32_t w,const float r[4],float legend[4]){
-    unsigned id=MEM32(w+8),mask=MEM8(w+0xEC),kind,offset;int x,y,row,column;
-    if(id>=191&&id<=206){kind=0;offset=id-191;}
-    else if(id>=98&&id<=113){kind=1;offset=id-98;}
-    else if(id>=10&&id<=25){kind=2;offset=id-10;}
-    else return QTE_LEGEND_KIND;
-    static const unsigned masks[]={4,1,2,0x40};if(mask!=masks[offset/4])return QTE_LEGEND_KIND;
-    int shifted=offset%4>=2;
-    switch(mask){
-    case 4:x=303;y=shifted?375:374;row=360;column=385;break;
-    case 1:x=shifted?288:289;y=360;row=360;column=193;break;
-    case 2:x=303;y=shifted?345:346;row=340;column=193;break;
-    default:x=shifted?318:317;y=360;row=340;column=385;break;
-    }
-    float ux=r[2]/32.0f,uy=r[3]/32.0f;
-    legend[0]=r[0]+(column-x)*ux;legend[1]=r[1]+(row-y)*uy;legend[2]=88*ux;legend[3]=16*uy;
-    return qte_caption_box_reason(w,legend,kind);
-}
-/* A compact trigger caption occupies only the original icon's pixels.
- * Validate every link/owner independently of unrelated HUD geometry. */
-static enum QteReason qte_compact_trigger_identity(uint32_t w){
+/* A trigger prompt moved into mouse order: validate every link/owner of its form independently of
+ * unrelated HUD geometry before its position changes. */
+static enum QteReason qte_trigger_identity(uint32_t w){
     unsigned id=MEM32(w+8),mask=MEM8(w+0xEC);
-    if(!((mask==0x10&&id>=207&&id<=210)||(mask==0x20&&id>=211&&id<=214)))return QTE_LEGEND_KIND;
+    if(!((mask==0x10&&id>=207&&id<=210)||(mask==0x20&&id>=211&&id<=214)))return QTE_ROLE;
     uint32_t form=MEM32(w+0x8C);if(!qte_range(form,0x5C))return QTE_FORM;
     uint32_t root=MEM32(form+0x38);if(!qte_range(root,0x90)||(MEM32(root+8)!=2&&!qte_runtime_root(root)))return QTE_ROOT;
     uint32_t pending[512],seen[512];unsigned count=1,nseen=0;int found=0;pending[0]=root;
@@ -473,83 +384,101 @@ static enum QteReason qte_compact_trigger_identity(uint32_t w){
     }
     return found?QTE_OK:QTE_TREE_MISSING;
 }
-static int qte_compact_trigger_caption(uint32_t w,Ma2QteCaption *caption){
-    if(pc_input_device()==PC_INPUT_GAMEPAD)return 0;
-    enum PcBinding primary,secondary;int first,second;
-    if(MEM8(w+0xEC)==0x10){primary=PC_MOUSE_ALT_FIRE;secondary=PC_LEFT_TRIGGER;first=VK_RBUTTON;second='C';}
-    else if(MEM8(w+0xEC)==0x20){primary=PC_MOUSE_FIRE;secondary=PC_RIGHT_TRIGGER;first=VK_LBUTTON;second='V';}
-    else return 0;
-    wchar_t name[8],other[8],detail[24],other_detail[24];
-    /* OEM/unnamed keys require the existing explanatory legend. Preserve
-     * that refusal rather than hiding its OEM identity/rebind instruction. */
-    if(qte_binding_name(primary,first,name,detail)||qte_binding_name(secondary,second,other,other_detail))return 0;
-    unsigned advance=qte_caption_advance(name),alternate=qte_caption_advance(other);
-    if(!advance||advance>28||!alternate||alternate>28)return 0;
-    uint32_t label=ma2_pc_wide(name),alternative=0;
-    if(pc_binding_get(primary,first)!=pc_binding_get(secondary,second)){alternative=ma2_pc_wide(other);if(!alternative)return 0;}
-    if(!label)return 0;
-    caption->label=label;caption->alternative=alternative;caption->legend=0;caption->advance=(uint16_t)advance;return 1;
-}
 static void qte_release(uint32_t resource,unsigned slot){
     recomp_func_t fn=qte_method(resource,slot);
     if(fn){ecx=resource;PUSH32(esp,0x001FE681);RECOMP_ABI_CALL(MEM32(MEM32(resource)+slot),fn);}
 }
-static void qte_font_draw(uint32_t style,uint32_t text,uint32_t rect,uint32_t clip,uint32_t color){
-    ecx=style+4;eax=color;PUSH32(esp,0x001FF9E0);RECOMP_ABI_CALL(0x0011D75C,sub_0011D75C);
-    edi=rect;esi=clip;PUSH32(esp,text);PUSH32(esp,style);
-    /* C1640 scopes its own file-local virtual-font depth around glyph drawing,
-     * preserving nested depth and the existing viewport-offset correction. */
-    PUSH32(esp,0x001FFD75);RECOMP_ABI_CALL(0x000C1640,sub_000C1640);esp+=8;
+/* A sprite the game has queued keeps pointing at its texture until the queue is drawn: the game takes no
+ * reference of its own. 1.2.1 drew text next, which flushed the queue before the texture was released; a
+ * texture released while still queued is used after it was freed (heap corruption, a hang or crash a few
+ * frames into the QTE, seen in testing 11-26). So a drawn sprite's texture is released only after two
+ * frames have been presented, from a later QTE draw (guest thread). At most 48 wait; the oldest goes first. */
+LONG xbox_FramebufferFlipCount(void);
+static uint32_t qte_pending[48];static LONG qte_pending_flip[48];static unsigned qte_pending_count;
+static void qte_release_due(void){
+    LONG now=xbox_FramebufferFlipCount();unsigned kept=0;
+    for(unsigned i=0;i<qte_pending_count;i++){
+        if(now-qte_pending_flip[i]>=2)qte_release(qte_pending[i],0x30);
+        else{qte_pending[kept]=qte_pending[i];qte_pending_flip[kept]=qte_pending_flip[i];kept++;}
+    }
+    qte_pending_count=kept;
+}
+static void qte_release_later(uint32_t texture){
+    if(qte_pending_count==48){
+        qte_release(qte_pending[0],0x30);
+        memmove(qte_pending,qte_pending+1,47*sizeof qte_pending[0]);memmove(qte_pending_flip,qte_pending_flip+1,47*sizeof qte_pending_flip[0]);
+        qte_pending_count--;
+    }
+    qte_pending[qte_pending_count]=texture;qte_pending_flip[qte_pending_count]=xbox_FramebufferFlipCount();qte_pending_count++;
+}
+/* The PC sprite for this prompt: name without folder/extension, "" when the game's own sprite is right (Xbox). */
+static enum QteReason qte_sprite(unsigned mask,unsigned state,int style,char name[48]){
+    static const char *roles[]={"button_A","button_X","button_Y","button_B","trigger_L","trigger_R"};
+    static const char *states[]={"idle","active","pressed","error"};
+    unsigned role;enum PcBinding action;int fallback;
+    switch(mask){
+    case 4:role=0;action=PC_A;fallback=VK_SPACE;break;case 1:role=1;action=PC_X;fallback='R';break;
+    case 2:role=2;action=PC_Y;fallback='Q';break;case 0x40:role=3;action=PC_B;fallback='F';break;
+    /* Triggers: the mouse binding (fire / alt fire); the key bound to the trigger works too. */
+    case 0x10:role=4;action=PC_MOUSE_ALT_FIRE;fallback=VK_RBUTTON;break;case 0x20:role=5;action=PC_MOUSE_FIRE;fallback=VK_LBUTTON;break;
+    default:return QTE_ROLE;
+    }
+    name[0]=0;
+    if(style==1)return QTE_OK;
+    if(style==2){sprintf_s(name,48,"P_%s_%s",roles[role],states[state]);return QTE_OK;}
+    if(state==0){if(!qte_glyph_known('K',"Shift"))return QTE_GLYPH;strcpy_s(name,48,"K_idle");return QTE_OK;}
+    char kind,id[12];
+    if(!qte_key_glyph(pc_binding_get(action,fallback),&kind,id))return QTE_GLYPH;
+    sprintf_s(name,48,"%c_%s_%s",kind,id,states[state]);return QTE_OK;
 }
 int ma2_gui_qte_draw(uint32_t w){
-    Ma2QteCaption caption;
-    int side;
-    enum QteReason reason=QTE_OK;
-#define QTE_EARLY(code) do{qte_trace(code,w,NULL,0,0);return 0;}while(0)
+    enum QteReason reason=QTE_OK;char sprite[48]="";int style=-1;
+#define QTE_EARLY(code) do{qte_log(code,w,style,sprite,NULL);return 0;}while(0)
     if(qte_busy)QTE_EARLY(QTE_REENTRY);
     if(!qte_range(w,0xF4))QTE_EARLY(QTE_WIDGET);
     if(MEM32(w)!=0x48A828)QTE_EARLY(QTE_CLASS);
     if(MEM32(w+0xF0)>3)QTE_EARLY(QTE_STATE);
-    if(!qte_fitted_caption(MEM8(w+0xEC),&caption,&side))QTE_EARLY(QTE_CAPTION);
+    /* Split screen: each player's HUD (HUD_SS_*_Plyr0/1) carries its own QTE buttons. Two local players
+     * split left/right (sub_0016B7DD): player 1 on the left, the guest on the right, so the widget's
+     * centre picks whose buttons these are (pc_prompt_style: 0 = player 1, 1 = guest). One player (or
+     * 3-4, not offered on PC): player 1, as before. */
+    int qte_player=0;unsigned qte_locals=MEM32(0x50C9AC)&0xF;
+    if(qte_popcount4(qte_locals)==2&&qte_range(esp-4096,4096)){
+        float split[4];widget_rect(w,split);
+        if(qte_box(split)&&split[0]+split[2]*0.5f>0.55f)qte_player=1;   /* centre 0.45-0.55: not a half, player 1 */
+        static int split_logged[2];
+        if(!split_logged[qte_player]){split_logged[qte_player]=1;
+            fprintf(stderr,"[PC-QTE] split locals=%X player=%d centre=%.3g style=%d\n",qte_locals,qte_player,split[0]+split[2]*0.5f,qte_style(qte_player));}
+    }
+    style=qte_style(qte_player);
+    if((reason=qte_sprite(MEM8(w+0xEC),MEM32(w+0xF0),style,sprite))!=QTE_OK)QTE_EARLY(reason);
+    if(!sprite[0])return 0;                        /* Xbox: the game's own sprite */
     /* Authored QTEs use the complete 32px sprite, never a sub-UV rectangle. */
     if(MEM32(w+0xBC)||MEM32(w+0xC0)||MEM32(w+0xC4)||MEM32(w+0xC8))QTE_EARLY(QTE_UV);
-    uint32_t original=MEM32(w+0xB8),device=MEM32(0x50C704),system=MEM32(0x50C958);
+    uint32_t original=MEM32(w+0xB8),device=MEM32(0x50C704);
     recomp_func_t texture_load=qte_method(device,0x60);
     if(!qte_method(original,0x30))QTE_EARLY(QTE_ORIGINAL_RELEASE);
     if(!texture_load)QTE_EARLY(QTE_DEVICE_LOAD);
-    if(!qte_range(system,0x34))QTE_EARLY(QTE_FONT_SYSTEM);
-    if(!qte_method(MEM32(system+0x30),8))QTE_EARLY(QTE_FONT_REGISTRY);
     if(!qte_range(esp-4096,4096))QTE_EARLY(QTE_STACK);
 #undef QTE_EARLY
 #define QTE_FINISH(code) do{reason=code;goto finish;}while(0)
     GuiRegisters saved=save_registers();
-    qte_busy=1;esp-=1024;uint32_t scratch=esp,texture=0,font=0;int success=0,compact=0;
-    float rect[4],legend[4];widget_rect(w,rect);
+    qte_busy=1;esp-=1024;uint32_t scratch=esp,texture=0;int success=0;
+    qte_release_due();
+    float rect[4];widget_rect(w,rect);
     if(!qte_box(rect))QTE_FINISH(QTE_RECT);
     if(!qte_symbol_size(rect))QTE_FINISH(QTE_SIZE);
-    /* KBM mouse order: move the complete authored trigger state and its
-     * current action captions together. No guest geometry/input is changed. */
+    /* Keyboard/mouse: the triggers trade places so the left mouse button's prompt is on the left (as in 1.2.1).
+     * No guest geometry/input is changed. */
     unsigned trigger_id=MEM32(w+8),trigger_mask=MEM8(w+0xEC);
-    if((trigger_mask==0x10&&trigger_id>=207&&trigger_id<=210)||(trigger_mask==0x20&&trigger_id>=211&&trigger_id<=214)){
-        if((reason=qte_compact_trigger_identity(w))!=QTE_OK)goto finish;
+    if(style==0&&((trigger_mask==0x10&&trigger_id>=207&&trigger_id<=210)||(trigger_mask==0x20&&trigger_id>=211&&trigger_id<=214))){
+        if((reason=qte_trigger_identity(w))!=QTE_OK)goto finish;
         int delta=trigger_mask==0x10?(trigger_id<209?76:80):-(trigger_id<213?76:80);
         rect[0]+=delta*(rect[2]/32.0f);
         if(!qte_box(rect))QTE_FINISH(QTE_RECT);
     }
-    if(caption.legend&&(reason=side?qte_side_reason(w,rect,legend):qte_legend_reason(w,rect,legend))!=QTE_OK){
-        if(side||(reason!=QTE_TREE_BOX&&reason!=QTE_TREE_OVERLAP))goto finish;
-        if((reason=qte_compact_trigger_identity(w))!=QTE_OK)goto finish;
-        if(!qte_compact_trigger_caption(w,&caption))QTE_FINISH(QTE_CAPTION);
-        compact=1;
-    }
-    static const char *roles[]={"button_A","button_X","button_Y","button_B","trigger_L","trigger_R"};
-    static const char *states[]={"idle","active","pressed","error"};
-    unsigned role;
-    switch(MEM8(w+0xEC)){case 4:role=0;break;case 1:role=1;break;case 2:role=2;break;
-    case 0x40:role=3;break;case 0x10:role=4;break;case 0x20:role=5;break;default:QTE_FINISH(QTE_CAPTION);}
-    unsigned state=MEM32(w+0xF0);
     char *path=(char *)(g_xbox_mem_offset+scratch+256);
-    int length=snprintf(path,128,"\\Interface\\PC\\QTE\\%s_%s.tif",roles[role],states[state]);
+    int length=snprintf(path,128,"\\Interface\\PC\\QTE\\%s.tif",sprite);
     if(length<=0||length>=128)QTE_FINISH(QTE_PATH);
     MEM32(scratch+224)=scratch+256;MEM32(scratch+228)=scratch+256+length;MEM32(scratch+232)=scratch+384;
     ecx=device;PUSH32(esp,0);PUSH32(esp,0);PUSH32(esp,scratch+224);
@@ -561,57 +490,19 @@ int ma2_gui_qte_draw(uint32_t w){
     ecx=texture;PUSH32(esp,scratch+212);PUSH32(esp,scratch+208);
     PUSH32(esp,0x001FE6C5);RECOMP_ABI_CALL(MEM32(MEM32(texture)+8),dimensions);
     if(MEM32(scratch+208)!=32||MEM32(scratch+212)!=32)QTE_FINISH(QTE_TEXTURE_SIZE);
-    const char *font_path="\\Interface\\Fonts\\English\\ArialUnicodeMSBold10.mgFont";
-    memcpy((void *)(g_xbox_mem_offset+scratch+384),font_path,strlen(font_path)+1);
-    MEM32(scratch+216)=0;edi=MEM32(system+0x30);eax=scratch+384;
-    PUSH32(esp,0);PUSH32(esp,scratch+216);PUSH32(esp,0x001FF779);
-    RECOMP_ABI_CALL(0x002B46B0,sub_002B46B0);font=MEM32(scratch+216);
-    if(!LO8(eax))QTE_FINISH(QTE_FONT_LOOKUP);
-    if(!qte_method(font,0xC))QTE_FINISH(QTE_FONT_RELEASE);
-    eax=scratch+64;PUSH32(esp,0x001FF75E);RECOMP_ABI_CALL(0x000C2470,sub_000C2470);
-    MEM32(scratch+64)=font;MEM32(scratch+64+0x38)=1;MEM32(scratch+64+0x3C)=1;
-    MEMF(scratch+64+0x34)=1.0f;
     memcpy((void *)(g_xbox_mem_offset+scratch),rect,16);
     float uv[4]={0,0,1,1};unsigned flags=MEM32(w+0xD8);
     if(flags&0x10)uv[3]=-1;if(flags&0x20)uv[2]=-1;
     memcpy((void *)(g_xbox_mem_offset+scratch+16),uv,16);
+    /* The widget's own tint and opacity, as the game draws its sprite (fades and flashes stay the game's). */
     uint32_t color=(MEM32(w+0xCC)&0xFFFFFF)|((uint32_t)MEM8(w+0xD4)<<24);
     PUSH32(esp,0x001FE810);RECOMP_ABI_CALL(0x00018DE0,sub_00018DE0);uint32_t context=eax;
     PUSH32(esp,MEM32(w+0xD0));PUSH32(esp,color);PUSH32(esp,scratch);PUSH32(esp,context);
     eax=texture;edi=scratch+16;PUSH32(esp,0x001FE81F);RECOMP_ABI_CALL(0x0007E4E0,sub_0007E4E0);
-    static const uint32_t foreground[]={0xFFF0F0F0,0xFF101820,0xFFFFFFFF,0xFFFFB8C0};
-    static const uint32_t edge[]={0xFF101820,0xFF40D0FF,0xFFFFFF60,0xFF500010};
-    float clip[4]={0,0,rect[2],rect[3]};memcpy((void *)(g_xbox_mem_offset+scratch+32),clip,16);
-    for(unsigned row=0;row<(compact&&caption.alternative?2u:1u);row++)for(int d=0;d<5;d++){
-        float box[4];memcpy(box,rect,16);
-        if(compact&&caption.alternative){box[3]=rect[3]/2;box[1]+=row*box[3];}
-        clip[2]=box[2];clip[3]=box[3];memcpy((void *)(g_xbox_mem_offset+scratch+32),clip,16);
-        if(d==0)box[0]-=rect[2]/32;if(d==1)box[0]+=rect[2]/32;
-        if(d==2)box[1]-=rect[3]/32;if(d==3)box[1]+=rect[3]/32;
-        if(compact){
-            clip[0]=rect[0]-box[0];
-            clip[1]=rect[1]+(caption.alternative?row*rect[3]/2:0)-box[1];
-            memcpy((void *)(g_xbox_mem_offset+scratch+32),clip,16);
-        }
-        memcpy((void *)(g_xbox_mem_offset+scratch+128),box,16);
-        uint32_t tint=(d==4?foreground[state]:edge[state]);
-        /* Apply the authored per-widget RGB tint and separate opacity. */
-        unsigned rgb=MEM32(w+0xCC);
-        uint32_t tinted=qte_tint_channel(tint&255,rgb&255)|
-            (qte_tint_channel((tint>>8)&255,(rgb>>8)&255)<<8)|
-            (qte_tint_channel((tint>>16)&255,(rgb>>16)&255)<<16)|((uint32_t)MEM8(w+0xD4)<<24);
-        qte_font_draw(scratch+64,row?caption.alternative:caption.label,scratch+128,scratch+32,tinted);
-    }
-    if(caption.legend){
-        memcpy((void *)(g_xbox_mem_offset+scratch+128),legend,16);
-        clip[2]=legend[2];clip[3]=legend[3];memcpy((void *)(g_xbox_mem_offset+scratch+32),clip,16);
-        qte_font_draw(scratch+64,caption.legend,scratch+128,scratch+32,((uint32_t)MEM8(w+0xD4)<<24)|0xF0F0F0);
-    }
-    success=1;if(compact)reason=QTE_COMPACT;
+    success=1;
 finish:
-    qte_trace(reason,w,rect,texture,font);
+    qte_log(reason,w,style,sprite,rect);
 #undef QTE_FINISH
-    if(font)qte_release(font,0xC);
-    if(texture)qte_release(texture,0x30);
+    if(texture){if(success)qte_release_later(texture);else qte_release(texture,0x30);}   /* not queued: at once */
     restore_registers(&saved);qte_busy=0;return success;
 }

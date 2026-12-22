@@ -1,0 +1,72 @@
+{
+  "kind": "cpp",
+  "include": [
+    "editor/src/core",
+    "editor/models"
+  ],
+  "cflags": [
+    "/wd4996",
+    "/wd4244",
+    "/wd4267",
+    "/DWIN32_LEAN_AND_MEAN",
+    "/D_CRT_SECURE_NO_WARNINGS",
+    "/MP"
+  ],
+  "libs": [
+    "user32.lib",
+    "shell32.lib",
+    "ole32.lib"
+  ],
+  "about": "editor parsers on scenario-supplied bytes: WDF, MGIc pictures, project.json, INI, ground layers, colormap store, crop, terrain, MGF",
+  "src": "ed_formats.cpp",
+  "sources": [
+    "editor/src/core/crop.cpp",
+    "editor/src/core/cutscene.cpp",
+    "editor/src/core/dictionary.cpp",
+    "editor/src/core/gamedata.cpp",
+    "editor/src/core/ground_layers.cpp",
+    "editor/src/core/inflate.cpp",
+    "editor/src/core/json.cpp",
+    "editor/src/core/lossless.cpp",
+    "editor/src/core/mgf.cpp",
+    "editor/src/core/mgic.cpp",
+    "editor/src/core/mission_extras.cpp",
+    "editor/src/core/names.cpp",
+    "editor/src/core/particles.cpp",
+    "editor/src/core/pathfind.cpp",
+    "editor/src/core/placement.cpp",
+    "editor/src/core/plants.cpp",
+    "editor/src/core/players.cpp",
+    "editor/src/core/protolib.cpp",
+    "editor/src/core/reach.cpp",
+    "editor/src/core/roads.cpp",
+    "editor/src/core/scenario.cpp",
+    "editor/src/core/sky.cpp",
+    "editor/src/core/snap.cpp",
+    "editor/src/core/templates.cpp",
+    "editor/src/core/terrain.cpp",
+    "editor/src/core/triggers.cpp",
+    "editor/src/core/util.cpp",
+    "editor/src/core/water_custom.cpp",
+    "editor/src/core/wdf.cpp",
+    "editor/src/core/weather.cpp",
+    "editor/models/src/archive.cpp",
+    "editor/models/src/deps.cpp",
+    "editor/models/src/geometry.cpp",
+    "tests/fuzz/harness/edmodels_inflate.cpp",
+    "editor/models/src/model.cpp",
+    "editor/models/src/obj.cpp",
+    "editor/models/src/png.cpp",
+    "editor/models/src/render.cpp",
+    "tests/fuzz/harness/edmodels_templates.cpp",
+    "editor/models/src/text.cpp",
+    "editor/models/src/texture.cpp",
+    "tests/fuzz/harness/edmodels_wdf.cpp"
+  ],
+  "max_len": 262144,
+  "max_seed_bytes": 262144,
+  "timeout": 30,
+  "seed_globs": [
+    "**/*"
+  ]
+}

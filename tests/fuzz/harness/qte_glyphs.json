@@ -1,0 +1,10 @@
+{
+  "about": "pc_assets/qte-glyphs.txt (key and mouse sprite list)",
+  "kind": "c",
+  "src": "qte_glyphs.c",
+  "slices": [["kit/source/game/src/pc_gui_bridge.c", ["qte_glyphs", "qte_glyph_count", "qte_glyphs_loaded", "qte_glyph_known"]]],
+  "libs": ["user32.lib"],
+  "max_len": 65536,
+  "timeout": 20,
+  "seed_globs": ["*.txt"]
+}

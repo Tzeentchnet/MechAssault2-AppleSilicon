@@ -11,6 +11,9 @@
 #include <math.h>
 #include <float.h>
 #include <windows.h>   /* W2: QueryPerformanceCounter for the sliced trav build */
+#ifdef _WIN32
+#include <io.h>        /* _get_osfhandle: flush the generated graph before its rename */
+#endif
 
 #ifndef _WIN32
 #include <strings.h>
@@ -766,8 +769,9 @@ int ma2_trav_cache_save(const wchar_t *path, const char *key, const void *extra,
     ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(key, 1, h.keylen, f) == h.keylen && (!extralen || fwrite(extra, 1, extralen, f) == extralen) &&
          fwrite(g_tg.th, 4, n, f) == n && fwrite(g_tg.sf, 4, n, f) == n && fwrite(g_tg.sh, 4, n, f) == n &&
          fwrite(g_tg.blk, 1, n, f) == n && fwrite(g_tg.hblk, 1, n, f) == n && fwrite(g_tg.water, 1, n, f) == n && fwrite(g_tg.slp, 1, n, f) == n;
+    if (ok) ok = fflush(f) == 0 && FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(f)));   /* on the disk before the rename */
     if (fclose(f) != 0) ok = 0;
-    if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;     /* atomic: a reader sees the old file or the whole new one */
+    if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;   /* atomic: a reader sees the old file or the whole new one */
     if (!ok) DeleteFileW(tmp);
     return ok;
 }
@@ -1080,7 +1084,9 @@ static int nav_finalize(Ma2Nav *nv)
     for (;;) {
         double w = floor((maxx - minx) / nv->hcell) + 1.0;
         double h = floor((maxz - minz) / nv->hcell) + 1.0;
-        if (w * h <= (double)(1 << 20)) { nv->hw = (int)w; nv->hh = (int)h; break; }
+        /* at most ~4 cells a node: a sparse graph from a damaged file (two far-apart clusters) otherwise made every
+         * nearest-node query walk a million empty cells; retail and generated graphs stay well under this */
+        if (w * h <= (double)(1 << 20) && w * h <= 4.0 * n + 4096.0) { nv->hw = (int)w; nv->hh = (int)h; break; }
         nv->hcell *= 1.5f;
     }
     nv->hx0 = minx; nv->hz0 = minz;
@@ -1196,6 +1202,9 @@ Ma2Nav *ma2_nav_load_text(const char *text, size_t len)
                 q = end; k++;
             }
             if (k >= 6) {                       /* node header */
+                /* a damaged file (or cache) with nan, inf or far-off positions: the spatial hash in nav_finalize
+                 * would index outside its grid or never fit; the graph is generated instead */
+                if (!(fabs(v[3]) < 1e6 && fabs(v[4]) < 1e6 && fabs(v[5]) < 1e6)) goto fail;
                 if (n == cap) {
                     int nc = cap * 2;
                     int *a = (int *)realloc(ids, (size_t)nc * sizeof(int));
@@ -1253,6 +1262,7 @@ Ma2Nav *ma2_nav_load_text(const char *text, size_t len)
                 { IdPair *b0 = pairs; while (f > b0 && (f - 1)->id == key.id) f--; }
                 j = f->idx;
                 if (j == i) continue;                       /* self link */
+                if (w - nv->adj_start[i] >= 64) break;     /* retail nodes have at most 30 links; the duplicate check is quadratic */
                 { int k; for (k = nv->adj_start[i]; k < w; k++) if (nv->adj[k] == j) { dup = 1; break; } }
                 if (dup) continue;
                 nv->adj[w++] = j;
@@ -1273,13 +1283,21 @@ fail:
 /* ------------------------------------------------------------------ */
 /* save                                                                */
 /* ------------------------------------------------------------------ */
+/* Written whole (task/atomic-writes): the text goes to <path>.<pid>.tmp, is flushed, and replaces the file in one
+ * write-through rename, so a crash or a full disk leaves the old graph or none, never a short one (which loaded as a partial
+ * graph). The loader of the cache (ma2_bots_core.c nav_load_file_w) also rejects a file without its closing [Quadrants]. */
 int ma2_nav_save_text(const Ma2Nav *nv, const wchar_t *path)
 {
     FILE *f;
     int i, e;
+#ifdef _WIN32
+    wchar_t tmp[MAX_PATH + 32];
+    int ok;
+#endif
     if (!nv || !path) return 0;
 #ifdef _WIN32
-    f = _wfopen(path, L"wb");
+    if (_snwprintf_s(tmp, MAX_PATH + 32, _TRUNCATE, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId()) <= 0) return 0;
+    f = _wfopen(tmp, L"wb");
 #else
     {
         char mb[1024];
@@ -1298,7 +1316,15 @@ int ma2_nav_save_text(const Ma2Nav *nv, const wchar_t *path)
             fprintf(f, " = %d\r\n", nv->id[nv->adj[e]]);
     }
     fprintf(f, "\r\n[Quadrants]\r\n");
+#ifdef _WIN32
+    ok = !ferror(f) && fflush(f) == 0 && FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(f)));
+    ok = fclose(f) == 0 && ok;
+    if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileW(tmp);
+    return ok;
+#else
     return fclose(f) == 0;
+#endif
 }
 
 /* ------------------------------------------------------------------ */

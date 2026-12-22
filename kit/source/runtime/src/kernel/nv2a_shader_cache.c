@@ -1,6 +1,8 @@
 /* Persistent DXBC and background compilation. Workers never access the D3D
- * immediate context or mutable renderer state. The render thread owns shader
- * creation and switches programs only after a complete compilation. */
+ * immediate context or mutable renderer state. The render thread switches
+ * programs only after a complete compilation; 1.2.5: the shader objects
+ * themselves are created off the render thread (device calls are free-threaded):
+ * level pre-creation and the compile workers make them, the renderer takes them. */
 #if defined(_WIN32)
 #define COBJMACROS
 #include "nv2a_shader_cache.h"
@@ -28,12 +30,26 @@ struct Nv2aShaderJob {
     volatile LONG done;
     struct Nv2aShaderJob *bucket_next,*queue_next;
     Nv2aShaderKey disk;
+    /* 1.2.2 shader tier: tiered = code is a quick build and the optimised one is queued (upgrade queue); full = that
+     * build; upgraded 0 pending, 1 full is ready, 2 none will come. */
+    int tiered;
+    ID3DBlob *full;
+    volatile LONG upgraded;
+    /* 1.2.5 (issue #5): the worker that built the blob also creates the D3D11 object (and the input layout of an
+     * expanded-attribute vertex program, kind 2), so the first draw does not; nv2a_shader_job_object hands it out. */
+    ID3D11DeviceChild *object,*full_object;
+    ID3D11InputLayout *layout,*full_layout;
+    ID3D11Device *object_device,*full_device;
 };
+static void job_make_object(const Nv2aShaderJob *job,ID3DBlob *code,ID3D11DeviceChild **object,ID3D11InputLayout **layout,
+                            ID3D11Device **device);
 static struct {
     SRWLOCK lock;
     HANDLE wake;
     Nv2aShaderJob *first,*last,*buckets[JOB_BUCKETS];
-    int initialized,enabled;
+    Nv2aShaderJob *upgrade_first,*upgrade_last;   /* optimised builds of tiered jobs, after every first build */
+    unsigned workers;volatile LONG upgrading;
+    int initialized,enabled,tier;
 } compiler;
 static INIT_ONCE cache_once=INIT_ONCE_STATIC_INIT;
 static WCHAR cache_directory[MAX_PATH];
@@ -220,6 +236,49 @@ static int seed_blob(const char *source,size_t length,const char *entry,const ch
     if(n<=4 || (n&63)==0)fprintf(stderr,"[GPU-SHADER] %ld shader(s) taken from the seed instead of compiled\n",n);
     return 1;
 }
+/* 1.2.2 install-time seed: RECOMP_SHADER_HARVEST=<folder> writes the source of every shader the game asks for,
+ * once, as <cache file name>.src: the line "NV2ASRC1 <entry> <profile>", then the HLSL exactly as it is keyed. The
+ * installer's seed step (kit/installer/shader_seed.py) checks each file's key against its name, compiles them and packs
+ * pc_assets\shader-seed.pack. Off unless set; the files stay in the installer's work folder (they are made from the
+ * player's own disc and are never shipped). */
+static volatile LONG harvest_written;
+LONG nv2a_shader_harvest_count(void){return InterlockedCompareExchange(&harvest_written,0,0);}
+/* RECOMP_SHADER_HARVEST_ONLY=1 with RECOMP_SHADER_HARVEST set (the installer's hidden harvest launches only): the game asks
+ * for its shaders as always and every source is written, but none is compiled here: each stays pending for the rest of the
+ * run, the draws that need one are skipped (nv2a_gpu_d3d11.c program_draw, pixel programs fall back to the generic one),
+ * and the installer compiles the sources on all cores while the walk goes on. Nothing is drawn right, nobody sees it. */
+int nv2a_shader_harvest_only(void)
+{
+    static int only=-1;
+    if(only<0) {
+        const char *h=getenv("RECOMP_SHADER_HARVEST"),*o=getenv("RECOMP_SHADER_HARVEST_ONLY");
+        only=h && *h && o && *o && strcmp(o,"0")?1:0;
+        if(only)fprintf(stderr,"[GPU-SHADER] harvest only: shaders are written, not compiled\n");
+    }
+    return only;
+}
+static void harvest_source(const WCHAR *path,const char *source,size_t length,const char *entry,const char *profile)
+{
+    static int state;static WCHAR dir[MAX_PATH];
+    if(state<0)return;
+    if(!state) {
+        const char *v=getenv("RECOMP_SHADER_HARVEST");
+        int m=v && *v?MultiByteToWideChar(CP_UTF8,0,v,-1,dir,MAX_PATH-80):0;
+        if(m<=1 || (!CreateDirectoryW(dir,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS)){state=-1;return;}
+        state=1;
+    }
+    const WCHAR *base=wcsrchr(path,L'\\');base=base?base+1:path;
+    WCHAR name[MAX_PATH],temporary[MAX_PATH];
+    _snwprintf_s(name,MAX_PATH,_TRUNCATE,L"%s\\%s.src",dir,base);
+    if(GetFileAttributesW(name)!=INVALID_FILE_ATTRIBUTES)return;
+    _snwprintf_s(temporary,MAX_PATH,_TRUNCATE,L"%s.%lu.%lu.tmp",name,GetCurrentProcessId(),GetCurrentThreadId());
+    FILE *f=_wfopen(temporary,L"wb");
+    if(!f)return;
+    int ok=fprintf(f,"NV2ASRC1 %s %s\n",entry,profile)>0 && fwrite(source,1,length,f)==length;
+    ok=fclose(f)==0 && ok;
+    if(!ok || !MoveFileExW(temporary,name,MOVEFILE_REPLACE_EXISTING))DeleteFileW(temporary);
+    else InterlockedIncrement(&harvest_written);
+}
 static HRESULT cached_shader(const char *source,size_t length,const char *entry,
                               const char *profile,ID3DBlob **code)
 {
@@ -228,15 +287,77 @@ static HRESULT cached_shader(const char *source,size_t length,const char *entry,
      * source text and cannot safely reuse that ambiguous cache. */
     if(!shader_path(source,length,entry,profile,path))return S_FALSE;
     note_used(path);
+    harvest_source(path,source,length,entry,profile);
     if(seed_blob(source,length,entry,profile,path,code) || read_blob(path,profile,code))return S_OK;
     return S_FALSE;
+}
+/* Wine/Proton only: HLSL the builtin compiler (vkd3d-shader) cannot take yet, rewritten to the same meaning before
+ * D3DCompile. Proton 11's vkd3d stops on isinf() ("not yet implemented feature: SM4 isinf expression"); the generated
+ * vertex programs use it once, on the fog distance. The cache key stays the original source. On Windows this returns
+ * NULL and nothing changes. */
+static int shader_under_wine(void)
+{
+    static int wine=-1;
+    if(wine<0) {
+        HMODULE nt=GetModuleHandleW(L"ntdll.dll");
+        wine=nt && GetProcAddress(nt,"wine_get_version")?1:0;
+    }
+    return wine;
+}
+static char *wine_hlsl_fixup(const char *source,size_t length,size_t *out_length)
+{
+    static const char from[]="isinf(distance)",to[]="((asuint(distance)&0x7FFFFFFFu)==0x7F800000u)";
+    if(!shader_under_wine() || length<sizeof(from))return NULL;
+    size_t hits=0;
+    for(size_t i=0;i+sizeof(from)-1<=length;i++)if(!memcmp(source+i,from,sizeof(from)-1)){hits++;i+=sizeof(from)-2;}
+    if(!hits)return NULL;
+    char *out=malloc(length+hits*(sizeof(to)-sizeof(from))+1);
+    if(!out)return NULL;
+    size_t o=0;
+    for(size_t i=0;i<length;) {
+        if(i+sizeof(from)-1<=length && !memcmp(source+i,from,sizeof(from)-1)){memcpy(out+o,to,sizeof(to)-1);o+=sizeof(to)-1;i+=sizeof(from)-1;}
+        else out[o++]=source[i++];
+    }
+    out[o]=0;*out_length=o;
+    return out;
+}
+/* 1.2.2 shader tier: the quick build of a vertex program, never written to the disk cache (only the optimised build
+ * is: the cache and seed keys and files stay as they were). The Wine rewrite applies as for the full build. */
+static HRESULT compile_quick(const char *source,size_t length,const char *entry,const char *profile,ID3DBlob **code)
+{
+    size_t wine_length=0;
+    char *wine_source=wine_hlsl_fixup(source,length,&wine_length);
+    ID3DBlob *errors=NULL;
+    HRESULT hr=D3DCompile(wine_source?wine_source:source,wine_source?wine_length:length,"nv2a_guest.hlsl",NULL,NULL,
+                          entry,profile,D3DCOMPILE_SKIP_OPTIMIZATION,0,code,&errors);
+    if(errors)ID3D10Blob_Release(errors);
+    free(wine_source);
+    if(SUCCEEDED(hr) && !*code)hr=E_FAIL;
+    if(FAILED(hr) && *code){ID3D10Blob_Release(*code);*code=NULL;}
+    return hr;
 }
 HRESULT nv2a_shader_compile_blocking(const char *source,size_t length,const char *entry,
                                      const char *profile,ID3DBlob **code,ID3DBlob **errors)
 {
     if(cached_shader(source,length,entry,profile,code)==S_OK)return S_OK;
-    HRESULT hr=D3DCompile(source,length,"nv2a_guest.hlsl",NULL,NULL,entry,profile,
+    size_t wine_length=0;
+    char *wine_source=wine_hlsl_fixup(source,length,&wine_length);     /* NULL on Windows: the source as it is */
+    const char *compiled=wine_source?wine_source:source;               /* the cache key stays the original source */
+    size_t compiled_length=wine_source?wine_length:length;
+    HRESULT hr=D3DCompile(compiled,compiled_length,"nv2a_guest.hlsl",NULL,NULL,entry,profile,
                          D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code,errors);
+    if(FAILED(hr)) {
+        /* RECOMP_SHADER_FAIL_DUMP=<folder>: the source of a shader that did not compile, for trying it against another
+         * compiler (Wine/Proton's vkd3d-shader). Off unless set; the first 64 failures of a run only. */
+        static LONG dumped;
+        const char *dir=getenv("RECOMP_SHADER_FAIL_DUMP");
+        if(dir && *dir && InterlockedIncrement(&dumped)<=64) {
+            char name[MAX_PATH];FILE *f;
+            _snprintf_s(name,sizeof name,_TRUNCATE,"%s\\fail-%ld-%s-%s.hlsl",dir,dumped,profile,entry);
+            if(!fopen_s(&f,name,"wb") && f){fwrite(compiled,1,compiled_length,f);fclose(f);}
+            fprintf(stderr,"[GPU-SHADER] compile failed (%08lX), source written to %s\n",(unsigned long)hr,name);
+        }
+    }
     WCHAR path[MAX_PATH];
     if(SUCCEEDED(hr) && shader_path(source,length,entry,profile,path)) {
         WCHAR temporary[MAX_PATH];
@@ -247,6 +368,7 @@ HRESULT nv2a_shader_compile_blocking(const char *source,size_t length,const char
         if(FAILED(w) || !MoveFileExW(temporary,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
             DeleteFileW(temporary);
     }
+    free(wine_source);
     return hr;
 }
 static DWORD WINAPI shader_worker(LPVOID parameter)
@@ -257,18 +379,63 @@ static DWORD WINAPI shader_worker(LPVOID parameter)
     for(;;) {
         WaitForSingleObject(compiler.wake,INFINITE);
         for(;;) {
+            /* First builds first. An optimised build (1.2.2 shader tier) is taken only when no first build waits, and
+             * by at most workers-1 threads at once, so one thread is always free for the next first build. */
+            int upgrade=0;
             AcquireSRWLockExclusive(&compiler.lock);
             Nv2aShaderJob *job=compiler.first;
             if(job){compiler.first=job->queue_next;if(!compiler.first)compiler.last=NULL;}
+            else if(compiler.upgrade_first && (compiler.workers<2 || (unsigned)compiler.upgrading<compiler.workers-1)) {
+                job=compiler.upgrade_first;compiler.upgrade_first=job->queue_next;
+                if(!compiler.upgrade_first)compiler.upgrade_last=NULL;
+                upgrade=1;compiler.upgrading++;
+            }
             ReleaseSRWLockExclusive(&compiler.lock);
             if(!job)break;
             ULONGLONG start=GetTickCount64();
-            job->result=nv2a_shader_compile_blocking(job->source,job->length,job->entry,
-                                                    job->profile,&job->code,&job->errors);
-            free(job->source);job->source=NULL;
-            fprintf(stderr,"[GPU-SHADER] background %s %016llX finished in %llums (%08X)\n",
+            if(upgrade) {
+                SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_LOWEST);
+                ID3DBlob *code=NULL,*errors=NULL;
+                HRESULT hr=nv2a_shader_compile_blocking(job->source,job->length,job->entry,job->profile,&code,&errors);
+                if(errors)ID3D10Blob_Release(errors);
+                if(SUCCEEDED(hr) && code){job->full=code;job_make_object(job,code,&job->full_object,&job->full_layout,&job->full_device);}
+                else if(code)ID3D10Blob_Release(code);
+                free(job->source);job->source=NULL;
+                fprintf(stderr,"[GPU-SHADER] full %s %016llX finished in %llums (%08X)\n",job->profile,
+                    (unsigned long long)job->key,(unsigned long long)(GetTickCount64()-start),(unsigned)hr);
+                InterlockedExchange(&job->upgraded,job->full?1:2);
+                SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+                AcquireSRWLockExclusive(&compiler.lock);compiler.upgrading--;
+                int more=compiler.first || compiler.upgrade_first;ReleaseSRWLockExclusive(&compiler.lock);
+                if(more)SetEvent(compiler.wake);   /* another worker may have skipped an upgrade while this one ran */
+                continue;
+            }
+            /* 1.2.2 shader tier: a vertex program not in the seed or cache is built quickly first (skip optimisation,
+             * ~1.2x faster; its draws leave the CPU path sooner) and the optimised build follows. A failed quick build
+             * = today's path for this job. Pixel programs build optimised at once (a quick pixel build is slower). */
+            job->tiered=0;
+            if(compiler.tier && job->kind!=1 && job->profile[0]=='v' &&
+               cached_shader(job->source,job->length,job->entry,job->profile,&job->code)!=S_OK) {
+                if(SUCCEEDED(compile_quick(job->source,job->length,job->entry,job->profile,&job->code))) {
+                    job->tiered=1;job->result=S_OK;
+                }
+            }
+            if(!job->tiered && !job->code)
+                job->result=nv2a_shader_compile_blocking(job->source,job->length,job->entry,
+                                                        job->profile,&job->code,&job->errors);
+            else if(!job->tiered)job->result=S_OK;   /* found in the cache or seed meanwhile */
+            fprintf(stderr,"[GPU-SHADER] background %s %016llX finished in %llums (%08X)%s\n",
                 job->profile,(unsigned long long)job->key,
-                (unsigned long long)(GetTickCount64()-start),(unsigned)job->result);
+                (unsigned long long)(GetTickCount64()-start),(unsigned)job->result,job->tiered?" quick":"");
+            if(job->tiered) {
+                AcquireSRWLockExclusive(&compiler.lock);
+                job->queue_next=NULL;
+                if(compiler.upgrade_last)compiler.upgrade_last->queue_next=job;else compiler.upgrade_first=job;
+                compiler.upgrade_last=job;
+                ReleaseSRWLockExclusive(&compiler.lock);
+            } else {free(job->source);job->source=NULL;}
+            if(SUCCEEDED(job->result) && job->code && !nv2a_shader_harvest_only())
+                job_make_object(job,job->code,&job->object,&job->layout,&job->object_device);
             InterlockedExchange(&job->done,1);
         }
     }
@@ -282,12 +449,30 @@ static int initialize_compiler(void)
     compiler.wake=CreateEventW(NULL,FALSE,FALSE,NULL);
     if(!compiler.wake)return 0;
     /* 2026-11-18: a first launch compiles a level's vertex programs while its first frames wait
-     * (nv2a_texture_pack_hold); a quarter of the logical processors, 2 to 4 compilers. */
+     * (nv2a_texture_pack_hold); a quarter of the logical processors, 2 to 4 compilers.
+     * 1.2.3 (shader tier): first-use builds in play come in bursts (a player's 7600X: 547 builds, median 110 ms, on 3
+     * compilers for 12 threads; 100 ms frames while they ran), and while a shader is pending its draws go through the
+     * slow CPU path. With 12 or more logical CPUs (counted under the process affinity mask) half of them compile, at most
+     * 8; below 12 nothing changes (2). The workers stay below normal priority. RECOMP_SHADER_SCALE=0: the old count;
+     * RECOMP_SHADER_WORKERS=<1..16> (test): exactly that many. */
     DWORD processors=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     unsigned workers=processors>=16?4:processors>=12?3:2;
+    const char *scale=getenv("RECOMP_SHADER_SCALE"),*forced=getenv("RECOMP_SHADER_WORKERS");
+    if(!scale || !*scale || atoi(scale)!=0) {
+        unsigned logical=pc_cpu_logical();
+        if(logical<12)workers=2;
+        else workers=logical/2>8?8:logical/2;
+    }
+    if(forced && *forced && atoi(forced)>=1)workers=atoi(forced)>16?16:(unsigned)atoi(forced);
+    /* 1.2.2 shader tier: quick vertex builds first, optimised builds after (shader_worker). RECOMP_SHADER_TIER=0: off. */
+    const char *tier=getenv("RECOMP_SHADER_TIER");
+    compiler.tier=!(tier && *tier && atoi(tier)==0) && !nv2a_shader_harvest_only();
+    fprintf(stderr,"[GPU-SHADER] %u shader build threads (%u logical CPUs usable, %lu on the system)%s; quick first builds %s\n",workers,
+        pc_cpu_logical(),(unsigned long)processors,scale && *scale && atoi(scale)==0?" (RECOMP_SHADER_SCALE=0)":"",
+        compiler.tier?"on":"off");
     for(unsigned i=0;i<workers;i++) {
         HANDLE thread=CreateThread(NULL,0,shader_worker,NULL,0,NULL);
-        if(thread){CloseHandle(thread);compiler.enabled=1;}
+        if(thread){CloseHandle(thread);compiler.enabled=1;compiler.workers++;}
     }
     if(!compiler.enabled){CloseHandle(compiler.wake);compiler.wake=NULL;}
     return compiler.enabled;
@@ -305,16 +490,34 @@ Nv2aShaderJob *nv2a_shader_find(uint64_t key,unsigned kind)
 HRESULT nv2a_shader_poll(Nv2aShaderJob *job,ID3DBlob **code,ID3DBlob **errors)
 {
     if(!InterlockedCompareExchange(&job->done,0,0))return NV2A_SHADER_PENDING;
+    if(job->tiered && InterlockedCompareExchange(&job->upgraded,0,0)==1 && job->full)   /* the optimised build is ready */
+        {ID3D10Blob_AddRef(job->full);*code=job->full;return S_OK;}
     if(job->code){ID3D10Blob_AddRef(job->code);*code=job->code;}
     if(job->errors){ID3D10Blob_AddRef(job->errors);*errors=job->errors;}
     return job->result;
+}
+int nv2a_shader_provisional(const Nv2aShaderJob *job)
+{
+    return job && InterlockedCompareExchange((volatile LONG *)&job->done,0,0) && job->tiered &&
+           !InterlockedCompareExchange((volatile LONG *)&job->upgraded,0,0);
+}
+int nv2a_shader_upgrade(Nv2aShaderJob *job,ID3DBlob **code)
+{
+    LONG state=InterlockedCompareExchange(&job->upgraded,0,0);
+    if(!state)return 0;
+    if(state!=1 || !job->full)return -1;
+    ID3D10Blob_AddRef(job->full);*code=job->full;
+    return 1;
 }
 HRESULT nv2a_shader_compile(const char *source,size_t length,const char *entry,const char *profile,
                             uint64_t key,unsigned kind,ID3DBlob **code,ID3DBlob **errors)
 {
     if(!initialize_compiler())return nv2a_shader_compile_blocking(source,length,entry,profile,code,errors);
     Nv2aShaderJob *job=nv2a_shader_find(key,kind);
-    if(job)return nv2a_shader_poll(job,code,errors);
+    if(job) {
+        if(nv2a_shader_harvest_only())nv2a_shader_note_level(&job->disk);   /* parked jobs are never created: list them per level here */
+        return nv2a_shader_poll(job,code,errors);
+    }
     if(cached_shader(source,length,entry,profile,code)==S_OK)return S_OK;
     job=calloc(1,sizeof(*job));
     if(!job)return E_OUTOFMEMORY;
@@ -326,6 +529,7 @@ HRESULT nv2a_shader_compile(const char *source,size_t length,const char *entry,c
     nv2a_shader_key(source,length,entry,profile,&job->disk);
     unsigned bucket=(unsigned)(key^(kind*0x9E3779B9u))&(JOB_BUCKETS-1);
     job->bucket_next=compiler.buckets[bucket];compiler.buckets[bucket]=job;
+    if(nv2a_shader_harvest_only()){free(job->source);job->source=NULL;nv2a_shader_note_level(&job->disk);return NV2A_SHADER_PENDING;}   /* parked: never compiled; listed for this level */
     AcquireSRWLockExclusive(&compiler.lock);
     if(compiler.last)compiler.last->queue_next=job;else compiler.first=job;
     compiler.last=job;
@@ -446,6 +650,47 @@ static int key_blob(const Nv2aShaderKey *key,ID3DBlob **code)
     }
     return read_blob(path,profile,code);
 }
+/* 1.2.5: a compile worker's object for its blob, on the device the renderer uses (pre.device). */
+static void job_make_object(const Nv2aShaderJob *job,ID3DBlob *code,ID3D11DeviceChild **object,ID3D11InputLayout **layout,
+                            ID3D11Device **device)
+{
+    AcquireSRWLockExclusive(&pre.lock);
+    ID3D11Device *d=pre.device;if(d)ID3D11Device_AddRef(d);
+    ReleaseSRWLockExclusive(&pre.lock);
+    if(!d)return;
+    const void *bytes=ID3D10Blob_GetBufferPointer(code);SIZE_T size=ID3D10Blob_GetBufferSize(code);
+    ID3D11DeviceChild *o=NULL;ID3D11InputLayout *l=NULL;HRESULT hr;
+    if(job->kind==1)hr=ID3D11Device_CreatePixelShader(d,bytes,size,NULL,(ID3D11PixelShader **)&o);
+    else {
+        hr=ID3D11Device_CreateVertexShader(d,bytes,size,NULL,(ID3D11VertexShader **)&o);
+        if(SUCCEEDED(hr) && job->kind==2)hr=ID3D11Device_CreateInputLayout(d,attribute_elements(),16,bytes,size,&l);
+    }
+    if(SUCCEEDED(hr)){*object=o;*layout=l;*device=d;}   /* the address only identifies the device; o holds a reference */
+    else {if(o)o->lpVtbl->Release(o);if(l)ID3D11InputLayout_Release(l);}
+    ID3D11Device_Release(d);
+}
+static void drop_object(ID3D11DeviceChild **object,ID3D11InputLayout **layout,ID3D11Device **device)
+{
+    if(*object)(*object)->lpVtbl->Release(*object);
+    if(*layout)ID3D11InputLayout_Release(*layout);
+    *object=NULL;*layout=NULL;*device=NULL;
+}
+ID3D11DeviceChild *nv2a_shader_job_object(Nv2aShaderJob *job,ID3D11Device *device,ID3D11InputLayout **layout)
+{
+    if(layout)*layout=NULL;
+    if(!job || !InterlockedCompareExchange(&job->done,0,0))return NULL;
+    /* the object of the blob nv2a_shader_poll / nv2a_shader_upgrade hands out: the optimised build once it is ready */
+    int full=job->tiered && InterlockedCompareExchange(&job->upgraded,0,0)==1 && job->full;
+    ID3D11DeviceChild **o=full?&job->full_object:&job->object;
+    ID3D11InputLayout **l=full?&job->full_layout:&job->layout;
+    ID3D11Device **d=full?&job->full_device:&job->object_device;
+    if(full && job->object)drop_object(&job->object,&job->layout,&job->object_device);   /* the quick one is not wanted now */
+    if(!*o || *d!=device){drop_object(o,l,d);return NULL;}
+    ID3D11DeviceChild *out=*o;
+    if(layout)*layout=*l;else if(*l)ID3D11InputLayout_Release(*l);
+    *o=NULL;*l=NULL;*d=NULL;
+    return out;
+}
 static DWORD WINAPI preload_worker(LPVOID parameter)
 {
     (void)parameter;
@@ -456,7 +701,7 @@ static DWORD WINAPI preload_worker(LPVOID parameter)
         for(;;) {
             AcquireSRWLockExclusive(&pre.lock);
             if(pre.next>=pre.queue_count) {
-                if(pre.queue_count && (pre.created || pre.failed))
+                if(pre.queue_count)
                     fprintf(stderr,"[GPU-SHADER] level %08X: pre-created %u shaders in %llu ms (%u already loaded, %u unavailable)\n",
                         pre.level,pre.created,(unsigned long long)(GetTickCount64()-pre.started),pre.skipped,pre.failed);
                 pre.queue_count=pre.next=0;
@@ -549,8 +794,9 @@ void nv2a_shader_level_begin(uint32_t level)
     WCHAR path[MAX_PATH];
     _snwprintf_s(path,MAX_PATH,_TRUNCATE,L"%s\\levels",cache_directory);CreateDirectoryW(path,NULL);
     _snwprintf_s(path,MAX_PATH,_TRUNCATE,L"%s\\levels\\%08X.txt",cache_directory,level);
-    unsigned known=0;
+    unsigned known=0,extra=0;
     FILE *file=_wfopen(path,L"r");
+    int first_visit=!file;
     if(file) {
         unsigned long long hash;unsigned length,kind;char line[96];
         while(known<20000 && fgets(line,sizeof(line),file)) {
@@ -571,16 +817,27 @@ void nv2a_shader_level_begin(uint32_t level)
         }
     }
     pre.list=_wfopen(path,L"a");
-    /* Shaders made ahead for the previous level that this one does not use go. */
+    /* Shaders made ahead for the previous level that this one does not use go (a first visit keeps the seed's: it
+     * pre-creates them all again below). */
+    int enabled=preload_enabled();
     for(unsigned i=0;i<pre.ready.capacity;i++) {
         KeySlot *e=&pre.ready.slots[i];
-        if(e->object && !set_find(&pre.level_keys,&e->key,0))release_slot(e);
+        if(e->object && !set_find(&pre.level_keys,&e->key,0) &&
+           !(first_visit && enabled && seed_find(e->key.hash,e->key.length,e->key.kind)))release_slot(e);
     }
-    int enabled=preload_enabled();
-    if(enabled && known && pre.device) {
-        free(pre.queue);pre.queue=malloc(known*sizeof(Nv2aShaderKey));
+    /* 1.2.5 (issue #5): the shipped list of a level comes from a short install-time visit (Mission_01b: 125 of the ~300
+     * shaders the level draws), so a first visit read and created the rest on the render thread (fresh install, our PC:
+     * 64 seed reads in play). With no list of its own yet, the level now also pre-creates every seed shader, after its
+     * own list; the next level start releases the ones it did not use. */
+    unsigned seed_extra=first_visit && enabled && pre.device?seed_count:0;
+    if(enabled && (known || seed_extra) && pre.device) {
+        free(pre.queue);pre.queue=malloc((known+seed_extra)*sizeof(Nv2aShaderKey));
         for(unsigned i=0;pre.queue && i<pre.level_keys.capacity;i++)
             if(pre.level_keys.slots[i].key.length)pre.queue[pre.queue_count++]=pre.level_keys.slots[i].key;
+        for(uint32_t i=0;pre.queue && i<seed_extra;i++) {
+            Nv2aShaderKey key={seed_index[i].hash,seed_index[i].length,seed_index[i].kind?1u:0u};
+            if(key.length && !set_find(&pre.level_keys,&key,0)){pre.queue[pre.queue_count++]=key;extra++;}
+        }
         pre.skipped=pre.failed=0;pre.started=GetTickCount64();
         if(!pre.thread_started) {
             pre.wake=CreateEventW(NULL,FALSE,FALSE,NULL);
@@ -589,8 +846,10 @@ void nv2a_shader_level_begin(uint32_t level)
         }
         if(pre.thread_started)SetEvent(pre.wake);else pre.queue_count=0;
     }
-    fprintf(stderr,"[GPU-SHADER] level %08X: %u shaders recorded%s\n",level,known,
-        !enabled?" (pre-creating off)":known?", pre-creating":"");
+    fprintf(stderr,"[GPU-SHADER] level %08X: %u shaders recorded%s",level,known,
+        !enabled?" (pre-creating off)":known || extra?", pre-creating":"");
+    if(extra)fprintf(stderr,", and %u more from the seed (first visit)",extra);
+    fprintf(stderr,"\n");
     ReleaseSRWLockExclusive(&pre.lock);
 }
 void nv2a_shader_note_level(const Nv2aShaderKey *key)

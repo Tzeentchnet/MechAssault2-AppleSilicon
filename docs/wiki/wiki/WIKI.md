@@ -2,7 +2,7 @@
 
 One reference for the MA2 PC static recompilation: original machine code, generated C, and everything added since (hooks, PC port, renderer, audio, bots, scenarios, fixes). Machine-readable twin of this file: `wiki.json`.
 
-Facts: 3472 · documented addresses: 955 (955 with facts) · env vars: 144 · functions indexed: 26054
+Facts: 3486 · documented addresses: 962 (962 with facts) · env vars: 147 · functions indexed: 26054
 
 ## Topics
 
@@ -78,6 +78,8 @@ Facts: 3472 · documented addresses: 955 (955 with facts) · env vars: 144 · fu
 - [J4 follow-up: audio emulation held while the in-game editor is on screen](#t59_j4_apu_hold_1116) (1 facts)
 - [Reach overlay: per-unit movement facts ("Can it get here?")](#t60_reach_units_1116) (19 facts)
 - [Reach overlay: bot behaviour gaps (planner vs real limits)](#t61_reach_bot_gaps_1116) (17 facts)
+- [1.2.5 fixes: NeuroHack race, VTOL hits at high fps, launcher logs](#t62_rel125_1207) (7 facts)
+- [1.2.5 issue #5: even game step, no shader loads in play, wave-bank reads off the game thread](#t63_issue5_1207) (7 facts)
 
 <a id="t01a_bots_docs"></a>
 
@@ -7312,6 +7314,34 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 - **Bot gap G15 (Tooling, not bots): planner limit vs real limit** [code-confirmed] Planner (bots): `floor_model.py` puts tanks on the heavy grid with no slope cap (FM:110) Real ability: Planner: light grid + slp 55 Effect in play: Parity floor times for tanks are off *How:* Proposed fix (not implemented; bot code is read-only for this track): Use the light grid + slp <= 55 for tanks in FM Risk / check: Tooling only — maintainer analysis notes (not in the repository):0
 - **Bot gap G16 (Tank, pilot on foot): planner limit vs real limit** [verified-in-game] Planner (bots): Drop limit tank **6 m**, pilot **10 m** on trips (R13) Real ability: M3: Rommel and pilot drive/walk off 6, 10, 20 and 30 m edges and land Effect in play: Tank and pilot bots detour round ledges of 6-30 m the player simply drops off *How:* Proposed fix (not implemented; bot code is read-only for this track): Tank drop 20 m, pilot 20 m (below the 30 m tested; check fall damage first) Risk / check: Fall damage to pilots not measured; A/B — maintainer analysis notes (not in the repository):0
 
+<a id="t62_rel125_1207"></a>
+
+## 1.2.5 fixes: NeuroHack race, VTOL hits at high fps, launcher logs
+
+### Facts
+
+- **A NeuroHack cue lasts its whole response window even when answered at once** `0018ED25`, `0018F27B`, `0018EF60`, `0018EEBB` [verified-in-game] The per-frame QTE tick 0x18ED25 counts the window (+4) down by dt; a right answer only sets result flag 1 (0x18EF60, which adds +0xAC to the bar +0x18 and may step the stage +0xC). The next cue (0x18F27B, window = the stage's authored float at +0x4C + stage*0x24) comes only when the window runs out (0x18EEBB). So the round's pace is the window length, not the player's speed: about 0.76 s a cue as authored. *How:* RECOMP_TEST_HIJACK + _NOFILL + _OPPFREE + _PROMPT print [TEST-QTE] lines for both sides; D:/ma2/work/rel-125/tools/qte_race.py summarises rounds. — ma2_qte_response.h:6
+- **The AI side of a NeuroHack answers in its first frame and its bar also fills with time** `0018EE67`, `0018EDFA` [code-confirmed] For a QTE object with +0xC4 clear and +0xC5 set (the AI side; bots get +0xC4 = 0 from the cue-sound patch), 0x18EE67 rolls once per cue in its first frame: below 0.5 right (pressed = cue), below 0.9 flag 4 (no answer), else wrong. 0x18EDFA adds +0x2C x min(dt, 0.05) to its bar every frame after a start delay (about 1.25 a second in Deliverance tests). AI target +0xA8 is 10, the player's 12, +2 per right cue. Both are time based, not frame based. — ma2_qte_response.h:6
+- **1.2.2's keyboard/mouse QTE forgiveness made the AI win at the player's last cue (fixed 1.2.5)** `0018F27B`, `0018EF60` [verified-in-game] The x1.25 window for keyboard and mouse was applied to every QTE object, the AI's too, so every cue took 0.95 s instead of 0.76 s and the AI's time-based bar got 25% more time: the AI won about 80% of rounds, during the player's fifth or sixth cue (report QLCI35, 'fails on the last input'). 1.2.5 stretches only a local player's cue (+0xC4 set) and, on a right answer, takes the extra quarter off what is left (ma2_qte_answered at 0x18EF60), so the pace is the original and the extra time only helps a late answer. *How:* Before/after logs: D:/ma2/work/rel-125/runs/qte (cadence 0.95 -> 0.76 s). — ma2_qte_response.h:6
+- **Bot-flown VTOLs do not speed up when hit at 144 fps** `001922B8` [verified-in-game, open-question] CTF bot matches (map 0, 4v4) with RECOMP_TEST_VTOL_HITWATCH: the flight component's velocity (actor+0x8C, +0x50) after a hit peaked at 61.8 m/s at 30 fps (24 hits) and 62.5 m/s at 144 fps (32 hits); the mean speed over the 2 s after a hit was 32.6 and 34.3 m/s. One-frame position jumps of 200-1200 m/s seen in position deltas happen at both rates and are not flight. Report QLCI35's 'Osprey-style' craft were campaign AI flyers (Mission_06b/07), not checked. *How:* RECOMP_TEST_VTOL_HITWATCH=1 prints [TEST-VHIT] per hit (bot or human VTOLs only). — ma2_bots_core.c:6362
+- **A launcher's stderr redirect no longer replaces the game's own dated log (1.2.5)** [code-confirmed] RecompLauncher redirects stderr to mechassault2-pc-recomp.log in the Logs folder and rewrites it every launch, so on Windows a launcher run left no dated log (report 64G4GA). configure_logging now also writes the dated log on Windows when stderr is a file directly in %LOCALAPPDATA%\MechAssault2\Logs (stderr_in_own_logs compares final paths), unless RECOMP_SAVE_DIR is set (test harnesses) or RECOMP_WINE_LOG_FILE=0; the redirect gets one [LOG] line naming it. Any other Windows redirect (a pipe, or a file elsewhere) is still followed: the first version took every redirect and release.py's audio_ab check, which reads the game's stderr from a file, saw only the [LOG] line (tests/game/own_log_test.c). The [PACING] line also names where PresentPacing came from; the install folder's pc_settings.ini is read when the user's has no value. — main.c:148
+- **PresentPacing 3 and 4 in a real game: no clear gain over 0 at cap = refresh (144 Hz)** [verified-in-game] First in-game runs of modes 3 and 4 (earlier only replayed): TD 2v2 bot match, cap 144 on a 144 Hz screen, VSync off, RECOMP_PACE_TRACE + pace.py. Quiet machine, 40 s windows: mode 0 present-interval |dev|>0.5 ms 22.8%, steady-frame judder >0.5 ms 19.4%, simulated repeated refreshes 4.0/s; mode 3 7.0%, 10.8%, 5.6/s; mode 4 78%, 29%, 22.3/s (that run's game thread did ~2x the CPU work per frame, so it is confounded). Runs taken while the machine was busy had 20-35 presents over 2x the period per 20 s in every mode, and game frames that waited rather than worked; quiet runs had 1-3. Run-to-run spread is larger than the mode difference, so no default changed in 1.2.5 (B2 stays on hold). *How:* Compare modes only on a quiet machine, several runs each; RECOMP_TEST_FRAMECPU=15 tells a frame's work (game-thread CPU) from waiting. Logs: D:/ma2/work/rel-125/runs/pace. — nv2a_gpu_d3d11.c:2964
+- **[Display] FieldOfView (1.2.5): horizontal degrees for a 50 degree camera, gameplay cameras only** `00044CD3`, `001C494E` [verified-in-game] Every perspective view's lens passes ma2_cine_fov (hooked before the projection call at 0x44CD3). FieldOfView (60..130, 0 = original) multiplies the tangent of every gameplay lens by one factor so a 50 degree (4:3) lens shows FieldOfView degrees across the current screen; narrower lenses keep their ratio. Cinema shots (display-aspect caller 0x1C494E in the last 0.5 s), cinematic-only missions and views under a fifth of the screen keep the authored lens. Measured at 4:3: the default third-person camera is about 54 degrees across; FieldOfView=100 shrinks the pilot 2.36x (tan 50 / tan 27). *How:* RECOMP_FOV=<deg> overrides the ini; the log says [PC-FOV] once. — ma2_cinematic.c:280
+
+<a id="t63_issue5_1207"></a>
+
+## 1.2.5 issue #5: even game step, no shader loads in play, wave-bank reads off the game thread
+
+### Facts
+
+- **The frame limiter's early wake learns how late the waitable timer fires** [verified-in-game] With PresentPacing 0 the game samples its clock about 0.05 ms after the limiter releases the present, so the game step is the release-to-release interval. The waitable timer fired more than 0.25 ms past its due time on about 20% of waits (p90 0.33 ms) on a 24-thread desktop, past the old fixed 0.25 ms margin, so the step jumped although frames were almost never late (work median 2 ms). nv2a_frame_pacer_learn raises the margin to the lateness seen plus 0.1 ms (0.25..1.5 ms) at once and lets it ease back by 1/32 per wait. Mission_01b, cap 144, mode 0: game_jumps 9.5% -> 2.6%, late_jumps 8.5% -> 5.1%; with 12 busy processes game_jumps 16.5% -> 9.2% and frames over 100 ms 10 -> 0. *How:* RECOMP_PACE_TRACE=<csv> logs F/P/Q/W/S events; the W-to-W interval is the game step. D:/ma2/work/rel-125/tools/pacing_matrix.py runs the cap/mode/load matrix. tests/game/frame_pacer_test.c covers the margin. — nv2a_gpu_pacing.h:29
+- **The shader compile worker makes the D3D11 objects; a level's first visit pre-creates the seed** [verified-in-game] On a fresh install the shipped shader-levels.txt holds only the shaders a short install-time harvest saw (125 of about 300 for Mission_01b), so the rest were read from the cache or compiled and then created on the render thread in play (42/3/11/1 loads per 20 s plus 17 compiles). Now job_make_object creates the shader (and, for vertex programs, the input layout) on the worker with the pre-creation device, nv2a_shader_job_object hands it to the render thread once (the full upgrade object when it exists; a device change drops it), and level_begin on a level with no levels/<lv>.txt also queues every seed shader not in the level list and keeps those objects. After: 0 loads on the render thread in every in-mission window. *How:* [SHADER-PLAY] every 20 s: first uses per source (pre-created / made in the background / created here / read and created here / draws waiting) and render-thread load time; 'created here' or 'read and created here' in play means a miss. — nv2a_shader_cache.c:654
+- **[FILE] slow read names any guest file read that takes 50 ms or more; test faults slow or fail reads** [verified-in-game] xbox_NtReadFile (Windows) times each read: '[FILE] slow read: <ms> ms for <bytes> bytes at <offset> in <path> (thread <tid>)', first 20 per run, threshold RECOMP_SLOW_IO (default 50 ms, 0 = off). It tied a 461.7 ms in-play hitch to a 458 ms cold read of Audio/Music.DVDxwb on the game thread. Test only: RECOMP_TEST_SLOW_READ=<name part>:<ms>:<every N> sleeps before every Nth read of a matching path, RECOMP_TEST_READ_FAIL=<name part>:<every N> fails every Nth read (STATUS_UNSUCCESSFUL); both log [TEST-READ]. *How:* Match [FILE] slow read times against [HITCH] abs= lines; the thread id says whether the game thread waited. — kernel_file.c:1145
+- **XwbRead: streaming wave-bank reads run on a reader thread (FIFO), NtClose waits for a handle's reads** `002BD0D4`, `000BE620`, `003E574A` [verified-in-game] XACT stream reads of a wave bank (the XwbDefer case: async handle, no event or APC, offset > 0) were synchronous on the game thread (sub_003E574A -> sub_000BE620 -> sub_002BD0D4 -> NtReadFile), so a cold read of Music.DVDxwb stalled the frame for its full length (191 and 461 ms seen). bridge_NtReadFile now returns STATUS_PENDING and queues the read (64-entry ring); xwb_read_thread reads in FIFO order on a duplicated handle (closed after each read) and completes the status block when the read lands or at the XwbDefer due time, whichever is later, so one-packet streams still see a pending read. bridge_NtClose calls xwb_read_drain, which waits (at most 5 s) until no read of that handle is queued or running. RECOMP_XWB_ASYNC_READ=0 restores the inline read; RECOMP_IO_TRACE also keeps it inline. Gate 12-07: stream starts/ends equal the inline build, 0 underruns/dropped/resyncs; injected 600 ms reads: frames over 100 ms 19 -> 0 (music), 20 -> 0 (voice). When a music read is very late (600 ms injected, or a real 1426 ms read) the game itself releases the music voices (VT release L748, then envelope force-release L1223) and starts new music about 1.2 s later, where the inline read froze the game for the read. *How:* Log: '[XWB-READ] wave bank stream reads run off the game thread' once; '[XWB-READ] handle X closed after its pending read landed (N ms)' when a close had to wait. — kernel_bridge.c:4173
+- **RECOMP_HITCH_ALL=1 samples thread stacks for every long frame, not only after a match-start mark** [code-confirmed] RECOMP_HITCH=<ms> alone samples stalls only in the 40 s after a match-start mark. With RECOMP_HITCH_ALL=1 the sampler runs all game long and prints [HITCH] lines (abs=<ms since start> dt=<frame ms>) and [HITCH-S] stacks; resolve the stk: offsets against the exe's .map (preferred load address + offset). *How:* Diagnostic only; use with RECOMP_HITCH=25 for in-play spikes. — nv2a_pb_exec.c:141
+- **Display page row 11 'Field of view' (1.2.5): Original, 60..130 in 5s, live** [code-confirmed] PC_FIELD_OF_VIEW (pc_frontend.h) holds [Display] FieldOfView (main.c maps it to RECOMP_FOV, 0..130; 1..59 read as 60). The Display page has 14 rows from y=88, 21 apart (pc_assets.py adds actions 9112 and 9113; row 11 is Field of view, 12 Apply, 13 Restore defaults, which sets it to 0). Left/Right step Original, 60, 65 .. 130 without wrapping. fov_gameplay reads the setting on every view, so a change applies at once; Apply writes the ini key. Cutscenes (pc_display_cinematic_active), picture-in-picture views and the front end's 3DLobby (the hub and menu backdrop; ma2_scn_front_end_level, set in ma2_scn_level_load from the world name) keep their own lens. Japanese label is 視界の広さ (視野角 needs glyphs the game font lacks). *How:* [PC-FOV] logs each change. gen_pc_strings.py --fonts <fontcov.json> checks new labels against the game fonts. — pc_native_settings.cpp:1477
+- **Campaign AI flyers keep their cruise speed when hit, at 30 and 144 fps** [verified-in-game] ma2_bot_player_tick runs for the campaign player too, so flyer_hitwatch_campaign walks the scene tree (VA_GAME+0xA4 -> +4, siblings +8, children +0xC) once per step for MAFlyer actors. Mission_06b: 3 VTOL-bit flyers (1000 hp, nation 0) and 13 small flyers (50 hp, nation 5); Mission_07: two 13000-hp flyers and 50-hp flyers. With RECOMP_TEST_FLYER_BAIT=1 (SetNation vt+0xAC to the player's nation) the enemy shoots them: Mission_07 peak speed after a hit 51.3 m/s at 30 fps and 51.2 at 144 (flight component 51.0 both), i.e. the ~50 m/s cruise; no frame-rate difference. The 06b VTOLs were never hit. *How:* D:/ma2/work/rel-125/tools/fhit.py runs Mission_06b/07 and summarises [TEST-FHIT] lines. — ma2_bots_core.c:5597
+
 ## Address index (addresses with facts)
 
 | Address | Function | Owner | Facts |
@@ -7371,6 +7401,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 | `00041E70` | 00041E70 recomp_0007.c |  | material_water parameters: offsets, ranges and retail values |
 | `00044AE0` | 00044AE0 recomp_0007.c | anon_0045DDD0#8 | Cinema shots letterbox through the camera viewport, only when the display aspect query says narrow |
 | `00044BE0` | 00044BE0 recomp_0007.c |  | Draw distance hooks: camera far plane, fog, lightmap and a constant; Far objects: frustum + far plane + model LOD, all automatic; no per-object cull data; Cinema shots letterbox through the camera viewport, only when the display aspect query says narrow; Cinematic Fill view re-renders the authored band at full output resolution |
+| `00044CD3` | 00044BE0 recomp_0007.c |  | [Display] FieldOfView (1.2.5): horizontal degrees for a 50 degree camera, gameplay cameras only |
 | `000464C0` | 000464C0 recomp_0007.c |  | Terrain normal provider chain: 17687C to F70FC to 2AAB80 (null terrain gives zero) |
 | `0004B930` | 0004B930 recomp_0007.c |  | material_water parameters: offsets, ranges and retail values |
 | `0004C080` | 0004C080 recomp_0007.c | ~detail#6 | material_detail is fixed-function: modulate / alphablend / colorblend set by texture stages with TFACTOR = level; no framebuffer blend |
@@ -7458,6 +7489,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 | `000B97C0` | 000B97C0 recomp_0019.c |  | Checkpoint save path: 167B25 signs the 284-byte profile, then the WDF graph write runs |
 | `000BBAF0` | 000BBAF0 recomp_0019.c |  | Save progress callback 0015CED6 runs at 100 ms |
 | `000BCAD0` | 000BCAD0 recomp_0019.c |  | XACT list-walk spin froze the game after a truck explosion; Save progress callback 0015CED6 runs at 100 ms; Audio pump in the save callback is not the cost (refuted) |
+| `000BE620` | 000BE620 recomp_0019.c |  | XwbRead: streaming wave-bank reads run on a reader thread (FIFO), NtClose waits for a handle's reads |
 | `000BFED0` | 000BFED0 recomp_0020.c |  | BFED0 nearest-point guard; Audio listener rebuild capped for bot cameras |
 | `000C0FD0` | 000C0FD0 recomp_0020.c |  | QTE caption text uses the 1FF94C text path through font wrapper C1640; style +34 is alpha; Prompt text rewrite: ma2_pc_prompt_text; QTE HUD drawing hook at 1FE68D |
 | `000C1640` | 000C1640 recomp_0020.c |  | QTE caption text uses the 1FF94C text path through font wrapper C1640; style +34 is alpha; Prompt font width compensation for the HUD; QTE HUD drawing hook at 1FE68D |
@@ -7856,16 +7888,19 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 | `0018EBFA` | 0018EBFA recomp_0041.c |  | NeuroHack QTE object layout |
 | `0018EC9D` | 0018EC9D recomp_0041.c |  | The 67-byte query at 0x18EC9D checks the requested mask against a required byte at session + (phase+2)*36 (pha |
 | `0018ED18` | 0018ED18 recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf |
-| `0018ED25` | 0018ED25 recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf |
-| `0018EEBB` | 0018EEBB recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf |
+| `0018ED25` | 0018ED25 recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf; A NeuroHack cue lasts its whole response window even when answered at once |
+| `0018EDFA` | 0018EDFA recomp_0041.c |  | The AI side of a NeuroHack answers in its first frame and its bar also fills with time |
+| `0018EE67` | 0018EE67 recomp_0041.c |  | The AI side of a NeuroHack answers in its first frame and its bar also fills with time |
+| `0018EEBB` | 0018EEBB recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf; A NeuroHack cue lasts its whole response window even when answered at once |
+| `0018EF60` | 0018EF60 recomp_0041.c |  | A NeuroHack cue lasts its whole response window even when answered at once; 1.2.2's keyboard/mouse QTE forgiveness made the AI win at the player's last cue (fixed 1.2.5) |
 | `0018F039` | 0018F039 recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf |
-| `0018F27B` | 0018F27B recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf; Keyboard and mouse QTE cues get 25 percent more response time; controllers keep the original; KBM QTE gets 1.25x response time |
+| `0018F27B` | 0018F27B recomp_0041.c |  | QTE cue timing: cue select at 18F27B, countdown at 18ED25, budgets from common.mgf; Keyboard and mouse QTE cues get 25 percent more response time; controllers keep the original; KBM QTE gets 1.25x response time; A NeuroHack cue lasts its whole response window even when answered at once |
 | `0018F4FE` | 0018F4FE recomp_0041.c | MATank(+sub)#14 | MoveTo call and arrival |
 | `0018F874` | 0018F874 recomp_0041.c |  | Tank aim through sub_18F874; Native aim routines for 'Mech torso and tank turret |
 | `00191175` | 00191175 recomp_0041.c | MAFlyer(+sub)#14 | MoveTo call and arrival |
 | `00191785` | 00191785 recomp_0041.c |  | VTOL altitude is set through ai+0x20C |
 | `00191D4E` | 00191D4E recomp_0041.c |  | VTOL altitude is set through ai+0x20C |
-| `001922B8` | 001922B8 recomp_0041.c | anon_00479570#16 | VTOL stuck at about 0.4 m/s at 144 fps and above: horizontal drag sub_19236B snaps speed to 0 below 0.707 m/s before thrust adds a*dt (VtolSnapFix) |
+| `001922B8` | 001922B8 recomp_0041.c | anon_00479570#16 | VTOL stuck at about 0.4 m/s at 144 fps and above: horizontal drag sub_19236B snaps speed to 0 below 0.707 m/s before thrust adds a*dt (VtolSnapFix); Bot-flown VTOLs do not speed up when hit at 144 fps |
 | `0019236B` | 0019236B recomp_0041.c |  | VTOL stuck at about 0.4 m/s at 144 fps and above: horizontal drag sub_19236B snaps speed to 0 below 0.707 m/s before thrust adds a*dt (VtolSnapFix) |
 | `00192724` | 00192724 recomp_0041.c |  | VTOL stuck at about 0.4 m/s at 144 fps and above: horizontal drag sub_19236B snaps speed to 0 below 0.707 m/s before thrust adds a*dt (VtolSnapFix) |
 | `00195AFE` | 00195AFE recomp_0041.c |  | Pad-era rebasing and default layout |
@@ -7888,8 +7923,8 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 | `001B42E5` | 001B42E5 recomp_0046.c | MAMech(+sub)#6 | Campaign attack state shuffles 'Mechs; Native aim routines for 'Mech torso and tank turret; MADefend guards (caps chase radius); it does not walk the unit to its marker |
 | `001B44D9` | 001B42E5 recomp_0046.c | MAMech(+sub)#6 | Native aim routines for 'Mech torso and tank turret |
 | `001B8D08` | 001B8D08 recomp_0046.c | MATank(+sub)#5, anon_0047E5CC#5 | MADefend guards (caps chase radius); it does not walk the unit to its marker |
-| `001C4929` | 001C4929 recomp_0047.c | anon_0047E938#9 | Cinema shots letterbox through the camera viewport, only when the display aspect query says narrow; Cinematic Fill view re-renders the authored band at full output resolution |
-| `001C494E` | 001C4929 recomp_0047.c | anon_0047E938#9 | Cinema shots letterbox through the camera viewport, only when the display aspect query says narrow; Cinematic Fill view re-renders the authored band at full output resolution |
+| `001C4929` | 001C4929 recomp_0047.c | anon_0047E938#9 | Cinema shots letterbox through the camera viewport, only when the display aspect query says narrow; Cinematic Fill view re-renders the authored band at full output resolution; [Display] FieldOfView (1.2.5): horizontal degrees for a 50 degree camera, gameplay cameras only |
+| `001C494E` | 001C4929 recomp_0047.c | anon_0047E938#9 | Cinema shots letterbox through the camera viewport, only when the display aspect query says narrow; Cinematic Fill view re-renders the authored band at full output resolution; [Display] FieldOfView (1.2.5): horizontal degrees for a 50 degree camera, gameplay cameras only |
 | `001C9369` | 001C9369 recomp_0048.c | anon_0047F318#0 | Camera path timing fields |
 | `001CAA80` | 001CAA80 recomp_0048.c |  | Barrel widget ABI; New Game menu hook and barrel rows |
 | `001CAD40` | 001CAD40 recomp_0048.c |  | Autostart UI steps: multiplayer and custom scenario menu actions |
@@ -8060,6 +8095,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 | `002B8F54` | 002B8F54 recomp_0071.c |  | Guest threads run truly in parallel (RECOMP_GUEST_LOCK is off) |
 | `002BA13D` | 002BA13D recomp_0071.c |  | Not It/NRC crash = delete(NULL) from the XACT update engine+0x5C list walk (no NULL guard), right after the +0x64 guard relink; same corrupt-XACT-list family |
 | `002BBC21` | 002BBC21 recomp_0071.c |  | Not It/NRC crash = delete(NULL) from the XACT update engine+0x5C list walk (no NULL guard), right after the +0x64 guard relink; same corrupt-XACT-list family |
+| `002BD0D4` | 002BD0D4 recomp_0071.c |  | XwbRead: streaming wave-bank reads run on a reader thread (FIFO), NtClose waits for a handle's reads |
 | `002BD76E` | 002BD76E recomp_0071.c |  | sub_002BD76E: cache transfer runs before the profile call |
 | `002BEA9B` | 002BEA9B recomp_0072.c |  | Checkpoint save path: 167B25 signs the 284-byte profile, then the WDF graph write runs |
 | `002CD920` | 002CD920 recomp_0073.c |  | Unavailable menu items are shown disabled, not removed |
@@ -8118,6 +8154,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 | `003E2BE1` | 003E2BE1 recomp_0097.c |  | Missing voice lines: a streamed wave that fits in one XACT packet never played; XwbDefer completes wave-bank reads 4 ms later |
 | `003E2FF5` | 003E2FF5 recomp_0097.c |  | Not It/NRC crash = delete(NULL) from the XACT update engine+0x5C list walk (no NULL guard), right after the +0x64 guard relink; same corrupt-XACT-list family |
 | `003E4A20` | 003E4A20 recomp_0098.c |  | Second XACT spin: game thread walks a bank cue list under the XACT lock; ma2_xact_list_repair caps the walk at 4096 steps and relinks; Explosion freeze: XACT list walk spins in the per-frame update; Optional list-repair patch sp2 (not applied) |
+| `003E574A` | 003E574A recomp_0098.c |  | XwbRead: streaming wave-bank reads run on a reader thread (FIFO), NtClose waits for a handle's reads |
 | `003E708C` | 003E708C recomp_0098.c |  | XACT timer heap guard; XACT timer heap crash guard: drop non-guest entries |
 | `003E716F` | 003E716F recomp_0098.c |  | XACT timer heap guard; XACT timer heap crash guard: drop non-guest entries; XACT heap guard moved under the lock in the remove path (sp1, applied) |
 | `003E71F5` | 003E71F5 recomp_0098.c |  | XACT timer heap guard; XACT heap guard moved under the lock in the remove path (sp1, applied) |
@@ -8381,6 +8418,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 - `RECOMP_PB_EXEC` — main.c turns on the renderer chain by default
 - `RECOMP_PEEK` — Pushbuffer inspection switches: peek, NaN and quad finders, texture state; RECOMP_PEEK and RECOMP_WATCH inspect globals and writers
 - `RECOMP_PERF` — APU timing line [APU-TIME] and RECOMP_PERF; RECOMP_PERF turns on CPU phase timing and interval reports; RECOMP_PERF=1 enables PERF logging
+- `RECOMP_PRESENT_PACING` — PresentPacing 3 and 4 in a real game: no clear gain over 0 at cap = refresh (144 Hz)
 - `RECOMP_QTE_TRACE` — RECOMP_QTE_TRACE (separate from capture flags)
 - `RECOMP_RENDER_SCALE` — RECOMP_RENDER_SCALE: legacy render-scale variable
 - `RECOMP_RENDER_TRACE` — Render and target trace switches
@@ -8404,6 +8442,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 - `RECOMP_TEST_HUMAN_AUTOPILOT` — RECOMP_TEST_HUMAN_AUTOPILOT feeds the test pad through ma2_bot_test_human_pad
 - `RECOMP_TEST_HUMAN_FERRY` — Deliverance player ferry 'stall at the pickup' = the test hook's 8 m claw gate, plus a 45 s second-rider chase
 - `RECOMP_TEST_MISSION_INDEX` — Direct mission start on a cinema index plays the following cinemas too
+- `RECOMP_TEST_VTOL_HITWATCH` — Bot-flown VTOLs do not speed up when hit at 144 fps
 - `RECOMP_TEST_VTOL_HURT` — RECOMP_TEST_VTOL_HURT and RECOMP_BOT_PADTRACE hooks
 - `RECOMP_TEXTURE_PACK_ASYNC` — With async reads on (the default), the first time a matched texture is needed queue_read starts a and the orig
 - `RECOMP_TEXTURE_QUALITY, RECOMP_FMV_QUALITY, RECOMP_TEXTURE_PACK_DIR` — Texture and FMV env vars
@@ -8415,6 +8454,7 @@ The "Can it get here?" overlay shows **Player** (real ability) and **Bots** (the
 - `RECOMP_WATCH=<va> / RECOMP_UNIMPL_TRAP=1` — RECOMP_WATCH and RECOMP_UNIMPL_TRAP locate writers and untranslated code
 - `RECOMP_WATCHDOG_SECS` — Campaign coverage overrides run only in a bounded probe with a logs save folder and a watchdog; RECOMP_WATCHDOG_SECS dumps the guest stack and aborts; RECOMP_WATCHDOG_SECS dumps registers and the guest stack when progress stops
 - `RECOMP_WINDOW_WIDTH, RECOMP_WINDOW_HEIGHT, RECOMP_FULLSCREEN, RECOMP_DISPLAY_TRACE` — Window and display env vars
+- `RECOMP_WINE_LOG_FILE` — A launcher's stderr redirect no longer replaces the game's own dated log (1.2.5)
 - `REPLAY_*` — Replay environment variables
 - `XBOX_LOG_FILE / RECOMP_KERNEL_SUMMARY` — Log hygiene: the kernel log goes to the game log (XBOX_LOG_FILE is opt-), no 'ordinal 0' lines for empty thunk slots, [KERNEL] summary only with RECOMP_PERF / RECOMP_KERNEL_SUMMARY
 - `configure_pc defaults` — Launcher sets process defaults before the game starts

@@ -29,6 +29,17 @@ int xa2_submit_samples(const int16_t *samples, int frames)
     return 1;
 }
 
+void xa2_health_counters(unsigned *u, unsigned *b, unsigned *d, unsigned *s, unsigned *r)
+{
+    if (u) *u = 0;
+    if (b) *b = 0;
+    if (d) *d = 0;
+    if (s) *s = 0;
+    if (r) *r = 0;
+}
+void xa2_note_idle(void) {}
+void xa2_log_levels(void) {}
+
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 static MCPXAPUState apu;
 static void emit(int16_t left, int16_t right)

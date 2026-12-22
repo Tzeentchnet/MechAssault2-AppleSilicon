@@ -4,6 +4,258 @@ MechAssault 2 PC recompilation - changes
 You have version {{VERSION}} (build {{BUILD}}).
 
 
+1.2.7
+-----
+- Fixed the river on Bogged Down flashing bright with every lightning
+  strike. Lightning still lights up units as before.
+- A controller used together with a mouse, such as a Steam Controller
+  with its trackpad as the mouse, now works better. Turning the camera
+  with the mouse no longer switches the button prompts to the keyboard,
+  so the NeuroHack hijack and other prompts keep showing the controller
+  buttons you press. The mouse is also ready for aiming as soon as play
+  starts or you come back to the game window, without a click first.
+- Fixed the game build stopping with error C2059 on older versions of
+  Visual Studio 2022, such as 17.5.
+- On Linux, a second try of the install no longer fails the same way
+  after the Microsoft C runtime and Windows SDK step stopped partway.
+
+
+1.2.6
+-----
+- Fixed a slowdown that could build up during long bot matches, down
+  to a few frames per second. It started when a shot's position became
+  invalid. Bots no longer fire such shots, and any that still appear
+  are removed.
+
+
+1.2.5
+-----
+- Added a Field of view setting to the Video Settings page, from
+  Original up to 130 degrees across the screen. It applies at once and
+  is saved as FieldOfView under [Display] in pc_settings.ini. Story
+  cutscenes keep their original framing.
+- Shaders are now prepared during loading and in the background instead
+  of in the middle of a frame, so there are fewer stutters the first
+  time you play a level.
+- Music and speech no longer freeze the game for a moment when the disk
+  is slow to read them.
+- Motion is smoother with a frame limit, because the game's steps no
+  longer jump when Windows wakes the frame limiter a little late.
+- The installer now says so when Microsoft's C++ Build Tools fail to
+  install, with advice for error 1603, and after a second failure offers
+  to let you install them yourself. Send report also adds Microsoft's
+  own setup logs from that run.
+- Fixed the NeuroHack hijack with keyboard and mouse failing at the last
+  input. The extra answer time now applies only to your own prompts, so
+  the round keeps its original pace.
+- When RecompLauncher starts the game, the game now also keeps its own
+  dated log in the Logs folder.
+- A PresentPacing line in the install folder's pc_settings.ini is now
+  used when your own settings file has none, and the log says which file
+  the setting came from.
+
+
+1.2.4
+-----
+- Fixed a freeze in Base War on Rush Hour with bots, when a building was
+  destroyed.
+- Fixed the game freezing after many rounds in a row from the Briefing
+  Room.
+- A slow or stalled drive no longer freezes the game while it writes its
+  log.
+- In split screen, the match now pauses when the second player's
+  controller is unplugged or runs out of battery, instead of going on
+  without them. If that controller stays away, player 1 can resume or
+  quit from the pause menu.
+- Saves and settings are now written whole, so a game closed or killed
+  in the middle of a save no longer leaves a broken save.
+- A settings file or save that another program is reading or writing at
+  that moment is no longer taken for damaged and replaced.
+- A pc_settings.ini that Windows saved as Unicode text is no longer
+  taken for damaged and reset to the defaults.
+- Install folders with Japanese or emoji names now work, including
+  long ones, in the game and the Scenario Editor.
+- Fixed a crash with very long install or save folder paths.
+- Damaged or unusual custom scenario files are now skipped instead of
+  crashing the game or slowing its start.
+- The Scenario Editor no longer hangs on some damaged map files.
+- A damaged texture pack now falls back to the original textures.
+- New optional frame pacing for stutter when the frame limit matches the
+  screen's refresh rate: add PresentPacing=4 under [Render] in
+  pc_settings.ini. It is off by default.
+- The log now records whether the game's sound reaches Windows, and the
+  device and volume-mixer levels, to help with no-sound reports.
+- Under Proton or Wine (Linux, Steam Deck), the game now writes its own
+  log file, and MA2 Report keeps bot recordings there.
+- Fixed a case where a very long log line could keep the Windows user
+  name.
+- The installer now says so when the drive runs out of space, instead
+  of "Something went wrong" or asking for the disc again.
+- Read-only files and files your antivirus holds for a moment no longer
+  stop the install. If a file stays blocked, the installer names it.
+- Fixed the installer failing on every try after its saved progress was
+  damaged.
+- The installer now refuses an install folder whose path is too long
+  for the game, and says how long it can be. Existing installs still
+  update as before.
+- Shaders are now built ahead of time for installs in a long folder
+  path too.
+- A damaged installer download is now reported instead of closing
+  without a word.
+- An install whose files were removed (for example by antivirus) can
+  now be repaired or uninstalled instead of being refused.
+- Only one installer at a time can work on an install folder; a second
+  one says so and changes nothing.
+- A missing Windows TEMP folder no longer stops the install.
+- If the drive fills up between install steps, the installer now says
+  so, and an update puts the old game back.
+- The installer's checks no longer fail when a tool prints text the
+  installer cannot decode.
+
+
+1.2.3
+-----
+- Fixed the game freezing while loading a level after a long play
+  session without going back to the main menu.
+- Keyboard and mouse hijack prompts are easier to read.
+- Improved logging for diagnosing sound issues.
+- Fixed a crash that could happen when a 'Mech was destroyed.
+- The installer no longer stops with "damaged" when only the disc's
+  default.xbe file is different. The PC version doesn't use that file.
+
+
+1.2.2
+-----
+- Language setting (Player Options > Audio and Language > Language):
+  English, Japanese, German, French, Spanish or Italian. It applies the
+  next time the game starts. The installer, MA2 Report and
+  RecompLauncher stay in English for now.
+- PlayStation controllers (DualSense, DualShock 4 and others) and other
+  controllers Windows doesn't see as Xbox controllers now work.
+- New Button prompts setting (Player Options > Controls): Automatic,
+  Xbox or PlayStation.
+- On the main menu, the controller's Menu / Options button now opens
+  Player Options.
+- Hijack prompts now show the right key or button in the game's own
+  style. Before, some PCs showed no key letters.
+- The mouse wheel can now be bound to actions.
+- Fixed the Speech and Music volume settings changing each other.
+- Sound now runs natively instead of through emulation. It uses much less
+  CPU, which fixes crackling and dropouts on slower PCs.
+- New install setting, Build shaders ahead of time (on by default). It
+  adds up to 5 minutes to the install and makes the first play stutter
+  much less.
+- Less stutter while the game builds new shaders, mainly on PCs with many
+  CPU threads.
+- Installer problem reports now include more detail.
+- Fixed a "dirty disc" error right after the intro on PCs whose drive
+  uses 4 KB sectors.
+- Fixed the game not starting with "could not reserve the memory it
+  needs" when another program had taken part of the memory it uses. If
+  it still can't start, the message names the program in the way.
+- Fixed installing on Linux / Steam Deck (Proton): the build tools
+  download no longer stops with "invalid header", and copies you
+  download yourself are used.
+
+1.2.1
+-----
+- Initial Linux support through Proton. The installer and the game now
+  run under Proton (tested with GE-Proton 11), either on their own or
+  through RecompLauncher. It's only been tested on my own setup so far,
+  so it may not work for everyone yet, but it's a first start, and
+  feedback will help improve it.
+- Fixed an install failing with "Something went wrong" when files showed
+  up in the install folder after it was chosen. The installer now checks
+  the folder again when you press Install, and if it isn't empty, it
+  says so and lets you pick another one.
+- RecompLauncher now picks up your settings from an install made with
+  the standalone installer.
+
+1.2.0
+-----
+- Split screen is back. In the Multiplayer menus, choose Add Guest or
+  press START on a second controller. If the match is full, a bot steps
+  out to make room and comes back when the guest leaves.
+- Damage that keeps hitting while you stand in it (collapsing buildings,
+  wreckage, beam weapons) now does the same damage at any frame rate as it
+  did at 30 fps. At 60 fps and above some of it did nothing before,
+  including the final boss's eye beam in the last mission.
+- Windows 10: the game is kept out of Windows' power saving again (it
+  only worked on Windows 11 before).
+- Problem reports and the game's logs now say which power mode and power
+  plan Windows is using and how fast the processor is running.
+- RecompLauncher: the game can be installed, updated and started from
+  RecompLauncher (look for "MechAssault 2: Lone Wolf Expanded"). The
+  standalone installer works as before.
+- Scenario editor: "Can it get here?" shows where each unit can and
+  cannot reach on the map.
+- Installer: fixed a build failure on PCs where Visual Studio was
+  missing a part the build needs. The installer now adds it.
+- Messages: an envelope on the main menu (M, or View on a controller)
+  collects update news with the list of changes and an Update now
+  button, what's new after an update, and the developer's replies to
+  your problem reports, which you can answer there.
+
+
+1.1.7
+-----
+- Updates are much quicker. The installer keeps what it built last time
+  (in the _work folder inside the install folder) and
+  compiles again only the parts that changed, so a small update takes a
+  few minutes instead of a full rebuild. If anything the build depends on
+  has changed, or the last build did not finish, it rebuilds everything,
+  as before. If the drive is nearly full, the folder is not kept.
+- An install now records every file it puts in the install folder, so
+  Update and Repair replace only files that changed or are missing.
+- After an update, the previous version is kept until the new one has
+  started properly; see "The game does not start after an update" in
+  Troubleshooting for how to go back to it.
+- Repair can rebuild the game from scratch ("Rebuild the game from
+  scratch" in Install options).
+- The main menu shows one line when a newer version is out. The game
+  sends only its version number; [Update] CheckForUpdates=0 in
+  pc_settings.ini turns it off. See PRIVACY.md.
+- Uninstall also removes the kept build.
+- The installer can update itself: when a newer version is out, opening
+  it on your install offers Update to X. It downloads the new installer
+  from the project's GitHub releases page only after you click, checks it
+  before it runs, and then updates your install. A copy of the installer
+  stays in the install folder, and Update MechAssault 2 is added to the
+  Start menu if you chose Start menu shortcuts.
+- Smoother sound on slower PCs: the game's sound processing does the same
+  work in fewer steps, so it falls behind much less often. The sound itself
+  is exactly the same.
+
+
+1.1.6
+-----
+- Report a problem: in the game's pause menu and Audio settings, in the
+  Start menu, in the installer, and in the window that opens when the game
+  crashes or stops responding. It makes one zip with the logs, settings
+  and PC details (no user name, PC name or personal files) and has a box
+  to say what happened. Send report sends it to the developer and shows
+  a report number; nothing is sent until you press it, and sent reports
+  are kept for 60 days. Every report is also saved in
+  %LOCALAPPDATA%\MechAssault2\Diagnostics, and Save a copy instead saves
+  it there without sending (no internet needed).
+- The game's log now notes once a minute how smoothly the game and its
+  sound are running, which helps with reports of crackling or slowdowns.
+- On PCs with few CPU threads, the game gives its sound more priority as
+  soon as the sound starts to fall behind. In my tests that made
+  crackling much rarer on those PCs; other PCs are unchanged.
+- The installer notes in its log every minute that it is still working
+  while a big file compiles, says when it is taking longer than estimated,
+  and explains that high CPU use and fan noise during the build are normal.
+- On PCs with less than 24 GB of memory, the installer builds the largest
+  game files with less memory from the start (the game code is the same).
+- After a power cut or a crash during an install, the next run says so and
+  carries on from the finished steps.
+- "Keep my PC responsive" is preselected on laptops running on battery and
+  on PCs with 4 CPU threads or fewer.
+- Diagnostics and reports also leave out the PC's name and e-mail
+  addresses, and names inside crash dumps are overwritten.
+- The scenario editor is the same as in 1.1.5.
+
 1.1.5
 -----
 - The installer is more reliable on PCs with less memory: if the build runs

@@ -298,7 +298,8 @@ static void load_typemap(Scenario& s) {
     const WProp* p = s.world.objs[size_t(ti)].find(K_TYPEMAP);
     if (!p) return;
     Picture pic;
-    if (!read_picture(p->data, pic) || pic.dxt() || pic.swizzled() || pic.format() != PF_ARGB4444) return;
+    // Retail type maps are 512 squared; the picture format allows 16384 squared (half a gigabyte).
+    if (!read_picture(p->data, pic) || pic.dxt() || pic.swizzled() || pic.format() != PF_ARGB4444 || pic.width > 4096 || pic.height > 4096) return;
     s.typemap_w = int(pic.width);
     s.typemap_h = int(pic.height);
     s.typemap.resize(size_t(pic.width) * pic.height);

@@ -2,6 +2,7 @@
 #define OHCI_TICK_TIMER_H
 #include <windows.h>
 #include <stdint.h>
+#include "../platform/pc_wine.h"   /* Wine/Proton: in-process naps */
 #include <stdlib.h>
 
 /* A controller frame is a millisecond of elapsed time, including scheduler
@@ -52,7 +53,8 @@ static unsigned ohci_tick_timer_wait(OhciTickTimer *clock, unsigned interval_ms)
     if (now.QuadPart < clock->deadline) {
         int64_t remaining = clock->deadline - now.QuadPart;
         int waited = 0;
-        if (clock->timer) {
+        if (clock->timer && pc_wine_nap(remaining * 10000000 / clock->frequency)) waited = 1;   /* Wine/Proton: in-process (pc_wine.h); RECOMP_USB_HIGH_RES_POLLING=0 still wins */
+        else if (clock->timer) {
             LARGE_INTEGER due;
             due.QuadPart = -(remaining * 10000000 / clock->frequency);
             if (!due.QuadPart) due.QuadPart = -1;

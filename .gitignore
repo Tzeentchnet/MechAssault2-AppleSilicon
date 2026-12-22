@@ -32,10 +32,15 @@ kit/source/game/src/recomp/gen/
 # Third-party binaries: placed by tools/fetch_deps.py (verified against tools/deps.lock.json)
 kit/source/game/vendor/ffmpeg-*/
 kit/toolkit/vendor/capstone/
+kit/defaults/SDL3/
 
 # Build outputs
 dist/
 kit/editor/
+kit/report/
+report-helper/version.h
+report-helper/relay.h
+report-helper/*.res
 installer-exe/stub.exe
 installer-exe/version.h
 installer-exe/*.obj

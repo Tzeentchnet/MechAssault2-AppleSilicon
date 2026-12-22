@@ -1,0 +1,9 @@
+{
+  "note": "2.0 feature lanes and their switches (tools/features.py). Each lane adds its RECOMP_* switches here when it is merged; on_env is the lane's own 'on' configuration for gate.py features --on <lane>.",
+  "lanes": [
+    {"name": "conquest", "branch": "task/v2-conquest", "switches": ["RECOMP_CONQUEST_MATCH"], "on_env": {}},
+    {"name": "shadows", "branch": "task/v2-shadows", "switches": ["RECOMP_SHADOWS_ALL"], "on_env": {"RECOMP_SHADOWS_ALL": "1"}},
+    {"name": "bots", "branch": "task/v2-bots", "switches": ["RECOMP_BOT_FCLOG"], "on_env": {}},
+    {"name": "editor", "branch": "task/v2-editor", "switches": [], "on_env": {}}
+  ]
+}

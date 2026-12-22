@@ -11,10 +11,13 @@ WORK = Path(__file__).resolve().parents[1]
 KIT = WORK.parent / 'kit'
 sys.path.insert(0, str(KIT / 'installer'))
 (WORK / 'tmp').mkdir(exist_ok=True)
-os.environ.setdefault('LOCALAPPDATA', tempfile.mkdtemp(prefix='ma2ux-ui-local-', dir=str(WORK / 'tmp')))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isolate                                           # noqa: E402  (LOCALAPPDATA: a tests/tmp folder unless a runner set one; never the real one)
 os.environ.setdefault('MA2_SHORTCUT_DIR', tempfile.mkdtemp(prefix='ma2ux-ui-lnk-', dir=str(WORK / 'tmp')))
 os.environ.setdefault('MA2_UI_DISC_SEARCH', '')          # never look through the real Downloads / Desktop for disc images
 os.environ.pop('MA2_INSTALLER_EXE', None)                 # never add a real sign-in (RunOnce) entry
+os.environ.setdefault('MA2_SELF_UPDATE', '0')            # 1.1.7: never ask the real relay for a newer installer (ui_flow 'selfupdate' turns it on with mocks)
+os.environ.setdefault('MA2_REPORT_RELAY', 'http://127.0.0.1:9')   # 11-25: a report never reaches the real relay; nothing listens on port 9 (a test sets its own mock)
 if os.environ.get('MA2_UI_MODULE', 'gui') != 'gui_legacy':
     os.environ.setdefault('MA2_UI_OFFSCREEN', '1')        # the new window: far off screen as well as transparent (the mouse never reaches it)
 import tkinter as tk                                     # noqa: E402
@@ -28,9 +31,9 @@ user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
 KEEP = []                     # every window made here stays referenced: a background check finishing later must never be the one that frees Tk
 
 def make(scale=None, plain=False, fonts=True):
-    # The default install folder is C:\Games\MechAssault 2 on most PCs, and a PC that already has an install there would turn every wizard test into an
-    # "update" run: point the default at a folder that never exists.
-    precheck.default_install_folder = lambda: str(WORK / 'tmp' / 'no-default-install' / 'MechAssault 2')
+    # The default install folder is C:\Games\MechAssault 2 Expanded on most PCs (an install in the earlier C:\Games\MechAssault 2 wins), and
+    # a PC that already has an install there would turn every wizard test into an "update" run: point the default at a folder that never exists.
+    precheck.default_install_folder = lambda keep_old=True: str(WORK / 'tmp' / 'no-default-install' / precheck.FOLDER_NAME)
     if fonts: ui_theme.load_fonts()
     root = tk.Tk(); KEEP.append(root)
     root.withdraw(); root.attributes('-alpha', 0.0); root.attributes('-toolwindow', True)   # fully transparent: never visible

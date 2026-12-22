@@ -425,6 +425,12 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
 
     s_initialized = TRUE;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%S, save=%S", s_game_dir, s_save_dir);
+    xbox_file_shadow_sweep();
+}
+
+const WCHAR *xbox_save_root(void)
+{
+    return s_initialized && s_save_dir[0] ? s_save_dir : NULL;
 }
 
 /* The host path the last translation produced.
@@ -479,7 +485,8 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     }
 
     xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Unrecognized Xbox path: %s", xbox_path);
-    MultiByteToWideChar(CP_ACP, 0, xbox_path, -1, host_path_buf, buf_size);
+    /* A path that does not fit leaves the buffer unterminated: fail instead of handing that on. */
+    if (!MultiByteToWideChar(CP_ACP, 0, xbox_path, -1, host_path_buf, buf_size)) { host_path_buf[0] = 0; return FALSE; }
     return TRUE;
 
 translate:
@@ -490,7 +497,10 @@ translate:
     fflush(stderr);
     {
         WCHAR remainder_wide[MAX_PATH];
-        MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
+        if (!MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH)) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Xbox path too long: %s", xbox_path);
+            host_path_buf[0] = 0; return FALSE;
+        }
 
         for (WCHAR* p = remainder_wide; *p; p++) {
             if (*p == L'/') *p = L'\\';
@@ -504,18 +514,25 @@ translate:
             if(!_stricmp(sub_dir,"\\Cache")&&cache_namespace&&*cache_namespace&&
                strspn(cache_namespace,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")==strlen(cache_namespace)) {
                 WCHAR cache_parent[MAX_PATH],suffix[100];
-                swprintf_s(cache_parent,MAX_PATH,L"%s\\Cache",base_dir);CreateDirectoryW(cache_parent,NULL);
+                _snwprintf_s(cache_parent,MAX_PATH,_TRUNCATE,L"%s\\Cache",base_dir);CreateDirectoryW(cache_parent,NULL);
                 MultiByteToWideChar(CP_UTF8,0,cache_namespace,-1,suffix,100);
                 swprintf_s(sub_wide,MAX_PATH,L"\\Cache\\%s",suffix);
             }
-            swprintf_s(host_path_buf, buf_size, L"%s%s\\%s", base_dir, sub_wide, remainder_wide);
+            /* _TRUNCATE + check: swprintf_s ends the process when the joined path does not fit (a deep install folder). */
+            if (_snwprintf_s(host_path_buf, buf_size, _TRUNCATE, L"%s%s\\%s", base_dir, sub_wide, remainder_wide) < 0) {
+                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "host path too long for %s", xbox_path);
+                host_path_buf[0] = 0; return FALSE;
+            }
 
             WCHAR dir_path[MAX_PATH];
-            swprintf_s(dir_path, MAX_PATH, L"%s%s", base_dir, sub_wide);
+            _snwprintf_s(dir_path, MAX_PATH, _TRUNCATE, L"%s%s", base_dir, sub_wide);
             CreateDirectoryW(s_save_dir, NULL);
             CreateDirectoryW(dir_path, NULL);
         } else {
-            swprintf_s(host_path_buf, buf_size, L"%s\\%s", base_dir, remainder_wide);
+            if (_snwprintf_s(host_path_buf, buf_size, _TRUNCATE, L"%s\\%s", base_dir, remainder_wide) < 0) {
+                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "host path too long for %s", xbox_path);
+                host_path_buf[0] = 0; return FALSE;
+            }
         }
 
         /* An empty remainder means the title opened the device itself, so

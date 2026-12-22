@@ -1,0 +1,1 @@
+[[8,0,["uint32_t ma2_ray_sort_guard(uint32_t first, uint32_t last, uint32_t sp);\r\n"]],[2094,0,["    esi = ma2_ray_sort_guard(edi, esi, esp);   /* RaySortGuard: colliders with a NaN distance go last, unsorted (ma2_ray_sort_guard.h) */\r\n"]]]

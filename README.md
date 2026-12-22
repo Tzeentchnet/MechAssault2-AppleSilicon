@@ -8,7 +8,7 @@ A native arm64 macOS port of [MechAssault 2 PC Recomp](https://github.com/Mazill
 
 Not affiliated with Microsoft, Day 1 Studios, the upstream project's author, or anyone who owns BattleTech / MechWarrior.
 
-> **Playing on Windows?** Use the [upstream project](https://github.com/Mazillion/MechAssault2-PC-Recomp) and its [releases](https://github.com/Mazillion/MechAssault2-PC-Recomp/releases/latest). This fork branched from upstream 1.1.5, and upstream has moved on since. The Windows code here hasn't been updated to match or built for release, and nothing here is tested on Windows.
+> **Playing on Windows?** Use the [upstream project](https://github.com/Mazillion/MechAssault2-PC-Recomp) and its [releases](https://github.com/Mazillion/MechAssault2-PC-Recomp/releases/latest). This fork is based on upstream 1.2.7. The Windows code here isn't built for release, and nothing here is tested on Windows.
 
 ## Where it stands
 
@@ -74,7 +74,7 @@ Upstream's Windows build has a full PC layer on top of the game:
 - Offline bot matches in every multiplayer mode
 - A scenario editor for custom missions and maps
 
-The game-side code for these is in this repo, inherited from upstream 1.1.5, but none of it has been brought up or tested on the Mac yet. See the [upstream README](https://github.com/Mazillion/MechAssault2-PC-Recomp#readme) for details, and [docs/](docs/README.md) for upstream's notes on how the port, the bots and the editor work.
+The game-side code for these is in this repo, inherited from upstream 1.2.7, but none of it has been brought up or tested on the Mac yet. See the [upstream README](https://github.com/Mazillion/MechAssault2-PC-Recomp#readme) for details, and [docs/](docs/README.md) for upstream's notes on how the port, the bots and the editor work.
 
 ## Credits
 

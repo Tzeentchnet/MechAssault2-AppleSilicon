@@ -40,6 +40,7 @@
 #include <string.h>
 #include "ma2_bot_env.h"   /* getenv, cached (the bot code asks every tick) */
 #include "ma2_bot_c7.h"    /* C7 switches + counters */
+#include "ma2_split_slots.h" /* split screen: room for bots next to the humans */
 #define eax g_eax
 #define ecx g_ecx
 #define edx g_edx
@@ -51,6 +52,7 @@
 /* ---- settings accessors added to pc_native_settings.cpp (see HANDOFF.md) ---- */
 int  ma2_pc_ini_get_int(const char *section, const char *key, int fallback);
 void ma2_pc_ini_set_int(const char *section, const char *key, int value);
+void ma2_pc_ini_batch(int open);
 
 /* ---- Shipped text ids (Persistent.mgText, all six languages) ---- */
 #define TEXT_SKILL_GREEN    0x3AC   /* Green   */
@@ -126,11 +128,13 @@ void ma2_bots_config_set(const Ma2BotConfig *c) {
     if (!memcmp(&n, &g_cfg, sizeof n)) return;
     g_cfg = n;
     if (g_cfg_test) return;                  /* a Test launch's values are never saved */
+    ma2_pc_ini_batch(1);                     /* the five keys reach pc_settings.ini in one replace */
     ma2_pc_ini_set_int("Bots", "Red", n.red);
     ma2_pc_ini_set_int("Bots", "Blue", n.blue);
     ma2_pc_ini_set_int("Bots", "FFA", n.ffa);
     ma2_pc_ini_set_int("Bots", "Skill", n.skill);
     ma2_pc_ini_set_int("Bots", "AutoBalance", n.autobalance);
+    ma2_pc_ini_batch(0);
 }
 
 /* Test launch values (negative = keep the player's own). */
@@ -260,6 +264,7 @@ typedef struct Ui {
     int frames, populated, team;        /* team: -1 unknown, 0 FFA, 1 team */
     int cur[ROWS];                      /* last synchronised selection values */
     int placed;                         /* the local players were put on a side for these counts */
+    unsigned mask;                      /* the local-player mask the rows were last shown for (split screen) */
 } Ui;
 static Ui g_ui;
 
@@ -344,11 +349,31 @@ static void human_sides(uint32_t session, int *red, int *blue) {
  * Briefing Room stands. */
 #define LOBBY_MENU_VT 0x00482240u
 static struct { int pending, frames; uint32_t side[4]; } g_place;
+/* Split screen: the guest's team. Owner decision 2026-11-23: a joining guest keeps the ORIGINAL
+ * game's own team assignment and may switch sides in the Briefing Room; no rule of ours places it.
+ * THE ONE PLACE TO CHANGE THAT: set SPLIT_PLACE_GUEST to 1 and the short-side rule below places the
+ * guest like player 1 (each human on the side the counts leave short). */
+#define SPLIT_PLACE_GUEST 0
+/* Measured 2026-11-23 (RESULT-splitscreen.md): building the Briefing Room, the game itself puts controller 1
+ * (player 1) on Red and the guest (controller 2) on Blue -- head to head. Player 1's short-side rule ran
+ * on the New Game screen before that, from the guest's old side, and could move player 1 onto the guest's
+ * team. So while a guest is in, the game's own sides stand for both players (0); 1 = player 1 is still put
+ * on the short side with a guest in. Bots fill each side to 6 either way (ma2_split_slots.h). */
+#define SPLIT_PLACE_P1_WITH_GUEST 0
+static int lowest_human(unsigned m) { for (int c = 0; c < 4; c++) if (m & (1u << c)) return c; return -1; }
+static int placed_human(unsigned m, int c) {
+    if ((m & (m - 1)) && !SPLIT_PLACE_P1_WITH_GUEST && !SPLIT_PLACE_GUEST) return 0;   /* a guest is in */
+    return SPLIT_PLACE_GUEST || c == lowest_human(m);
+}
 static void place_humans(uint32_t session, int red_bots, int blue_bots) {
     unsigned m = MEM32(0x50C9AC) & 0xF;
     int red = red_bots, blue = blue_bots;
+    for (int c = 0; c < 4; c++) {   /* a human the rule does not place still fills its side first */
+        if (!(m & (1u << c)) || placed_human(m, c)) continue;
+        if (MEM32(session + 0x3A8 + c * 4) == 1) blue++; else red++;
+    }
     for (int c = 0; c < 4; c++) {
-        if (!(m & (1u << c))) continue;
+        if (!(m & (1u << c)) || !placed_human(m, c)) continue;
         uint32_t at = session + 0x3A8 + c * 4, side = MEM32(at) == 1 ? 1u : 0u;
         if (red < blue) side = 0; else if (blue < red) side = 1;
         if (MEM32(at) != side) {
@@ -365,7 +390,7 @@ static void place_hold(void) {
     unsigned m = MEM32(0x50C9AC) & 0xF;
     if (!g_place.pending || !valid_widget(session) || MEM32(session + 0x4C) != 2) return;
     for (int c = 0; c < 4; c++) {
-        if (!(m & (1u << c))) continue;
+        if (!(m & (1u << c)) || !placed_human(m, c)) continue;
         uint32_t at = session + 0x3A8 + c * 4;
         if (MEM32(at) != g_place.side[c]) {
             MEM32(at) = g_place.side[c];
@@ -785,7 +810,7 @@ static float string_width(uint32_t s) {
     for (; n < 96; n++) {
         uint16_t c = MEM16(s + 2u * (uint32_t)n);
         if (!c) break;
-        width += (c >= 0x20 && c < 0x100) ? g_legend_adv[c - 0x20] : 9;
+        width += (c >= 0x20 && c < 0x100) ? g_legend_adv[c - 0x20] : c >= 0x2E80 ? 14 : 9;   /* 14: a Japanese glyph */
     }
     return n ? (float)width : -1.0f;
 }
@@ -869,6 +894,154 @@ uint32_t ma2_gui_footer_at(uint32_t owner, float x, float y, float aspect, float
 uint32_t ma2_gui_footer_in_form(uint32_t form, float x, float y, float aspect, float rect[4]) {
     FooterQuery q = { x, y, 1.0f / (480.0f * aspect), rect, 1500 };
     return valid_widget(form) ? footer_hit(MEM32(form + 0x38), 0, &q) : 0;
+}
+
+/* 1.2.2, languages other than English (and, in English, only around a long key name; see KEY_ROOM): the legends of
+ * one footer row keep clear of each other. A key name is right-justified in its slot, which was made
+ * for a button icon, so a long key name grows left; with the longer captions of the other languages
+ * it ran into the caption before it (German pause menu "ZurueckEnter", French mission select
+ * "RetoEntree"). Each frame the row is laid out again from the authored places: a legend (key and
+ * captions) moves right just enough to keep FIT_GAP units after the drawn end of the caption before
+ * it, and a row that would then run past its authored right end (or FIT_RIGHT) moves left by the excess
+ * as one block. The places
+ * are kept per widget so the shift is applied once and taken back (a pad's short names need none). */
+#define FIT_GAP 12
+#define FIT_RIGHT 600
+/* 1.2.2, every language: a key name wider than KEY_ROOM (the widest name a default footer key draws:
+ * "Circle", "Cross", "Enter", "[Esc]") is "long", e.g. a wheel binding ("Wheel up", German "Mausrad hoch").
+ * Its slot was made for a button icon (56 units, right-justified), so a long name with a space wrapped onto
+ * a second line and ran over the panel frame on the left. Now the slot grows to the name (same right end,
+ * one line), a long first legend of a row moves right until its key starts where a default (icon-width)
+ * name would (KEY_FIRST), and the legends after it keep clear of it. In English only a long key moves
+ * anything, so the default footers keep 1.2.1's places. */
+#define KEY_ROOM 44
+#define KEY_SPARE 4      /* units of slack so the text never meets its slot's edge */
+#define KEY_FIRST 24     /* a row's first legend sits just inside the frame: its long key starts here, left of the
+                          * slot's right end, where the default names ("[1]", "RB", "R1") start */
+static struct { uint32_t w; int32_t x[2], wd[2]; int32_t dx, grow; } g_fit[48];
+static unsigned g_fit_next;
+static int fit_slot(uint32_t w) {
+    unsigned i;
+    for (i = 0; i < 48 && g_fit[i].w != w; i++) {}
+    if (i < 48 && SMEM32(w + 0x4C) == g_fit[i].x[0] + g_fit[i].dx - g_fit[i].grow && SMEM32(w + 0x54) == g_fit[i].wd[0] + g_fit[i].grow)
+        return (int)i;
+    return -1;   /* never moved, or a reused address holding another widget's place */
+}
+static int32_t fit_home(uint32_t w) { int i = fit_slot(w); return i < 0 ? SMEM32(w + 0x4C) : g_fit[i].x[0]; }
+static int32_t fit_home_width(uint32_t w) { int i = fit_slot(w); return i < 0 ? SMEM32(w + 0x54) : g_fit[i].wd[0]; }
+/* Places a widget dx right of its authored place, grow units wider to the left (its right end stays). */
+static void fit_place(uint32_t w, int32_t dx, int32_t grow) {
+    int i = fit_slot(w);
+    if (i < 0) {
+        if (!dx && !grow) return;
+        i = (int)(g_fit_next++ % 48);
+        g_fit[i].w = w; g_fit[i].x[0] = SMEM32(w + 0x4C); g_fit[i].x[1] = SMEM32(w + 0x5C);
+        g_fit[i].wd[0] = SMEM32(w + 0x54); g_fit[i].wd[1] = SMEM32(w + 0x64); g_fit[i].dx = 0; g_fit[i].grow = 0;
+    }
+    if (g_fit[i].dx == dx && g_fit[i].grow == grow) return;
+    g_fit[i].dx = dx; g_fit[i].grow = grow;
+    SMEM32(w + 0x4C) = g_fit[i].x[0] + dx - grow;  SMEM32(w + 0x54) = g_fit[i].wd[0] + grow;
+    SMEM32(w + 0x5C) = g_fit[i].x[1] + dx - grow;  SMEM32(w + 0x64) = g_fit[i].wd[1] + grow;   /* widescreen rectangle */
+}
+static void fit_move(uint32_t w, int32_t dx) { fit_place(w, dx, 0); }
+typedef struct { uint32_t w; int32_t y, key_left, short_left, key_right, right; int32_t dx, grow; int is_long; } FitLegend;
+static void fit_collect(uint32_t w, int depth, FitLegend *out, int *n, int *budget) {
+    for (; valid_widget(w) && --*budget > 0; w = MEM32(w + 0x18)) {
+        uint32_t text = MEM32(w + 0xE8);
+        if (text >= 0x70010000u && text < 0x70010006u) {
+            if (!(MEM32(w + 0x74) & 2) || *n >= 8) continue;
+            float kw = legend_width(w);
+            int32_t x = fit_home(w), slot = fit_home_width(w);
+            FitLegend *l = &out[(*n)++];
+            l->w = w; l->y = SMEM32(w + 0x50); l->dx = 0;
+            l->key_right = l->right = x + slot;   /* right: grows to the captions' drawn end below */
+            l->key_left = kw >= 0 ? l->right - (int32_t)kw : x;
+            l->is_long = kw > KEY_ROOM;
+            l->short_left = l->is_long ? l->right - KEY_ROOM : l->key_left;   /* where a default-width name would start */
+            l->grow = kw >= 0 && (int32_t)kw + KEY_SPARE > slot ? (int32_t)kw + KEY_SPARE - slot : 0;
+            for (uint32_t c = MEM32(w + 0x1C); valid_widget(c); c = MEM32(c + 0x18)) {
+                float cw = legend_width(c);
+                int32_t end = fit_home(c) + (cw >= 0 ? (int32_t)cw : SMEM32(c + 0x54));
+                if (end > l->right) l->right = end;
+            }
+            continue;
+        }
+        if (depth < 12) fit_collect(MEM32(w + 0x1C), depth + 1, out, n, budget);
+    }
+}
+static void fit_form(uint32_t form, int english) {
+    if (!valid_widget(form)) return;
+    FitLegend l[8]; int n = 0, budget = 1500;
+    fit_collect(MEM32(form + 0x38), 0, l, &n, &budget);
+    for (int i = 1; i < n; i++)   /* left to right, then by row */
+        for (int j = i; j > 0 && (l[j].short_left < l[j - 1].short_left); j--) { FitLegend t = l[j]; l[j] = l[j - 1]; l[j - 1] = t; }
+    for (int i = 0; i < n; i++) {
+        if (l[i].dx) continue;   /* already placed as part of an earlier row */
+        int row[8], m = 0;
+        for (int j = i; j < n; j++) if (l[j].y - l[i].y < 10 && l[i].y - l[j].y < 10) row[m++] = j;
+        int first = -1;
+        /* A long key on the row's first legend would run over the frame on the left: the legend moves right
+         * until its key starts where a default (icon-width) name would. */
+        if (l[row[0]].is_long) { l[row[0]].dx = l[row[0]].key_right - KEY_FIRST - l[row[0]].key_left; first = 0; }
+        for (int k = 1; k < m; k++) {
+            FitLegend *a = &l[row[k - 1]], *b = &l[row[k]];
+            int32_t need = a->right + a->dx + FIT_GAP - b->key_left;
+            /* English: only what a long key or a moved legend adds; the authored (1.2.1) spacing stays as it is. */
+            if (english) { int32_t authored = a->right + FIT_GAP - b->short_left; need -= authored > 0 ? authored : 0; }
+            b->dx = need > 0 ? need : 0;
+            if (b->dx && first < 0) first = k - 1;
+        }
+        if (first >= 0) {
+            /* The row keeps its authored right end (the panel frame is just past it: French pause menu
+             * "Selectionner" ran onto the frame), so a row that grew moves left as a block, and a legend
+             * further left that the block would then touch moves left with it. */
+            FitLegend *last = &l[row[m - 1]];
+            int32_t limit = last->right < FIT_RIGHT ? last->right : FIT_RIGHT;
+            int32_t excess = last->right + last->dx - limit;
+            if (excess > 0) {
+                for (int k = first; k < m; k++) l[row[k]].dx -= excess;
+                for (int k = first - 1; k >= 0; k--) {
+                    FitLegend *a = &l[row[k]], *b = &l[row[k + 1]];
+                    int32_t over = a->right + a->dx + FIT_GAP - (b->key_left + b->dx);
+                    if (over <= 0) break;
+                    a->dx -= over;
+                }
+            }
+            if (getenv("RECOMP_FOOTER_TRACE")) {
+                static uint32_t traced[8]; static unsigned nt; unsigned t;
+                for (t = 0; t < 8 && traced[t] != l[row[first]].w; t++) {}
+                if (t == 8) {
+                    traced[nt++ % 8] = l[row[first]].w;
+                    for (int k = 0; k < m; k++)
+                        fprintf(stderr, "[PC-FOOTER] fit %08X key %u drawn %d..%d moves %d\n", l[row[k]].w, MEM32(l[row[k]].w + 0xE8) - 0x70010000u,
+                                l[row[k]].key_left, l[row[k]].right, l[row[k]].dx);
+                }
+            }
+        }
+        for (int k = 0; k < m; k++) if (!l[row[k]].dx) l[row[k]].dx = 0x7FFFFFFF;   /* mark the row done */
+    }
+    for (int i = 0; i < n; i++) {
+        int32_t dx = l[i].dx == 0x7FFFFFFF ? 0 : l[i].dx;
+        fit_place(l[i].w, dx, l[i].grow);
+        for (uint32_t c = MEM32(l[i].w + 0x1C); valid_widget(c); c = MEM32(c + 0x18)) fit_move(c, dx);
+    }
+}
+/* owner: the menu object (its active forms), or 0 for the top modal dialog; form: one form's tree. */
+void ma2_gui_footer_fit(uint32_t owner, uint32_t form, int english) {
+    if (form) { fit_form(form, english); return; }
+    if (!owner) {
+        uint32_t begin = MEM32(0x5240D0), end = MEM32(0x5240D4);
+        if (end <= begin || end - begin > 4096) return;
+        fit_form(MEM32(MEM32(end - 4) + 4), english);
+        return;
+    }
+    if (!valid_widget(owner)) return;
+    uint32_t begin = MEM32(owner + 4), end = MEM32(owner + 8);
+    if (end < begin || end - begin > 1024) return;
+    for (uint32_t e = begin; e < end; e += 4) {
+        uint32_t f = MEM32(e);
+        if (valid_widget(f) && (MEM32(f + 0x4C) & 3) == 3) fit_form(f, english);
+    }
 }
 static uint32_t legend_find(uint32_t w, int depth, uint32_t text, int *budget) {
     for (; valid_widget(w) && --*budget > 0; w = MEM32(w + 0x18)) {
@@ -964,9 +1137,13 @@ void ma2_gui_dump(uint32_t owner, const char *why) {
  * A fork that adds a backend can leave items alone:
  *   - RECOMP_ONLINE_MENUS=1: Conquest, System Link, Xbox Live and the Live status;
  *   - RECOMP_SPLITSCREEN_MENUS=1: Add Guest (also needs RECOMP_USB_PADS=2..4, so that a second
- *     controller exists on the bus);
+ *     controller exists on the bus). Since 1.2.0 split screen is on by default: main.c sets both
+ *     unless RECOMP_SPLITSCREEN=0 / [Debug] SplitScreen=0, and gives the guest's port its own host
+ *     pad (xinput_device.c, split_route.h). The pause menu's Add Guest stays disabled either way:
+ *     a guest joins only in the Multiplayer menus, never mid-match (owner rule, 1.2.0; offline the
+ *     pause menu's slot is Quit to Main Hub anyway);
  *   - RECOMP_DEMO_MENUS=1: Game Demos. */
-enum { FEATURE_ONLINE = 1, FEATURE_SPLITSCREEN = 2, FEATURE_DEMOS = 3 };
+enum { FEATURE_ONLINE = 1, FEATURE_SPLITSCREEN = 2, FEATURE_DEMOS = 3, FEATURE_MIDMATCH_GUEST = 4 };
 int ma2_scn_mission_count(void);   /* scenario/ma2_scenario.c: FEATURE_DEMOS = Custom Scenarios */
 /* text_lo..text_hi: the item's text id (+0xE8) must be in that range (0, 0 = any text). */
 typedef struct { uint32_t menu_vt, item_vt, action; int feature; const char *what; uint32_t text_lo, text_hi; } DisabledItem;
@@ -976,7 +1153,7 @@ static const DisabledItem k_disabled[] = {
     { 0x0048C228u, 0x004874A8u,   2, FEATURE_ONLINE,      "multiplayer SYSTEM LINK", 0, 0 },
     { 0x0048C228u, 0x004874A8u,   3, FEATURE_ONLINE,      "multiplayer XBOX LIVE", 0, 0 },
     { 0x0048C228u, 0x004874A8u,   4, FEATURE_SPLITSCREEN, "multiplayer ADD GUEST", 0, 0 },
-    { 0x004827B0u, 0x004830F0u, 600, FEATURE_SPLITSCREEN, "pause Add Guest", 0x7D00u, 0x7D01u },
+    { 0x004827B0u, 0x004830F0u, 600, FEATURE_MIDMATCH_GUEST, "pause Add Guest", 0x7D00u, 0x7D01u },
 };
 #define PAUSE_MENU_VT   0x004827B0u
 #define CREDITS_MENU_VT 0x0048BD88u
@@ -989,10 +1166,12 @@ static int feature_off(int feature) {
     /* The Game Demos slot is Custom Scenarios now (scenario/ma2_scenario.c) and stays enabled: with
      * no missions it offers the Scenario Editor instead of the picker (ma2_scn_custom_enter). */
     (void)demos;
+    if (feature == FEATURE_MIDMATCH_GUEST) return 1;   /* never: guests join in the Multiplayer menus only */
     return feature == FEATURE_ONLINE ? online : feature == FEATURE_SPLITSCREEN ? split : 0;
 }
 int ma2_menu_policy_online(void) { return !feature_off(FEATURE_ONLINE); }
-int ma2_menu_policy_splitscreen(void) { return !feature_off(FEATURE_SPLITSCREEN); }
+/* The pause menu's free-controller test (recomp_0052.c): Add Guest mid-match stays off (owner rule, 1.2.0). */
+int ma2_menu_policy_splitscreen(void) { return !feature_off(FEATURE_MIDMATCH_GUEST); }
 /* Widgets the current menu keeps disabled, rebuilt each menu frame (render thread never reads it). */
 static uint32_t g_kept[16]; static unsigned g_kept_n;
 int ma2_menu_policy_keeps_disabled(uint32_t widget) {
@@ -1033,9 +1212,11 @@ static void policy_widget(uint32_t w, int depth, PolicyCtx *ctx) {
     }
 }
 void ma2_scn_menu_frame(uint32_t object, uint32_t vtable);   /* scenario/ma2_scenario.c */
+static void split_frame(uint32_t object, uint32_t vtable);
 void ma2_menu_policy_pulse(uint32_t object, uint32_t vtable) {
     if (!valid_widget(object)) return;
     ma2_scn_menu_frame(object, vtable);   /* custom scenarios: Test file selected in the mission picker */
+    split_frame(object, vtable);          /* split screen: guest join (quick join, Add Guest dialog) */
     if (vtable == LOBBY_MENU_VT) place_hold();
     int relevant = vtable == PAUSE_MENU_VT || vtable == CREDITS_MENU_VT;
     for (size_t i = 0; i < sizeof k_disabled / sizeof *k_disabled; i++) relevant |= k_disabled[i].menu_vt == vtable;
@@ -1050,7 +1231,129 @@ void ma2_menu_policy_pulse(uint32_t object, uint32_t vtable) {
     memcpy(g_kept, ctx.kept, sizeof g_kept); g_kept_n = ctx.kept_n;
 }
 
+/* ============================ split screen: guest join ============================ */
+/* Owner scope (1.2.0): split screen on by default; the guest joins only in the Multiplayer menus,
+ * with the original Add Guest item, or by pressing Menu/START on a connected controller that is not
+ * player 1's ("quick join"). A quick join goes through the very function the Add Guest dialog ends
+ * in: sub_00224753 (eax = controller, args (menu, 1)) -- the dialog's completion in the Multiplayer
+ * menu's update (sub_00224362, 0x2243C3) calls it with the controller that pressed START. It adds the
+ * player (sub_001F4BCB: local mask 0x50C9AC), sets 0x50C9B0 and re-splits the views (sub_0016B6D7).
+ * Offline it does not touch the menu argument (that is only written when the session object
+ * 0x524C14 has flag 0x18 bit 2, a networked session); the join is refused then off the Multiplayer menu.
+ * The input layer decides which pad is free and routes it (xinput_device.c, split_route.h). */
+#define MP_MENU_VT 0x0048C228u          /* Multiplayer: LOCAL XBOX / SYSTEM LINK / XBOX LIVE / ADD GUEST */
+#define NEWGAME_MENU_VT 0x0048C668u     /* New Game (Game Type, map, bots; seen in [PC-MENU] menu=0048C668) */
+int  xbox_SplitScreenOn(void);
+void xbox_SplitJoinWindow(int dialog);
+int  xbox_SplitTakeJoin(void);
+void xbox_SplitAssign(int port, int slot);
+int  xbox_SplitPortSlot(int port);
+int  xbox_SplitNextPort(unsigned local_mask);
+static int split_join_screen(uint32_t vtable) {
+    static int lobby = -1;   /* RECOMP_SPLIT_JOIN_LOBBY=1: the Briefing Room too (test; see RESULT-splitscreen.md) */
+    if (lobby < 0) lobby = env_or("RECOMP_SPLIT_JOIN_LOBBY", 0) != 0;
+    return vtable == MP_MENU_VT || vtable == NEWGAME_MENU_VT || (lobby && vtable == LOBBY_MENU_VT);
+}
+static int popcount4u(unsigned m) { int n = 0; for (m &= 0xF; m; m &= m - 1) n++; return n; }
+/* sub_00224753 with add = 1: what the Add Guest dialog calls once a controller pressed START. */
+static int guest_add(uint32_t controller, uint32_t menu) {
+    GuiRegisters r = save_registers();
+    eax = controller;
+    PUSH32(esp, 1); PUSH32(esp, menu);
+    PUSH32(esp, 0x002243D5u); RECOMP_ABI_CALL(0x00224753u, sub_00224753);
+    int ok = (int)(eax & 0xFF);
+    restore_registers(&r);
+    return ok;
+}
+/* Two local players in 1.2.0 (owner 2026-11-23). The game keeps ONE guest controller in the session (+0x58,
+ * written by sub_001F4BCB; Remove Guest removes that one, sub_001F4B24) and one guest bit set
+ * (0x50C9B0 = 1 << controller in sub_00224753, cleared bit by bit on removal), while the local-player
+ * mask 0x50C9AC, the cameras (sub_0016B7DD has 3- and 4-player quadrants), the input ports and the
+ * lobby's team words (session+0x3A8, 4 controllers) all take 4. So a 3rd and 4th guest join through
+ * the same sub_00224753, and the PC layer keeps the single-guest fields pointing at a guest that is
+ * still in: 0x50C9B0 = every guest's bit, session+0x58 = the newest guest still in. Remove Guest then
+ * removes guests one at a time, newest first, until the menu item reads Add Guest again.
+ * 1.2.0 allows player 1 and one guest, as the original game shipped split screen; 3-4 players
+ * are on branch splitscreen-4p-wip (wiki pack t76_splitscreen_4p). */
+static int split_max_players(void) { return 2; }
+static void split_guest_fields(unsigned mask) {
+    uint32_t session = MEM32(0x4EBBFC);
+    unsigned guests = mask & ~1u;
+    if (!guests || !valid_widget(session)) return;
+    if ((MEM32(0x50C9B0) & 0xF) != guests) {
+        fprintf(stderr, "[PC-SPLIT] guest bits 0x50C9B0 %X -> %X\n", MEM32(0x50C9B0) & 0xF, guests);
+        MEM32(0x50C9B0) = (MEM32(0x50C9B0) & ~0xFu) | guests;
+    }
+    uint32_t g = MEM32(session + 0x58);
+    if (g > 3 || !(guests & (1u << g))) {
+        int newest = 3; while (newest > 0 && !(guests & (1u << newest))) newest--;
+        fprintf(stderr, "[PC-SPLIT] session guest controller %u -> %d\n", g + 1, newest + 1);
+        MEM32(session + 0x58) = (uint32_t)newest;
+    }
+}
+static void split_frame(uint32_t object, uint32_t vtable) {
+    static int on = -1, gone[4];
+    if (on < 0) on = xbox_SplitScreenOn() != 0;
+    if (!on) return;
+    unsigned mask = MEM32(0x50C9AC) & 0xF;
+    int humans_in = popcount4u(mask);
+    /* The Add Guest dialog: the Multiplayer menu keeps its handle at +0x8C (sub_001FB8DA, read back with
+     * sub_001FBB86 in sub_00224362) and the controller-wait object at +0x80 (sub_0024AD3E) while it is up. */
+    int dialog = vtable == MP_MENU_VT && MEM32(object + 0x8C) != 0 && MEM32(object + 0x80) != 0;
+    {   static int was = -1;
+        if (dialog != was && vtable == MP_MENU_VT) {
+            fprintf(stderr, "[PC-SPLIT] Add Guest dialog %s (menu %08X +80=%08X +8C=%08X)\n", dialog ? "open" : "closed", object,
+                    MEM32(object + 0x80), MEM32(object + 0x8C));
+            was = dialog;
+        } }
+    int screen = split_join_screen(vtable);
+    if (screen && humans_in < split_max_players()) xbox_SplitJoinWindow(dialog);
+    int slot = xbox_SplitTakeJoin();
+    if (slot >= 0) {
+        uint32_t session = MEM32(0x524C14);
+        uint32_t flags = valid_widget(session) ? MEM32(session + 0x18) : 0;
+        int port = xbox_SplitNextPort(mask);   /* guest port = the game's controller index */
+        const char *why = !screen ? "not in the Multiplayer menus" : humans_in < 1 ? "no player 1"
+                        : humans_in >= split_max_players() ? "every player slot is taken" : lowest_human(mask) != 0 ? "player 1 is not controller 1"
+                        : port < 0 ? "no free controller port" : (flags & 0x10) ? "the session refuses guests"
+                        : ((flags & 4) && vtable != MP_MENU_VT) ? "networked session" : NULL;
+        if (why) fprintf(stderr, "[PC-SPLIT] quick join from host slot %d ignored: %s\n", slot, why);
+        else {
+            xbox_SplitAssign(port, slot);
+            int ok = guest_add((uint32_t)port, vtable == MP_MENU_VT ? object : 0);
+            unsigned after = MEM32(0x50C9AC) & 0xF;
+            int joined = ok && (after & (1u << port));
+            fprintf(stderr, "[PC-SPLIT] quick join: host slot %d -> controller %d (%s; local mask %X -> %X, menu %08X, session flags %X)\n",
+                    slot, port + 1, joined ? "joined" : "refused by the game", mask, after, vtable, flags);
+            if (!joined) xbox_SplitAssign(port, -1);
+            mask = after; humans_in = popcount4u(after);
+        }
+    }
+    split_guest_fields(mask);
+    /* A guest left (Remove Guest) or a dialog join was refused: free its port. The last one out gives
+     * player 1 both devices back (xinput_device.c). */
+    for (int p = 1; p < 4; p++) {
+        if (xbox_SplitPortSlot(p) >= 0 && !(mask & (1u << p)) && !dialog) {
+            if (++gone[p] >= 3) { xbox_SplitAssign(p, -1); gone[p] = 0; }
+        } else gone[p] = 0;
+    }
+    {   static unsigned last = 0xFFFF;
+        if (mask != last) { fprintf(stderr, "[PC-SPLIT] local players mask %X (%d)\n", mask, humans_in); last = mask; } }
+}
+
 /* ============================ per-frame hook ============================ */
+/* F5 (split screen): the free-for-all row's help says how many bots fit ("How many bots you fight (up to 11)...").
+ * With a guest in the room is 10: the same sentence with the number the room allows, in every
+ * language (the first "11" in the text is the count). */
+static const wchar_t *ffa_row_text(const wchar_t *w, int room) {
+    static wchar_t buf[256];
+    const wchar_t *at = w ? wcsstr(w, L"11") : NULL;
+    if (!at || room == 11 || room < 1 || room > 99 || wcslen(w) + 2 >= sizeof buf / sizeof *buf) return w;
+    size_t head = (size_t)(at - w);
+    wmemcpy(buf, w, head);
+    swprintf(buf + head, sizeof buf / sizeof *buf - head, L"%d%ls", room, at + 2);
+    return buf;
+}
 int ma2_bots_newgame_update(uint32_t menu) {
     if (!valid_widget(menu)) return 0;
     uint32_t form = MEM32(menu + 0x9C);
@@ -1068,52 +1371,52 @@ int ma2_bots_newgame_update(uint32_t menu) {
     const Ma2BotConfig *cfg = ma2_bots_config();
     Ma2BotConfig c = *cfg;
     int team = team_mode(menu, session);
-    int max_each = total_cap() - humans();              /* bots we can add next to the humans */
-    if (max_each < 1) max_each = 1;
-
-    if (!u->populated) populate(u, &c, team, max_each);
+    int grinder = g_ui_gametype == 6;
+    /* The rows list every count a match can have (11 = total slots minus one player); what a row
+     * shows is cut to the room there is next to the humans (split screen: a guest takes a bot's
+     * place), without saving the cut: the bot is back when the guest leaves (ma2_split_slots.h). */
+    if (!u->populated) populate(u, &c, team, total_cap() - 1);
 
     /* Mode change (FFA <-> team): relabel row 910 and swap its saved value. */
     if (u->team != team) {
         u->team = team;
         if (valid_widget(u->label[ROW_RED])) ma2_gui_text(u->label[ROW_RED], guest_text(team ? TEXT_ROW_RED : TEXT_ROW_BOTS));
-        u->cur[ROW_RED] = team ? c.red : c.ffa;
-        barrel_select(u->barrel[ROW_RED], u->cur[ROW_RED], 0);
+        u->cur[ROW_RED] = -1;   /* shown afresh below; the barrel's value is not a pick */
     }
 
-    /* Read what the player chose and persist changes. */
+    /* Read what the player chose. */
     int r = barrel_value(u->barrel[ROW_RED]), b = barrel_value(u->barrel[ROW_BLUE]), s = barrel_value(u->barrel[ROW_SKILL]);
-    if (r < 0) r = u->cur[ROW_RED];
-    if (b < 0) b = u->cur[ROW_BLUE];
+    if (u->cur[ROW_RED] < 0) r = -1;
     if (s < 0) s = u->cur[ROW_SKILL];
-    {   /* Grinder is two-player co-op: the row offers no bot or one. Showing 1 is not saved -- the
-         * count for the other modes stays and comes back on leaving Grinder; Off is saved. */
-        static int was_grinder;
-        int grinder = g_ui_gametype == 6;
-        if (grinder) {
-            if (r > 1) { r = 1; barrel_select(u->barrel[ROW_RED], 1, 0); }
-            if (r == 1) u->cur[ROW_RED] = 1;
-        } else if (was_grinder && !team) { r = c.ffa; barrel_select(u->barrel[ROW_RED], r, 0); u->cur[ROW_RED] = r; }
-        was_grinder = grinder;
-    }
+    int saved_r = team ? c.red : c.ffa, saved_b = c.blue;
+    int room_r, room_b = side_cap();
+    unsigned mask = MEM32(0x50C9AC) & 0xF;
     if (team) {
         /* Each row is that side's bots, as set (no longer split evenly round the players). A side
-         * holds 6 players: the players' own side one bot fewer each. Changing a count (or opening
-         * the screen) places the players on the side the counts leave short; a team picked in the
-         * Briefing Room afterwards stands. */
+         * holds 6 players, humans included. Changing a count (or opening the screen, or a guest
+         * joining) places player 1 on the side the counts leave short; a team picked in the
+         * Briefing Room afterwards stands. The guest keeps the game's own side (SPLIT_PLACE_GUEST). */
         int cap = side_cap(), hr = 0, hb = 0;
-        if (r > cap) { r = cap; barrel_select(u->barrel[ROW_RED], r, 0); }
-        if (b > cap) { b = cap; barrel_select(u->barrel[ROW_BLUE], b, 0); }
-        if (!u->placed || r != u->cur[ROW_RED] || b != u->cur[ROW_BLUE]) {
+        int want_r = split_bots_pick(saved_r, u->cur[ROW_RED], r, cap), want_b = split_bots_pick(saved_b, u->cur[ROW_BLUE], b, cap);
+        if (!u->placed || want_r != saved_r || want_b != saved_b || mask != u->mask) {
             u->placed = 1;
             /* F48: the design rule (players on the short side) no longer hangs on the hidden
              * AutoBalance key; it has its own switch, [Bots] ShortSide / RECOMP_BOT_SHORT_SIDE. */
-            if (c7_on("shortside", "RECOMP_BOT_SHORT_SIDE", "ShortSide", 1)) { place_humans(session, r, b); c7_add("shortside", "placed", 1); }
+            if (c7_on("shortside", "RECOMP_BOT_SHORT_SIDE", "ShortSide", 1)) { place_humans(session, want_r, want_b); c7_add("shortside", "placed", 1); }
         }
         human_sides(session, &hr, &hb);
-        if (r + hr > cap) { r = cap - hr < 0 ? 0 : cap - hr; barrel_select(u->barrel[ROW_RED], r, 0); }
-        if (b + hb > cap) { b = cap - hb < 0 ? 0 : cap - hb; barrel_select(u->barrel[ROW_BLUE], b, 0); }
+        room_r = split_side_room(cap, hr); room_b = split_side_room(cap, hb);
+    } else {
+        /* Free-for-all: total slots minus humans. Grinder is two-player co-op as the game has it:
+         * no bot or one, guest or not; showing 1 is not saved, Off is. */
+        room_r = grinder ? 1 : split_ffa_room(total_cap(), humans());
     }
+    u->mask = mask;
+    int new_r = split_bots_pick(saved_r, u->cur[ROW_RED], r, room_r);
+    int new_b = team ? split_bots_pick(saved_b, u->cur[ROW_BLUE], b, room_b) : saved_b;
+    int show_r = split_bots_shown(new_r, room_r), show_b = split_bots_shown(new_b, room_b);
+    if (r != show_r) barrel_select(u->barrel[ROW_RED], show_r, 0);
+    if (team && b != show_b) barrel_select(u->barrel[ROW_BLUE], show_b, 0);
     {   /* The Bot Skill row focused: its one-line description replaces the screen's (see ma2_bots_desc_override). */
         uint32_t sb = u->barrel[ROW_SKILL];
         /* focus: the game shows a barrel's step arrows only while it has focus (sub_00212113); +0x74 bit 3 stays set */
@@ -1127,8 +1430,9 @@ int ma2_bots_newgame_update(uint32_t menu) {
                 if (!valid_widget(cb)) continue;
                 barrel_arrows(cb, &ca, &cr);
                 if (!((valid_widget(ca) && (MEM32(ca + 0x74) & 2)) || (valid_widget(cr) && (MEM32(cr + 0x74) & 2)))) continue;
-                int text = team ? MA2_TEXT_DESC_TEAM_ROWS : g_ui_gametype == 6 ? MA2_TEXT_DESC_GRINDER_ROW : MA2_TEXT_DESC_FFA_ROW;
+                int text = team ? MA2_TEXT_DESC_TEAM_ROWS : grinder ? MA2_TEXT_DESC_GRINDER_ROW : MA2_TEXT_DESC_FFA_ROW;
                 w = ma2_bot_text(text, bots_language());
+                if (text == MA2_TEXT_DESC_FFA_ROW) w = ffa_row_text(w, room_r);   /* split screen: "up to 10" with a guest */
             }
         }
         static int had;
@@ -1138,12 +1442,21 @@ int ma2_bots_newgame_update(uint32_t menu) {
         g_desc_widget = w && valid_widget(u->desc) ? u->desc : 0;
         g_desc_text = g_desc_widget ? ma2_pc_wide(w) : 0;
     }
-    if (r != u->cur[ROW_RED] || b != u->cur[ROW_BLUE] || s != u->cur[ROW_SKILL]) {
-        if (team) c.red = r; else c.ffa = r;
-        c.blue = b; c.skill = s;
+    if (new_r != saved_r || (team && new_b != saved_b) || s != u->cur[ROW_SKILL]) {
+        if (team) c.red = new_r; else c.ffa = new_r;
+        if (team) c.blue = new_b;
+        c.skill = s;
         ma2_bots_config_set(&c);
-        u->cur[ROW_RED] = r; u->cur[ROW_BLUE] = b; u->cur[ROW_SKILL] = s;
     }
+    if (show_r != u->cur[ROW_RED] || show_b != u->cur[ROW_BLUE]) {
+        static int last = -1; int key = show_r | show_b << 8 | (int)mask << 16 | team << 24;
+        if (key != last && (getenv("RECOMP_BOT_DIAG") || (mask & (mask - 1)))) {   /* always with a guest in (proof) */
+            last = key;
+            fprintf(stderr, "[BOT-UI] rows %s: shown %d/%d (saved %d/%d, room %d/%d, humans mask %X)\n", team ? "team" : grinder ? "grinder" : "ffa",
+                    show_r, show_b, new_r, new_b, room_r, room_b, mask);
+        }
+    }
+    u->cur[ROW_RED] = show_r; u->cur[ROW_BLUE] = show_b; u->cur[ROW_SKILL] = s;
 
     /* Layout: stack under the lowest visible original row (29 px pitch). */
     static const unsigned original_rows[] = { 0x88, 0x74, 0x70, 0x84, 0x80, 0x7C, 0x78 };  /* 800,100,200,300,400,600,500 */

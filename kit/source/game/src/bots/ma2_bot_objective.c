@@ -8,6 +8,7 @@ static uint32_t vcall1(uint32_t obj, uint32_t slot, uint32_t arg, uint32_t ret_s
     if (ok) *ok = 0;
     if (!gva_ok(obj, 4)) return 0;
     uint32_t vt = MEM32(obj);
+    if (bot_dead_entity(obj, vt, slot, ret_site)) return 0;          /* a destroyed entity (ma2_bots_core.c) */
     if (!gva_ok(vt, slot + 4)) return 0;
     recomp_func_t f = resolve(MEM32(vt + slot));
     if (!f) return 0;
@@ -127,6 +128,7 @@ static void objective_diag(void)
 static struct {
     double refresh, update, log; int n;
     uint32_t ent[OBJ_MAX_ENTS]; int kind[OBJ_MAX_ENTS], nation[OBJ_MAX_ENTS];
+    uint32_t vt[OBJ_MAX_ENTS], uid[OBJ_MAX_ENTS];   /* EntStamp: the entity's vtable and uid when it was listed */
     uint32_t cls_flag, cls_core, cls_base, cls_cp, cls_trig, cls_bld;
     uint32_t trig[OBJ_MAX_ENTS];          /* checkpoint: its MATriggerMenuActivate terminal */
     double dwell[MAX_BOTS]; uint32_t dwell_trig[MAX_BOTS];
@@ -201,6 +203,7 @@ static void objective_refresh(void)
         for (int o = 0; o < old_n; o++)
             if (old_ent[o] == e) { g_obj.last_state[i] = old_state[o]; g_obj.last_carrier[i] = old_carrier[o]; g_obj.last_owner[i] = old_owner[o]; g_obj.last_hp[i] = old_hp[o]; break; }
         g_obj.ent[i] = e; g_obj.kind[i] = k; g_obj.trig[i] = 0;
+        g_obj.vt[i] = MEM32(e); g_obj.uid[i] = MEM32(e + 0x2C);
         g_obj.nation[i] = nat;
     }
     /* Check-It terminals: MATriggerMenuActivate +0xE0 = uid of its MACheckpoint (sub_14A377). */
@@ -326,6 +329,18 @@ static void objective_update(Ma2World *w)
     } else g_obj.n = 0;
     if (w->time < g_bw_t - 1.0) g_nbw = 0;                     /* a new match: entities are new */
     g_bw_t = w->time;
+    /* EntStamp: the list holds entity pointers for up to 5 s, and the game deletes a Base War building the moment it is
+     * destroyed. The class id at +0x28 survives the destructor, so the class test below took the freed building for a
+     * live one and its hit-point read ran through the dead vtable (the Rush Hour Base War freeze). An entry whose
+     * vtable or uid is no longer what was listed is gone: list the live tree again now. */
+    if (ent_stamp_on())
+        for (int i = 0; i < g_obj.n; i++) {
+            uint32_t e = g_obj.ent[i];
+            if (ent_same(e, g_obj.vt[i], g_obj.uid[i])) continue;
+            ent_stale_note("objective", e, g_obj.vt[i], g_obj.uid[i]);
+            objective_refresh(); g_obj.refresh = w->time;
+            break;
+        }
     w->nobjectives = 0;
     for (int i = 0; i < g_obj.n && w->nobjectives < MA2_BOT_MAX_OBJECTIVES; i++) {
         uint32_t e = g_obj.ent[i];

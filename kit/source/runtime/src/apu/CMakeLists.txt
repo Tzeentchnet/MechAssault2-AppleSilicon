@@ -12,6 +12,11 @@ add_library(xbox_apu STATIC
     apu_dsp_runtime.c
     dsp/interp/dsp_cpu.c
     dsp/dsp_dma.c
+    native/dsp_params.c
+    native/dsp_blocks.c
+    native/dsp_reverb.c
+    native/dsp_ep_mix.c
+    native/dsp_native.c
     apu_mmio_hook.c
 )
 

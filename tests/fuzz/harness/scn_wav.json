@@ -1,0 +1,11 @@
+{
+  "about": "scenario audio clips: parse_wav, then XAudio2 voice create + buffer submit (not started)",
+  "kind": "cpp",
+  "src": "scn_wav.cpp",
+  "slices": [["kit/source/game/src/scenario/ma2_scenario_audio.cpp", ["parse_wav"]]],
+  "libs": ["xaudio2.lib", "ole32.lib"],
+  "max_len": 65536,
+  "max_seed_bytes": 65536,
+  "timeout": 20,
+  "seed_globs": ["**/*.wav"]
+}

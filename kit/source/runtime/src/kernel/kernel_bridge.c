@@ -30,6 +30,7 @@
 #include "guest_vmem.h"
 #include "xbox_memory_layout.h"
 #include "recomp_icall_feedback.h"
+#include "../platform/pc_wine.h"       /* Wine/Proton: in-process naps */
 #include "../platform/pc_cpu_topo.h"   /* T1-0: thread roles for [PERF-CPU] */
 #if defined(__aarch64__) && !defined(_WIN32)
 #include "../platform/posix_mmio.h"
@@ -471,12 +472,15 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
 static void bridge_run_thread_inline(recomp_func_t fn, uint32_t ctx1,
                                      uint32_t ctx2)
 {
+    /* The stdcall start routine pops its return address and both arguments
+     * itself (ret 8), so restore esp rather than adding 12 a second time. */
+    uint32_t saved_esp = g_esp;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = ctx2;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = ctx1;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
     g_seh_ebp = g_esp;
     fn();
-    g_esp += 12;
+    g_esp = saved_esp;
 }
 
 void guest_cpu_join(void);
@@ -625,12 +629,14 @@ static void bridge_PsCreateSystemThreadEx(void)
             if (is_first_call && xbox_handle_ptr)
                 BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0001;
             if (is_first_call) {
-                /* Main game thread: run directly, inheriting register state */
+                /* Main game thread: run directly, inheriting register state.
+                 * The routine pops its own return address and arguments. */
+                uint32_t saved_esp = g_esp;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context2;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context1;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
                 fn();
-                g_esp += 12;
+                g_esp = saved_esp;
                 fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: main thread returned (g_eax=0x%08X)\n", g_eax);
                 fflush(stderr);
             } else {
@@ -718,6 +724,7 @@ static void bridge_PsCreateSystemThreadEx(void)
 static void bridge_note_async_handle(uint32_t token);
 static void bridge_forget_async_handle(uint32_t token);
 static int  bridge_handle_is_async(uint32_t token);
+static void xwb_read_drain(uint32_t token);   /* XwbRead: wait for this handle's reads */
 
 /* Handle-table helpers; defined further below. Xbox memory slots are 32-bit
  * but native HANDLEs are 64-bit pointers, so handles are kept in a table and
@@ -831,6 +838,10 @@ static unsigned save_probe_kind(HANDLE file)
     DWORD count=GetFinalPathNameByHandleW(file,path,1024,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
     if(count && count<1024){
         WCHAR *name=wcsrchr(path,L'\\');name=name?name+1:path;
+        {   /* an atomic save's shadow, <name>.<n>.ma2tmp (kernel_file.c): classify it by <name> */
+            size_t n=wcslen(name);WCHAR *dot;
+            if(n>7 && !_wcsicmp(name+n-7,L".ma2tmp")){name[n-7]=0;if((dot=wcsrchr(name,L'.'))!=NULL)*dot=0;}
+        }
         if(!_wcsicmp(name,L"MASave.sav"))kind=SAVE_PROBE_PROFILE;
         else if(!_wcsicmp(name,L"MASaveGame.wdf")){
             kind=SAVE_PROBE_WDF;
@@ -1047,14 +1058,14 @@ static void bridge_NtClose(void)
     }
 
     bridge_forget_async_handle(raw_handle);
+    xwb_read_drain(raw_handle);   /* 1.2.5 XwbRead: a read still pending on this handle lands before it closes */
 
     /* Close real handles but skip fake/synthetic ones */
     if (raw_handle && raw_handle != 0xDEAD0001u && raw_handle != 0xBEEF0010u) {
         HANDLE h = bridge_take_handle(raw_handle);
         if (h && h != INVALID_HANDLE_VALUE) {
-            xbox_dir_context_drop(h);
             uint64_t save_started=save_probe_io_begin(h);
-            BOOL closed=CloseHandle(h);
+            BOOL closed=xbox_file_close(h);     /* drops a directory search; commits an atomic save (kernel_file.c) */
             save_probe_io_end(SAVE_PROBE_CLOSE,h,save_started,0,0,
                 closed?0:0xC0000001u,closed?0:(int64_t)GetLastError());
         }
@@ -1223,6 +1234,15 @@ static void bridge_NtAllocateVirtualMemory(void)
                 base_hint, size, alloc_type, protect);
         fflush(stderr);
     }
+    {   /* RECOMP_HEAP_TRACE: big virtual allocations, to tell reserves from real use */
+        static int trace = -1;
+        if (trace < 0) { const char *v = getenv("RECOMP_HEAP_TRACE"); trace = v && *v && *v != '0'; }
+        if (trace && size >= 64 * 1024) {
+            fprintf(stderr, "[HEAP-VM] alloc base=0x%08X size=%u type=0x%X prot=0x%X caller %08X\n",
+                    base_hint, size, alloc_type, protect, g_xbox_kernel_caller);
+            fflush(stderr);
+        }
+    }
 
     /* RECOMP_EXT_VMA: a request for a specific address above the RAM mirrors
      * gets exactly that address, or a failure the caller can act on. The heap
@@ -1333,6 +1353,21 @@ static void bridge_NtAllocateVirtualMemory(void)
      * two. This clamp is enough for a title that reserves generously and
      * commits little, and it fails loudly and later rather than silently and
      * at startup if one does not. */
+    /* A heap segment's reservation the heap cannot spare: refused, and the
+     * title's heap asks again for half (see xbox_HeapSegmentPolicy). Only for
+     * the call sites the title registered, so nothing else sees a refusal. */
+    if ((alloc_type & 0x3000) == 0x2000 && base_hint == 0 &&
+        xbox_HeapRefuseSegment(size, g_xbox_kernel_caller)) {
+        g_eax = 0xC0000017u; /* STATUS_NO_MEMORY */
+        return;
+    }
+    /* A reservation covers whole pages, and the size written back says so, as
+     * on the console. The heap's halving retry asks for sizes like 1572160
+     * bytes; without this the segment would end mid-page and the rest of that
+     * page could go to someone else. Every other reservation seen is a page
+     * multiple already. */
+    if ((alloc_type & 0x3000) == 0x2000 && size <= 0xFFFFF000u)
+        size = (size + 0xFFFu) & ~0xFFFu;
     uint32_t xbox_va = xbox_HeapAlloc(size, 4096);
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         /* A pure reservation too big for the heap. Take it from the mapped
@@ -1654,6 +1689,18 @@ static void bridge_ExQueryNonVolatileSetting(void)
         value_length,
         result_va ? (PULONG)&BRIDGE_MEM32(result_va) : NULL);
 
+    /* RECOMP_LANG_TRACE=1: who asks for the language, and when. The XDK's XGetLanguage keeps a
+     * standard frame, so [ebp+4] is its caller in the title. */
+    if (value_index == XC_LANGUAGE) {
+        static int trace = -1;
+        if (trace < 0) { const char *e = getenv("RECOMP_LANG_TRACE"); trace = e && *e && *e != '0'; }
+        if (trace) {
+            extern RECOMP_TLS uint32_t g_ebp;
+            fprintf(stderr, "[LANG] XC_LANGUAGE=%u asked from %08X (via %08X) t=%lu ms\n",
+                (unsigned)xbox_get_language(), g_ebp ? BRIDGE_MEM32(g_ebp + 4) : 0u,
+                BRIDGE_MEM32(g_esp - 4), (unsigned long)GetTickCount());
+        }
+    }
     g_eax = (uint32_t)st;
 }
 
@@ -3041,6 +3088,7 @@ static long long kernel_timer_deadline_ms(long long due_100ns, long long now)
 
 static void kernel_timer_wait(HANDLE *timer)
 {
+    if (pc_wine_nap(10000)) return;   /* Wine/Proton: one millisecond in-process (pc_wine.h); a timer there waits longer */
     if (*timer) {
         LARGE_INTEGER due;
         due.QuadPart = -10000;  /* one millisecond, relative, one-shot */
@@ -3384,20 +3432,29 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
 #define BRIDGE_HANDLE_MASK 0x00FFFFFFu
 #define BRIDGE_HANDLE_MAX  16384
 static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
+/* Slots are claimed and released on many threads (the title's, I/O and
+ * worker threads). Unlocked, two threads could claim the same free slot: one
+ * handle overwrote the other, and a wait or close went to the wrong object.
+ * Lookups by token read one pointer and need no lock. */
+static SRWLOCK s_handle_lock = SRWLOCK_INIT;
 
 static uint32_t bridge_handle_token(HANDLE h)
 {
     int i;
+    uint32_t token = 0;
     if (!h || h == INVALID_HANDLE_VALUE) return 0;
-    for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
-        if (s_handle_table[i] == h) return BRIDGE_HANDLE_TAG | (uint32_t)i;
-    for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
+    AcquireSRWLockExclusive(&s_handle_lock);
+    for (i = 1; i < BRIDGE_HANDLE_MAX && !token; i++)
+        if (s_handle_table[i] == h) token = BRIDGE_HANDLE_TAG | (uint32_t)i;
+    for (i = 1; i < BRIDGE_HANDLE_MAX && !token; i++)
         if (s_handle_table[i] == NULL) {
             s_handle_table[i] = h;
-            return BRIDGE_HANDLE_TAG | (uint32_t)i;
+            token = BRIDGE_HANDLE_TAG | (uint32_t)i;
         }
-    fprintf(stderr, "  [BRIDGE] handle table full\n");
-    return 0;
+    ReleaseSRWLockExclusive(&s_handle_lock);
+    if (!token)
+        fprintf(stderr, "  [BRIDGE] handle table full\n");
+    return token;
 }
 
 /* Store a native HANDLE into a 32-bit Xbox memory slot (as a token). */
@@ -3468,8 +3525,11 @@ static HANDLE bridge_take_handle(uint32_t token)
     if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
         uint32_t i = token & BRIDGE_HANDLE_MASK;
         if (i > 0 && i < BRIDGE_HANDLE_MAX) {
-            HANDLE h = s_handle_table[i];
+            HANDLE h;
+            AcquireSRWLockExclusive(&s_handle_lock);
+            h = s_handle_table[i];
             s_handle_table[i] = NULL;
+            ReleaseSRWLockExclusive(&s_handle_lock);
             return h;
         }
     }
@@ -3768,13 +3828,16 @@ static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
     if (!fn) fn = recomp_lookup_manual(apc_routine);
     if (!fn) fn = recomp_lookup_kernel(apc_routine);
     if (fn) {
-        /* VOID ApcRoutine(PVOID ApcContext, PIO_STATUS_BLOCK, ULONG) */
+        /* VOID ApcRoutine(PVOID ApcContext, PIO_STATUS_BLOCK, ULONG).
+         * stdcall: the routine (game code or a kernel thunk) pops the return
+         * address and all three arguments, so restore esp, don't add to it. */
+        uint32_t saved_esp = g_esp;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = iostatus;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = apc_context;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;   /* dummy return address */
         fn();
-        g_esp += 12;
+        g_esp = saved_esp;
     } else {
         uint32_t ord = 0;
         if (apc_routine >= KERNEL_VA_BASE && apc_routine < KERNEL_VA_END) {
@@ -3956,44 +4019,64 @@ static void bridge_RtlUnwind(void)
  */
 #define BRIDGE_ASYNC_MAX 64
 static uint32_t g_async_handles[BRIDGE_ASYNC_MAX];
+/* Files are opened and closed on several threads; unlocked, two opens could
+ * take the same free entry and one handle lost its async mark. */
+static SRWLOCK g_async_lock = SRWLOCK_INIT;
 
 static void bridge_note_async_handle(uint32_t token)
 {
     int i;
     if (!token)
         return;
+    AcquireSRWLockExclusive(&g_async_lock);
     for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
         if (g_async_handles[i] == token)
-            return;
+            goto done;
     for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (!g_async_handles[i]) { g_async_handles[i] = token; return; }
+        if (!g_async_handles[i]) { g_async_handles[i] = token; break; }
+done:
+    ReleaseSRWLockExclusive(&g_async_lock);
 }
 
 static void bridge_forget_async_handle(uint32_t token)
 {
     int i;
+    AcquireSRWLockExclusive(&g_async_lock);
     for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (g_async_handles[i] == token) { g_async_handles[i] = 0; return; }
+        if (g_async_handles[i] == token) { g_async_handles[i] = 0; break; }
+    ReleaseSRWLockExclusive(&g_async_lock);
 }
 
 static int bridge_handle_is_async(uint32_t token)
 {
-    int i;
+    int i, found = 0;
     if (!token)
         return 0;
-    for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
+    AcquireSRWLockShared(&g_async_lock);
+    for (i = 0; i < BRIDGE_ASYNC_MAX && !found; i++)
         if (g_async_handles[i] == token)
-            return 1;
-    return 0;
+            found = 1;
+    ReleaseSRWLockShared(&g_async_lock);
+    return found;
 }
 
-/* Off unless RECOMP_ASYNC_IO is set, so the two behaviours stay comparable
- * rather than one being swapped in blind. */
+/* On when RECOMP_ASYNC_IO is set (main.c sets it to 1 when it is not), off
+ * only in hosts that never set it. The value is not obeyed: the game needs
+ * the pending answers (1.2.4: with them off it hangs in the intro movie,
+ * MAIntro.bik, no frame for 30 s), so RECOMP_ASYNC_IO=0 / off / false / no
+ * keeps them on and says so once (env_switch.h reads the value). Up to 1.2.3
+ * the same value turned them on without a word. */
+#include "env_switch.h"
 static int bridge_async_io_enabled(void)
 {
     static int on = -1;
-    if (on < 0)
-        on = getenv("RECOMP_ASYNC_IO") ? 1 : 0;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_ASYNC_IO");
+        on = v != NULL;
+        if (v && !env_switch_on(v))
+            fprintf(stderr, "[ASYNC-IO] RECOMP_ASYNC_IO=%s is ignored: asynchronous reads and writes stay on "
+                            "(the game hangs without them)\n", v);
+    }
     return on;
 }
 
@@ -4121,11 +4204,15 @@ static BOOL CALLBACK xwb_done_init(PINIT_ONCE once, PVOID param, PVOID *context)
     }
     return TRUE;
 }
+static void xwb_done_start(void)
+{
+    InitOnceExecuteOnce(&g_xwb_done_once, xwb_done_init, NULL, NULL);
+}
 /* 1 = queued (the status block reads STATUS_PENDING until then); 0 = full or no thread: complete now */
 static int xwb_defer(uint32_t ios_va, uint32_t status, uint32_t info)
 {
     int ok = 0;
-    InitOnceExecuteOnce(&g_xwb_done_once, xwb_done_init, NULL, NULL);
+    xwb_done_start();
     if (!g_xwb_done_ev || InterlockedCompareExchange(&g_xwb_done_stop, 0, 0))
         return 0;
     AcquireSRWLockExclusive(&g_xwb_done_lock);
@@ -4137,6 +4224,136 @@ static int xwb_defer(uint32_t ios_va, uint32_t status, uint32_t info)
     }
     ReleaseSRWLockExclusive(&g_xwb_done_lock);
     if (ok) SetEvent(g_xwb_done_ev);
+    return ok;
+}
+
+/* XwbRead (1.2.5, issue #5; default on, RECOMP_XWB_ASYNC_READ=0 off): under XwbDefer's conditions the read itself is
+ * done off the game thread too. XACT streams wave banks from the game thread, and every guest read ran there
+ * synchronously: on our PC a busy disk held one 18 KB Music.DVDxwb packet read for 458 ms, and the game stood still for
+ * that frame ([FILE] slow read + [HITCH] dt=461.7ms, Mission_01b 12-07; the earlier 191 ms spike's [HITCH-S] stacks show
+ * the game thread in NtReadFile under sub_002BD0D4). The status block reads STATUS_PENDING, as on the console while the
+ * DVD reads; one reader thread does the reads in the order asked (on a duplicate of the handle) and completes each at the
+ * end of its read, or XwbDefer's few ms after the request when the read is quicker. A slow disk now delays a packet of
+ * the stream instead of the frame. RECOMP_IO_TRACE keeps the inline read (its trace prints the bytes read). */
+static int xwb_async_read_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RECOMP_XWB_ASYNC_READ"); on = !(e && *e == '0') && !getenv("RECOMP_IO_TRACE"); }
+    return on;
+}
+#define XWB_READ_MAX 64
+static struct { HANDLE file; uint32_t token, ios_va, length; uint8_t *buffer; uint64_t offset; ULONGLONG due; } g_xwb_read[XWB_READ_MAX];
+static unsigned g_xwb_read_head, g_xwb_read_n;
+static uint32_t g_xwb_read_busy;   /* the token being read now (0 = none) */
+static SRWLOCK g_xwb_read_lock = SRWLOCK_INIT;
+static HANDLE g_xwb_read_ev;
+static HANDLE g_xwb_read_thread;
+static volatile LONG g_xwb_read_stop;
+static INIT_ONCE g_xwb_read_once = INIT_ONCE_STATIC_INIT;
+/* NtClose of a bank handle (game thread): the guest may free the buffers of its pending reads once the handle is
+ * closed, so wait until none is queued or being read (as NT completes a file object's I/O before it goes away).
+ * At most 5 s; then the close goes ahead and says so once. */
+static void xwb_read_drain(uint32_t token)
+{
+    if (!g_xwb_read_ev || !token) return;
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        int pending = 0;
+        AcquireSRWLockExclusive(&g_xwb_read_lock);
+        pending = g_xwb_read_busy == token;
+        for (unsigned k = 0; k < g_xwb_read_n && !pending; k++)
+            if (g_xwb_read[(g_xwb_read_head + k) % XWB_READ_MAX].token == token) pending = 1;
+        ReleaseSRWLockExclusive(&g_xwb_read_lock);
+        if (!pending) {
+            ULONGLONG waited = GetTickCount64() - start;
+            static LONG shown;
+            if (waited && InterlockedIncrement(&shown) <= 5)
+                fprintf(stderr, "[XWB-READ] handle %X closed after its pending read landed (%llu ms)\n", token, waited);
+            return;
+        }
+        if (GetTickCount64() - start > 5000) {
+            static LONG logged; if (!InterlockedExchange(&logged, 1)) fprintf(stderr, "[XWB-READ] handle %X closed with a read still pending after 5 s\n", token);
+            return;
+        }
+        Sleep(1);
+    }
+}
+static DWORD WINAPI xwb_read_thread(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(g_xwb_read_ev, INFINITE);
+        for (;;) {
+            AcquireSRWLockExclusive(&g_xwb_read_lock);
+            if (!g_xwb_read_n) {
+                ReleaseSRWLockExclusive(&g_xwb_read_lock);
+                if (InterlockedCompareExchange(&g_xwb_read_stop, 0, 0)) return 0;
+                break;
+            }
+            HANDLE file = g_xwb_read[g_xwb_read_head].file; uint32_t token = g_xwb_read[g_xwb_read_head].token;
+            uint32_t ios_va = g_xwb_read[g_xwb_read_head].ios_va, length = g_xwb_read[g_xwb_read_head].length;
+            uint8_t *buffer = g_xwb_read[g_xwb_read_head].buffer; uint64_t offset = g_xwb_read[g_xwb_read_head].offset;
+            ULONGLONG due = g_xwb_read[g_xwb_read_head].due;
+            g_xwb_read_head = (g_xwb_read_head + 1) % XWB_READ_MAX; g_xwb_read_n--;
+            g_xwb_read_busy = token;
+            ReleaseSRWLockExclusive(&g_xwb_read_lock);
+            XBOX_IO_STATUS_BLOCK ios; LARGE_INTEGER off; off.QuadPart = (LONGLONG)offset;
+            memset(&ios, 0, sizeof(ios));
+            xbox_NtReadFile(file, NULL, NULL, NULL, &ios, buffer, length, &off);
+            CloseHandle(file);
+            if (ios.Information) xwb_after_read(token, offset, buffer, (uint32_t)ios.Information);
+            int queued = 0;
+            if (GetTickCount64() < due) {   /* quicker than XwbDefer's delay: complete at the same moment as before */
+                AcquireSRWLockExclusive(&g_xwb_done_lock);
+                if (g_xwb_done_n < XWB_DONE_MAX) {
+                    g_xwb_done[g_xwb_done_n].ios_va = ios_va; g_xwb_done[g_xwb_done_n].status = (uint32_t)ios.Status;
+                    g_xwb_done[g_xwb_done_n].info = (uint32_t)ios.Information; g_xwb_done[g_xwb_done_n].due = due;
+                    g_xwb_done_n++; queued = 1;
+                }
+                ReleaseSRWLockExclusive(&g_xwb_done_lock);
+                if (queued) SetEvent(g_xwb_done_ev);
+            }
+            if (!queued) {
+                BRIDGE_MEM32(ios_va + 4) = (uint32_t)ios.Information;
+                MemoryBarrier();
+                InterlockedExchange((volatile LONG *)&BRIDGE_MEM32(ios_va), (LONG)ios.Status);
+            }
+            AcquireSRWLockExclusive(&g_xwb_read_lock); g_xwb_read_busy = 0; ReleaseSRWLockExclusive(&g_xwb_read_lock);
+        }
+    }
+}
+static BOOL CALLBACK xwb_read_init(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+    (void)once; (void)param; (void)context;
+    InterlockedExchange(&g_xwb_read_stop, 0);
+    g_xwb_read_ev = g_xwb_done_ev ? CreateEventW(NULL, FALSE, FALSE, NULL) : NULL;
+    g_xwb_read_thread = g_xwb_read_ev ? CreateThread(NULL, 0, xwb_read_thread, NULL, 0, NULL) : NULL;
+    if (!g_xwb_read_thread && g_xwb_read_ev) { CloseHandle(g_xwb_read_ev); g_xwb_read_ev = NULL; }
+    if (g_xwb_read_ev) fprintf(stderr, "[XWB-READ] wave bank stream reads run off the game thread\n");
+    return TRUE;
+}
+/* 1 = queued (STATUS_PENDING in the status block until the reader completes it); 0 = read inline as before */
+static int xwb_read_async(HANDLE handle, uint32_t token, uint8_t *buffer, uint32_t length, uint64_t offset, uint32_t ios_va)
+{
+    int ok = 0;
+    /* Before, not inside, xwb_read_init: the POSIX InitOnceExecuteOnce must not nest. */
+    xwb_done_start();
+    InitOnceExecuteOnce(&g_xwb_read_once, xwb_read_init, NULL, NULL);
+    if (InterlockedCompareExchange(&g_xwb_read_stop, 0, 0)) return 0;
+    if (!g_xwb_read_ev || !ios_va) return 0;
+    HANDLE dup = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) return 0;
+    AcquireSRWLockExclusive(&g_xwb_read_lock);
+    if (g_xwb_read_n < XWB_READ_MAX) {
+        unsigned i = (g_xwb_read_head + g_xwb_read_n) % XWB_READ_MAX;
+        g_xwb_read[i].file = dup; g_xwb_read[i].token = token; g_xwb_read[i].ios_va = ios_va; g_xwb_read[i].length = length;
+        g_xwb_read[i].buffer = buffer; g_xwb_read[i].offset = offset;
+        g_xwb_read[i].due = GetTickCount64() + (ULONGLONG)xwb_defer_ms();
+        BRIDGE_MEM32(ios_va + 4) = 0; BRIDGE_MEM32(ios_va) = STATUS_PENDING;
+        g_xwb_read_n++; ok = 1;
+    }
+    ReleaseSRWLockExclusive(&g_xwb_read_lock);
+    if (ok) SetEvent(g_xwb_read_ev); else CloseHandle(dup);
     return ok;
 }
 
@@ -4176,9 +4393,24 @@ static int xwb_done_quiesce(void)
     return 1;
 }
 
+/* Stops the reader first: it hands quick reads to the completion thread. */
+static int xwb_read_quiesce(void)
+{
+    if (!g_xwb_read_thread) return 1;
+    InterlockedExchange(&g_xwb_read_stop, 1);
+    if (!g_xwb_read_ev || !SetEvent(g_xwb_read_ev) ||
+        WaitForSingleObject(g_xwb_read_thread, 5000) != WAIT_OBJECT_0)
+        return 0;
+    CloseHandle(g_xwb_read_thread);
+    CloseHandle(g_xwb_read_ev);
+    g_xwb_read_thread = g_xwb_read_ev = NULL;
+    g_xwb_read_once.Ptr = NULL;
+    return 1;
+}
+
 int xbox_kernel_bridge_quiesce(void)
 {
-    int xwb_ok = xwb_done_quiesce();
+    int xwb_ok = xwb_read_quiesce() && xwb_done_quiesce();
     int timer_ok = kernel_timer_quiesce();
     return xwb_ok && timer_ok;
 }
@@ -4205,6 +4437,13 @@ static void bridge_NtReadFile(void)
         off.LowPart  = BRIDGE_MEM32(offset_va);
         off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
         poff = &off;
+    }
+    /* XwbRead (above): a streaming wave bank read, under XwbDefer's conditions, is read off the game thread */
+    if (xwb_async_read_on() && xwb_pad_on() && xwb_defer_ms() > 0 && poff && off.QuadPart > 0 && iostatus && length &&
+        !STACK_ARG(1) && !STACK_ARG(2) && xwb_is_bank(STACK_ARG(0)) && bridge_handle_is_async(STACK_ARG(0)) &&
+        xwb_read_async(handle, STACK_ARG(0), (uint8_t *)XBOX_TO_NATIVE(buffer_va), length, (uint64_t)off.QuadPart, iostatus)) {
+        g_eax = STATUS_PENDING;
+        return;
     }
     g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
                 XBOX_TO_NATIVE(buffer_va), length, poff);
@@ -4988,11 +5227,14 @@ static void bridge_IoCreateDevice(void)
  * BOOLEAN KeCancelTimer(PKTIMER Timer) -- returns whether it was set. */
 static void bridge_KeCancelTimer(void)
 {
-/* Both halves: the shadow object this runtime keeps, and the firing
-     * table above, or a cancelled timer keeps calling its DPC. */
+/* The firing table above is the only timer state for a guest KTIMER:
+     * kernel_set_timer never arms the host XBOX_KTIMER path. Calling
+     * xbox_KeCancelTimer on the guest object read guest bytes as a host
+     * struct (Inserted, win32_timer), so it could report an unarmed timer as
+     * armed, pass a garbage handle to DeleteTimerQueueTimer and zero the
+     * guest header. */
     uint32_t timer_va = STACK_ARG(0);
-    int armed = xbox_kernel_cancel_timer(timer_va);
-    g_eax = (uint32_t)xbox_KeCancelTimer(XBOX_TO_NATIVE(timer_va)) || armed;
+    g_eax = (uint32_t)xbox_kernel_cancel_timer(timer_va);
 }
 
 /* ── KeDisconnectInterrupt (ordinal 100, 1 arg) */
@@ -6003,6 +6245,7 @@ static void bridge_NtDuplicateObject(void)
         g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
         return;
     }
+    xbox_file_handle_duplicated(src, dup, (opts & DUPLICATE_CLOSE_SOURCE) != 0);   /* atomic saves count handles */
     bridge_write_handle(target_va, dup);
     g_eax = 0;
 }
@@ -8691,11 +8934,12 @@ static void bridge_PsCreateSystemThread(void)
             if (is_first_call && xbox_handle_ptr)
                 BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
             if (is_first_call) {
+                uint32_t saved_esp = g_esp;   /* the routine pops its own args */
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context2;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context1;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
                 fn();
-                g_esp += 12;
+                g_esp = saved_esp;
             } else {
                 const char *inline_workers = getenv("RECOMP_WORKERS");
                 uint32_t stack_top;

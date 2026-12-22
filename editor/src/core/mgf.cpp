@@ -47,7 +47,7 @@ bool MgfReader::open(const fs::path& path, std::string* err) {
         if (w[1] != 0xC5735A0Fu || !w[2] || w[2] > 200000 || !w[5] || w[5] > (64u << 20))
             return fail("unknown archive header");
         compressed_ = true;
-        size_ = w[3];
+        size_ = std::min<uint64_t>(w[3], uint64_t(w[2]) * w[5]);   // no more than the blocks can hold
         block_size_ = w[5];
         chunks_.resize(size_t(w[2]) * 3);
         if (_fseeki64(f_, 32, SEEK_SET) || fread(chunks_.data(), 12, w[2], f_) != w[2])
@@ -79,8 +79,11 @@ bool MgfReader::open(const fs::path& path, std::string* err) {
         if (uint32_t(fi) >= nf) return fail("bad file index");
         std::vector<std::string> parts;
         int at = int(i), guard = 0;
+        size_t chars = 0;
         while (at >= 0) {
-            if (uint32_t(at) >= nd || ++guard > 4096) return fail("bad directory ancestry");
+            // Real archives nest a few folders deep; a hostile one can hang a million files under one 4096-deep chain
+            // (minutes and gigabytes of path strings), so the depth and the path length are capped.
+            if (uint32_t(at) >= nd || ++guard > 64 || (chars += row_names[at].size() + 1) > 1024) return fail("bad directory ancestry");
             parts.push_back(row_names[at]);
             at = rows[at][1];
         }
@@ -157,6 +160,8 @@ bool MgfReader::read_file(int index, Bytes& out, std::string* err) {
     const File& f = files_[size_t(index)];
     // A damaged or hostile shared file can name a 4 GB entry: check it fits the archive before allocating.
     if (uint64_t(f.offset()) + f.size() > size_) { if (err) *err = "bad entry " + f.path; return false; }
+    // A compressed archive can claim 4 GB from a few repeated blocks; no MA2 file comes near 512 MB.
+    if (f.size() > (512u << 20)) { if (err) *err = "entry too large " + f.path; return false; }
     out.resize(f.size());
     if (f.size() && !read(f.offset(), f.size(), out.data())) {
         if (err) *err = "cannot read " + f.path;

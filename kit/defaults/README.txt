@@ -4,12 +4,13 @@ MechAssault 2 - PC recompilation, version {{VERSION}} (build {{BUILD}})
 Run "MechAssault 2.exe".
 
 This folder was built on this PC from your own MechAssault 2 disc by the
-MechAssault 2 Recomp Installer: the xboxrecomp toolkit translated the game's
+MechAssault 2 Expanded Installer: the xboxrecomp toolkit translated the game's
 Xbox program to C, the PC version's fixes and features were applied, and the
 result was compiled here. game_files holds the contents of your disc.
 
   MechAssault 2.exe        the game
   MA2 Scenario Editor.exe  make your own maps and missions
+  MA2 Report.exe           Report a problem: one zip of logs and settings
   game_files\              your disc's files (plus any enhanced textures/videos)
   pc_assets\               PC menus built from your disc, and ready-made
                            graphics shaders
@@ -56,13 +57,14 @@ Bot match recordings: off by default. Turn them on with BotRecorder=1 under
 [Bots] in your pc_settings.ini and each offline bot match then writes a flight
 record of every player's position and input to the Logs folder (about 6 MB a
 minute; the newest 4 are kept, at most 150 MB each). It is only used to find
-and fix bot problems, is never sent anywhere, and holds the game folder path
-(which can include your Windows user name).
+and fix bot problems. Report a problem from the game or the Start menu adds
+the newest one (of a long match, the last 2-3 minutes), with your user name,
+PC name and folder names removed.
 
 
 UPDATING AND UNINSTALLING
 -------------------------
-Updating: run the new "MechAssault 2 Recomp Installer.exe" and choose this
+Updating: run the new "MechAssault 2 Expanded Installer.exe" and choose this
 folder; it offers Update (no disc needed, your saves and settings are kept).
 
 Uninstalling: run the installer; its first page finds this install and offers
@@ -93,18 +95,37 @@ GETTING HELP AND REPORTING A PROBLEM
 ------------------------------------
 First look in Docs\Troubleshooting.txt and Docs\Known issues.txt.
 
-To report a problem: run the installer and press Collect diagnostics on its
-first page (it works even if nothing is installed). It puts one zip file on
-your Desktop with the logs and settings (your Windows user name is removed
-from the text files). Attach that zip at {{MA2_SUPPORT_URL}} and say which
-version you have: the first line of this file. Crash or hang dumps and bot
-recordings are added only if you tick them; do that only when a maintainer
-asks for one.
+To report a problem, use Report a problem. It is in the game's pause menu
+and in Audio settings, in the Start menu ("Report a problem (MechAssault
+2)", made with the game's Start menu shortcut), in the installer (Help >
+Report a problem, and on its Done screen), and in the window that opens
+when the game crashes or stops responding. It makes one zip with the
+logs, settings and PC details; your user name, PC name and personal
+folders are removed, and What's included? lists every file. Say what
+happened if you like, then press Send report. It sends the report to the
+developer and shows a report number to mention if you open an issue.
+Nothing is sent until you press it; sent reports are kept for 60 days.
+Every report is also saved on your PC in
+%LOCALAPPDATA%\MechAssault2\Diagnostics. Save a copy instead, in the
+report window and the installer, saves it there without sending and works
+without internet. If a report cannot be sent, attach the saved zip at
+{{MA2_SUPPORT_URL}} and say which version you have: the first line of this
+file. A report is most useful right after the problem: it holds the logs of
+your last 3 game sessions and only the last 2-3 minutes of a bot match
+recording.
 
 Crash and hang dumps hold the call stack and part of the game's memory at
-that moment (they can include folder paths and your Windows user name), so
-share them only with someone you trust to look into the problem. Nothing is
-ever sent anywhere by the game; delete them whenever you like.
+that moment. The ones in the Logs folder can include folder paths and your
+Windows user name; the copy in a report has your user name, PC name and
+folder names overwritten. Nothing is sent anywhere unless you press Send
+report. Delete the dumps and saved reports whenever you like.
+
+Once per launch the game asks the project's server for the newest version
+number. It sends only the game's own version number: no names, no PC
+details, no settings, no logs. When a newer version is out, the main menu
+shows one line saying so; nothing is downloaded or installed. To turn the
+check off, set [Update] CheckForUpdates=0 in
+%LOCALAPPDATA%\MechAssault2\pc_settings.ini.
 
 
 CUSTOM SCENARIOS
@@ -123,7 +144,7 @@ quote it in bug reports. Guide: Docs\Scenario editor.txt.
 ENHANCED CONTENT (OPTIONAL)
 ---------------------------
 2x/4x enhanced textures and 2x enhanced cutscene videos can be added at any
-time: run "MechAssault 2 Recomp Installer.exe" again, choose this folder and
+time: run "MechAssault 2 Expanded Installer.exe" again, choose this folder and
 tick the parts you want. Video Settings offers each one once it is installed.
 This needs an NVIDIA graphics card with 8 GB or more, an internet connection
 (several GB of AI software are downloaded) and hours of processing. The

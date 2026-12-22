@@ -102,6 +102,16 @@ LONGLONG InterlockedCompareExchange64(volatile LONGLONG *Dest, LONGLONG Exchange
 PVOID InterlockedCompareExchangePointer(PVOID volatile *Dest, PVOID Exchange, PVOID Comparand);
 PVOID InterlockedExchangePointer(PVOID volatile *Dest, PVOID Value);
 #define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#ifndef YieldProcessor
+#if defined(__aarch64__)
+#define YieldProcessor() __asm__ __volatile__("yield" ::: "memory")
+#elif defined(__i386__) || defined(__x86_64__)
+#define YieldProcessor() __builtin_ia32_pause()
+#else
+#define YieldProcessor() __asm__ __volatile__("" ::: "memory")
+#endif
+#endif
+#define _ReturnAddress() __builtin_return_address(0)
 
 /* ---- Critical sections ------------------------------------------------- */
 VOID InitializeCriticalSection(LPCRITICAL_SECTION cs);
@@ -118,9 +128,18 @@ VOID AcquireSRWLockShared(PSRWLOCK lock);
 VOID ReleaseSRWLockShared(PSRWLOCK lock);
 VOID AcquireSRWLockExclusive(PSRWLOCK lock);
 VOID ReleaseSRWLockExclusive(PSRWLOCK lock);
+BOOLEAN TryAcquireSRWLockShared(PSRWLOCK lock);
+BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK lock);
 
 /* ---- One-time initialisation ------------------------------------------- */
 BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, PVOID *context);
+/* Synchronous two-step form: Begin returns *pending TRUE to the one caller that
+ * must initialise and then call Complete; other callers wait for it. Do not mix
+ * with InitOnceExecuteOnce on one INIT_ONCE. flags must be 0 for Begin, and 0 or
+ * INIT_ONCE_INIT_FAILED (the next Begin tries again) for Complete. */
+#define INIT_ONCE_INIT_FAILED 0x00000004u
+BOOL InitOnceBeginInitialize(PINIT_ONCE once, DWORD flags, PBOOL pending, PVOID *context);
+BOOL InitOnceComplete(PINIT_ONCE once, DWORD flags, PVOID context);
 
 /* ---- Condition variables (paired with a CRITICAL_SECTION) ----------- */
 VOID InitializeConditionVariable(PCONDITION_VARIABLE cv);
@@ -177,6 +196,7 @@ HANDLE GetCurrentThread(void);
 HANDLE GetCurrentProcess(void);
 DWORD  GetCurrentProcessId(void);
 BOOL   SetThreadPriority(HANDLE h, int priority);
+BOOL   SetThreadPriorityBoost(HANDLE h, BOOL disableBoost);  /* no POSIX equivalent: accepted, ignored */
 int    GetThreadPriority(HANDLE h);
 VOID   SwitchToThread(void);
 DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);

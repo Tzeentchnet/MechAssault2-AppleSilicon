@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 extern ptrdiff_t g_xbox_mem_offset;
 #define F32(a) (*(float *)(g_xbox_mem_offset+(a)))
 #define U8(a) (*(uint8_t *)(g_xbox_mem_offset+(a)))
@@ -29,8 +30,15 @@ void ma2_draw_distance_fog(float *start,float *end,int value)
     if(fabs((double)*start*scale)>FLT_MAX || (double)*end*scale>FLT_MAX)return;
     *start*=scale;*end*=scale;
 }
+int ma2_seed_drawall(void);   /* scenario/ma2_scenario.c: 1.2.2 install-time shader seed harvest */
 float ma2_pc_lod_distance_squared(float distance_squared)
 {
+    if(ma2_seed_drawall()){
+        /* Seed harvest (nothing is drawn): step every LOD switch through near to far, 250 ms a step, so each LOD
+         * child asks for its shaders. Squared distances for 0, 5, 10, 20, 40, 80, 160, 1000 m and beyond. */
+        static const float step[]={0.f,25.f,100.f,400.f,1600.f,6400.f,25600.f,1e6f,1e12f};
+        return step[(unsigned)(clock()/(CLOCKS_PER_SEC/4))%(sizeof step/sizeof step[0])];
+    }
     int value=pc_setting_get(PC_DRAW_DISTANCE,50);
     if(value==50 || !isfinite(distance_squared) || distance_squared<0)return distance_squared;
     /* NodeSwitchLod uses one squared distance for mesh selection, hysteresis

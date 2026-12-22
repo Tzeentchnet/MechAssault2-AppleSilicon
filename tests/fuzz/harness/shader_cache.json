@@ -1,0 +1,13 @@
+{
+  "about": "shader-seed.pack and cached DXBC files: seed index, D3DReflect check, WARP create",
+  "kind": "c",
+  "src": "shader_cache.c",
+  "slices": [["kit/source/runtime/src/kernel/nv2a_shader_cache.c",
+              ["SeedEntry", "seed_view", "seed_bytes", "seed_index", "seed_count", "open_seed", "seed_compare", "seed_find",
+               "valid_blob", "read_blob"]]],
+  "include": ["kit/source/runtime/src/kernel"],
+  "libs": ["d3d11.lib", "d3dcompiler.lib", "dxguid.lib", "user32.lib"],
+  "max_len": 262144,
+  "timeout": 30,
+  "seed_globs": ["*.pack", "*.bin"]
+}

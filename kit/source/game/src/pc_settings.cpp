@@ -164,6 +164,9 @@ static int window_message(void *window,unsigned message,uintptr_t wparam,intptr_
             message==WM_MBUTTONDOWN?VK_MBUTTON:GET_XBUTTON_WPARAM(wparam)==XBUTTON1?VK_XBUTTON1:VK_XBUTTON2;
         binding_key.store(key);return 1;
     }
+    if(waiting_binding.load()>=0 && message==WM_MOUSEWHEEL && GET_WHEEL_DELTA_WPARAM(wparam)) {   // 1.2.2: the wheel can be bound
+        binding_key.store(GET_WHEEL_DELTA_WPARAM(wparam)>0?PC_VK_WHEEL_UP:PC_VK_WHEEL_DOWN);return 1;
+    }
     if(message==WM_KEYDOWN && !(lparam&(1LL<<30))) {
         if(waiting_binding.load()>=0) {
             binding_key.store((int)wparam);return 1;
@@ -241,6 +244,8 @@ static void key_name(int key,char *name,size_t size)
     if(key==VK_MBUTTON){strcpy_s(name,size,"Middle mouse");return;}
     if(key==VK_XBUTTON1){strcpy_s(name,size,"Mouse 4");return;}
     if(key==VK_XBUTTON2){strcpy_s(name,size,"Mouse 5");return;}
+    if(key==PC_VK_WHEEL_UP){strcpy_s(name,size,"Wheel up");return;}
+    if(key==PC_VK_WHEEL_DOWN){strcpy_s(name,size,"Wheel down");return;}
     UINT scan=MapVirtualKeyA((UINT)key,MAPVK_VK_TO_VSC);
     if(key>=VK_PRIOR && key<=VK_DOWN)scan|=0x100;
     if(!GetKeyNameTextA((LONG)(scan<<16),name,(int)size))snprintf(name,size,"Key %d",key);

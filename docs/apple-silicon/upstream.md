@@ -12,7 +12,7 @@ open pull request.
 
 | Source | Observed revision | Meaning |
 |---|---|---|
-| Local MA2 | [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29) | The upstream 1.1.5 revision this fork's `main` branched from. |
+| Local MA2 | [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29) | The upstream 1.1.5 revision this fork's `main` branched from. 1.2.7 has been merged since: see [MA2 upstream merges](#ma2-upstream-merges). |
 | xboxrecomp v0.18.0 | [`37b61d589168adee3680fabd51805ee81427bf07`](https://github.com/sp00nznet/xboxrecomp/commit/37b61d589168adee3680fabd51805ee81427bf07) | Pinned release commit; also main at survey time, not a promise about future main. |
 | This repository's runtime | [CMake declares 0.9.0](../../kit/source/runtime/CMakeLists.txt) | Not a safe proxy for current upstream. |
 | This repository's trimmed toolkit | [README describes v0.13.0](../../kit/toolkit/README.md) | Contains only selected tools/templates and warns that upstream may have changed. |
@@ -90,6 +90,34 @@ host-layer extension points upstream will accept for downstream SDL3 hosts.
 There was no maintainer response at survey time. It may eventually inform MA2
 host, pad, audio, and presentation boundaries, but cannot block the initial
 inventory.
+
+## MA2 upstream merges
+
+| Merged | Upstream revision | Notes |
+|---|---|---|
+| 2026-12-22 | [`b0b1112`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/b0b111266e048ee7f701df595bc39fc818671621), release 1.2.7 (445 commits after 1.1.5) | The generated code changes: regenerate the private tree and its ABI overlay. |
+
+What 1.2.7 changes on macOS:
+
+- **Audio:** the GP and EP programs run natively (`src/apu/native`) instead of
+  through the DSP56300 interpreter.
+- **Streaming:** wave bank reads run on their own thread. A duplicated POSIX
+  handle shares its file descriptor, so `xbox_NtReadFile` reads at an offset
+  with `pread`; `host_primitives` tests this.
+- **Game fixes in the generated code and `recomp_manual.c`:** damage over time
+  at high frame rates, invalid projectiles, and several freezes and crashes.
+- **Guest heap:** allocation is locked, as several guest threads allocate.
+
+What stays Windows-only: atomic saves (POSIX closes the file as before), split
+screen, the language and prompt pages, the field of view setting, display
+pacing modes 3 and 4, and shaders built during the install (the Metal backend
+keeps its own list). `optional_contracts.c` and the POSIX branches answer the
+new calls with the original game's behaviour.
+
+Two files changed line endings upstream (`xbox_memory_layout.c` to CRLF,
+`xinput_device.c` to LF), which makes Git report the whole file as a conflict.
+Convert all three versions to one line ending, run `git merge-file`, and write
+the result with upstream's ending.
 
 ## Integration rules for this project
 

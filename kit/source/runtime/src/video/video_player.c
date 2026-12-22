@@ -653,6 +653,7 @@ int video_dump_frame_bmp(const char *path)
     fwrite(hdr, 1, sizeof(hdr), f);
 
     line = (uint8_t *)calloc(1, row);
+    if (!line) { fclose(f); return -1; }
     for (y = 0; y < h; y++) {
         const uint8_t *src = g_vp.frame_buf + (size_t)(h - 1 - y) * g_vp.stride;
         for (x = 0; x < w; x++) {          /* BGRA -> BGR */

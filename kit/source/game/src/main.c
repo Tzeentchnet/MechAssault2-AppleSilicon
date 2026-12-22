@@ -41,13 +41,16 @@
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
+#include <intrin.h>   /* 1.1.6: __cpuid for the [LAUNCH] hardware line */
 /* Log privacy (kernel_thunks.c): a path for a log line, with the player's profile folders written as
  * %LOCALAPPDATA% / %APPDATA% / %USERPROFILE% (players post logs publicly). */
 const char *xbox_log_path(const char *path, char *out, size_t size);
 const char *xbox_log_pathw(const wchar_t *path, char *out, size_t size);
 void xbox_log_redact(char *text, size_t size);
 #include "pc_settings.h"
+#include "pc_lang.h"
 #include "pc_storage.h"
+#include "pc_path.h"
 #include "ma2_startup_policy.h"
 #include "ma2_release.h"
 
@@ -57,7 +60,25 @@ void xbox_log_redact(char *text, size_t size);
 /* Native pipeline M0 (2026-10-31): the shared switch reader (env > ini > default) and the CPU
  * topology / thread-role API. pc_cpu_topo.c has no build edge of its own: it compiles here. */
 #include "platform/pc_switch.h"
+#include "platform/pc_wine.h"   /* Wine/Proton facts (own log file, naps) */
 #include "platform/pc_cpu_topo.c"
+/* 1.2.4: the log is written by its own thread (a stalled disk no longer stops the game); no build edge of its
+ * own either: it compiles here. */
+#include "pc_log_async.c"
+/* 1.1.8: the EcoQoS opt-out with its Windows 10 fallback (see the call in main). */
+#include "pc_power_throttle.h"
+static int pc_power_set_throttling(unsigned long mask,void *ctx,unsigned long *err)
+{
+    PROCESS_POWER_THROTTLING_STATE throttling;
+    (void)ctx;
+    memset(&throttling,0,sizeof(throttling));
+    throttling.Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling.ControlMask=mask;
+    throttling.StateMask=0;
+    if(SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&throttling,sizeof(throttling))) return 1;
+    *err=GetLastError();
+    return 0;
+}
 /* T1-2 FastCode switch (declared in recomp_types.h; set once at boot). */
 int g_recomp_fastcode = 0;
 int recomp_dispatch_fast_init(void);
@@ -113,7 +134,43 @@ extern ptrdiff_t g_xbox_mem_offset;
 static BOOL load_xbe(const char *path, void **out_data, size_t *out_size);
 
 static int g_overlay_from_env;   /* RECOMP_GAME_OVERLAY was set before start-up (W-11 skips the asset check) */
-static char g_log_path[MAX_PATH]; /* this run's log file (W-06a crash box) */
+static char g_log_path[PC_PATH_BYTES]; /* this run's log file (W-06a crash box) */
+/* Wine/Proton: every process started from Linux gets Linux's stdin/stdout/stderr as its standard handles, GUI
+ * programs too (dlls/ntdll/unix/env.c get_initial_console). Steam (the journal), Lutris, Heroic, umu, RecompLauncher
+ * and PROTON_LOG=1 hand the game a pipe or a file there, which looked like a test harness redirect: the game wrote no
+ * log of its own, so a crash, freeze or "Report a problem" report from Proton had no game log. Under Wine the game now
+ * writes its own log unless a harness started it (RECOMP_SAVE_DIR: tools/game_run.py, the ma2 MCP tools and the
+ * installer's shader seed harvest set it and read the redirected stream). The redirected stream gets one line naming
+ * the log file. RECOMP_WINE_LOG_FILE=0: follow the redirect.
+ * 1.2.5 (issue #5): on Windows too when stderr is a file in the game's own Logs folder. RecompLauncher sends stderr
+ * to its own mechassault2-pc-recomp.log there and rewrites it on every launch, so a player who started from it had no
+ * dated logs: report 64G4GA held one 40 s run, and the runs the player was asked about were gone. Any other redirect
+ * on Windows (a pipe, or a file elsewhere: release.py's audio check, scripts) is still followed. */
+static int stderr_in_own_logs(void)
+{
+    WCHAR dir[MAX_PATH + 32], err[1024], logs[1024];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (!n || n >= MAX_PATH || !h || h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK) return 0;
+    wcscat(dir, L"\\MechAssault2\\Logs");
+    DWORD a = GetFinalPathNameByHandleW(h, err, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!a || a >= 1024) return 0;
+    HANDLE d = CreateFileW(dir, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (d == INVALID_HANDLE_VALUE) return 0;
+    DWORD b = GetFinalPathNameByHandleW(d, logs, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(d);
+    WCHAR *slash = wcsrchr(err, L'\\');
+    if (!b || b >= 1024 || !slash) return 0;
+    *slash = 0;
+    return _wcsicmp(err, logs) == 0;
+}
+static int own_log_when_redirected(void)
+{
+    const char *e = getenv("RECOMP_WINE_LOG_FILE");
+    if (getenv("RECOMP_SAVE_DIR") || (e && *e == '0')) return 0;
+    return pc_wine() || stderr_in_own_logs();
+}
 static void configure_logging(void)
 {
     DWORD out_type = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
@@ -124,17 +181,13 @@ static void configure_logging(void)
         freopen("CONOUT$", "w", stdout);
         freopen("CONOUT$", "w", stderr);
         freopen("CONIN$", "r", stdin);
-    } else if (out_type != FILE_TYPE_DISK && out_type != FILE_TYPE_PIPE &&
-               err_type != FILE_TYPE_DISK && err_type != FILE_TYPE_PIPE) {
-        char directory[MAX_PATH], path[MAX_PATH];
+    } else if ((out_type != FILE_TYPE_DISK && out_type != FILE_TYPE_PIPE &&
+                err_type != FILE_TYPE_DISK && err_type != FILE_TYPE_PIPE) || own_log_when_redirected()) {
+        char directory[PC_PATH_BYTES], path[PC_PATH_BYTES];
         DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", directory, sizeof(directory));
-        if (!n || n >= sizeof(directory)) {
-            GetModuleFileNameA(NULL, directory, sizeof(directory));
-            char *slash = strrchr(directory, '\\');
-            if (slash) *slash = 0;
-        }
+        if ((!n || n >= sizeof(directory)) && !pc_exe_directory(directory, sizeof(directory))) directory[0] = 0;
         size_t length = strlen(directory);
-        if (length + 40 < sizeof(directory)) {
+        if (length && length + 40 < sizeof(directory)) {   /* no folder: no log file (never \MechAssault2 at the drive root) */
             strcat(directory, "\\MechAssault2");
             CreateDirectoryA(directory, NULL);
             strcat(directory, "\\Logs");
@@ -146,6 +199,10 @@ static void configure_logging(void)
             snprintf(path, sizeof(path), "%s\\%04u%02u%02u-%02u%02u%02u-%lu.log", directory,
                 now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
                 GetCurrentProcessId());
+            if (err_type == FILE_TYPE_DISK || err_type == FILE_TYPE_PIPE) {   /* a launcher's redirect (own_log_when_redirected) */
+                fprintf(stderr, "[LOG] this run's log is %s in the game's Logs folder\n", strrchr(path, '\\') + 1);
+                fflush(stderr);
+            }
             freopen(path, "w", stderr);
             freopen("NUL", "w", stdout);
             snprintf(g_log_path, sizeof(g_log_path), "%s", path);
@@ -153,12 +210,19 @@ static void configure_logging(void)
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    /* 1.2.4 (stall-124): from here stderr goes through the log thread (pc_log_async.c). A line only when it is
+     * off for a reason other than a console. */
+    if (!ma2_log_async_start()) {
+        const char *note = ma2_log_start_note();
+        if (note[0] && strcmp(note, "no stderr") && strncmp(note, "stderr is a console", 19))
+            fprintf(stderr, "[LOG] direct writes, no log thread (%s)\n", note);
+    }
 }
 
 /* pc_switch.h reads pipeline switches from this file after the environment (pipeline M0). It is
  * the settings file configure_pc() resolves; until then, and in lib-only tests, switches read the
  * environment and their defaults only. */
-static char g_pc_switch_ini_path[MAX_PATH];
+static char g_pc_switch_ini_path[PC_PATH_BYTES];
 static int pc_switch_ini_read(const char *section, const char *key, char *out, unsigned out_size)
 {
     if (!g_pc_switch_ini_path[0] || !section || !key || !out || out_size < 2) return 0;
@@ -186,16 +250,24 @@ static int pc_setting(const char *ini, const char *section, const char *key,
 
 static void configure_pc(void)
 {
-    char exe_dir[MAX_PATH], ini[MAX_PATH], layout[24];
-    char *slash;
-    GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
-    slash = strrchr(exe_dir, '\\');
-    if (slash) *slash = 0;
-    SetCurrentDirectoryA(exe_dir);
+    char exe_dir[PC_PATH_BYTES], ini[PC_PATH_BYTES], layout[24];
+    /* 1.2.4: the game enters its folder through the wide calls, and keeps the folder in a buffer sized for UTF-8
+     * (pc_path.h): 1.2.3's GetModuleFileNameA into MAX_PATH bytes cut a long Japanese folder name, so it stayed in the
+     * starting folder and found no pc_assets. ASCII folders: the same folder and the same strings as before. */
+    {
+        wchar_t wide[4096];
+        DWORD n = GetModuleFileNameW(NULL, wide, (DWORD)(sizeof wide / sizeof wide[0]));
+        wchar_t *slash = n && n < sizeof wide / sizeof wide[0] ? wcsrchr(wide, L'\\') : NULL;
+        if (slash) { *slash = 0; SetCurrentDirectoryW(wide); }
+    }
+    if (!pc_exe_directory(exe_dir, sizeof(exe_dir))) {
+        fprintf(stderr, "[LAUNCH] the game folder's name cannot be written in this Windows' code page; using the working folder\n");
+        snprintf(exe_dir, sizeof(exe_dir), ".");
+    }
     snprintf(ini, sizeof(ini), "%s\\pc_settings.ini", exe_dir);
     if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES)
         snprintf(ini, sizeof(ini), "%s\\..\\pc_settings.ini", exe_dir);
-    char defaults_ini[MAX_PATH];
+    char defaults_ini[PC_PATH_BYTES];
     snprintf(defaults_ini,sizeof(defaults_ini),"%s",ini);
     if (!ma2_pc_settings_path(defaults_ini,ini,sizeof(ini)))
         snprintf(ini,sizeof(ini),"%s",defaults_ini);
@@ -208,8 +280,46 @@ static void configure_pc(void)
     if (!getenv("RECOMP_VBLANK")) _putenv_s("RECOMP_VBLANK", "1");
     if (!getenv("RECOMP_FB_WINDOW")) _putenv_s("RECOMP_FB_WINDOW", "1");
     if (!getenv("RECOMP_HEAP_RECLAIM")) _putenv_s("RECOMP_HEAP_RECLAIM", "1");
+    {   /* 1.2.3: the XAPI heap (RtlpExtendHeap 0x002BA28A) reserves each new segment at twice the last size and
+         * commits pages as it needs them. A reservation costs the console nothing but costs this heap its whole size:
+         * a long campaign session got a 16 MB segment with ~1-2 MB in use, and a later 4.98 MB level allocation found
+         * no 4.98 MB of contiguous space (xbox_HeapAlloc out of memory, Memory.cpp HeapAlloc Failed). Its two
+         * reservation calls (returns 0x002BA342, and 0x002BA368 for the retry that halves the size) are refused while
+         * the heap's largest free range is under the request + 16 MB; the heap then takes a smaller segment. Never
+         * below 2 MB (an XAPI segment allocation needs at most ~1 MB). Off: RECOMP_HEAP_SEGMENTS=0. */
+        extern void xbox_HeapSegmentPolicy(const uint32_t *sites, int n, uint32_t margin_bytes, uint32_t floor_bytes);
+        static const uint32_t sites[] = { 0x002BA342u, 0x002BA368u };
+        const char *off = getenv("RECOMP_HEAP_SEGMENTS");
+        const char *mb = getenv("RECOMP_HEAP_SEGMENT_MARGIN_MB");   /* test override, 0..48 */
+        uint32_t margin = 16u;
+        if (mb && *mb && atoi(mb) >= 0 && atoi(mb) <= 48) margin = (uint32_t)atoi(mb);
+        if (!(off && !strcmp(off, "0")))
+            xbox_HeapSegmentPolicy(sites, 2, margin << 20, 2u << 20);
+    }
     if (!getenv("RECOMP_ASYNC_IO")) _putenv_s("RECOMP_ASYNC_IO", "1");
     if (!getenv("RECOMP_USB")) _putenv_s("RECOMP_USB", "1");
+    /* Split screen (on by default since 1.2.0; no menu setting): a second player joins on a
+     * controller in the Multiplayer menus (Add Guest, or Menu/START on a free controller). It lifts
+     * the menu policy's Add Guest block and puts a second pad on the emulated USB bus (it must be
+     * there before the OHCI model starts); the input layer then gives the guest's port its own host
+     * pad and player 1 the keyboard and mouse (xinput_device.c, split_route.h). Hidden off switch:
+     * RECOMP_SPLITSCREEN=0 or [Debug] SplitScreen=0 = the 1.1.7 behaviour (Add Guest greyed, one
+     * pad on the bus). */
+    pc_setting(ini, "Debug", "SplitScreen", "RECOMP_SPLITSCREEN", 1, 0, 1, TRUE);
+    {
+        const char *split = getenv("RECOMP_SPLITSCREEN");
+        if (split && *split && *split != '0') {
+            if (!getenv("RECOMP_SPLITSCREEN_MENUS")) _putenv_s("RECOMP_SPLITSCREEN_MENUS", "1");
+            if (!getenv("RECOMP_USB_PADS")) _putenv_s("RECOMP_USB_PADS", "2");
+            /* XAPI numbers root ports 1-2 as controllers 3-4 and ports 3-4 as 1-2, so the pads go
+             * on ports 3 and 4: the pause menu then shows player 1 as controller 1 and the guest as
+             * 2, as on a console (measured: ports 1-2 gave 3 and 4). Outside split screen the bus
+             * stays as it was (one pad, port 1). */
+            if (!getenv("RECOMP_USB_NDP")) _putenv_s("RECOMP_USB_NDP", "4");
+            if (!getenv("RECOMP_USB_PORT")) _putenv_s("RECOMP_USB_PORT", "2");
+            fprintf(stderr, "[PC-SPLIT] split screen on: Add Guest enabled, %s pads on the USB bus\n", getenv("RECOMP_USB_PADS"));
+        } else fprintf(stderr, "[PC-SPLIT] split screen off (RECOMP_SPLITSCREEN / [Debug] SplitScreen = 0)\n");
+    }
     if (!getenv("RECOMP_INPUT_LATCH")) _putenv_s("RECOMP_INPUT_LATCH", "1");
     if (!getenv("RECOMP_MOUSE_GUEST_POLL")) _putenv_s("RECOMP_MOUSE_GUEST_POLL", "1");
     if (!getenv("RECOMP_EXIT_ON_CLOSE")) _putenv_s("RECOMP_EXIT_ON_CLOSE", "1");
@@ -222,6 +332,12 @@ static void configure_pc(void)
             _putenv_s("RECOMP_WINDOW_WIDTH", "1280");
             _putenv_s("RECOMP_WINDOW_HEIGHT", "960");
         }
+    }
+    /* 1.1.8: started from RecompLauncher's Big Picture mode (its full-screen controller view): full screen for this
+     * launch, unless RECOMP_FULLSCREEN already says otherwise. Without RecompLauncher nothing changes. */
+    if (!getenv("RECOMP_FULLSCREEN")) {
+        const char *launcher_mode = getenv("RECOMPLAUNCHER_MODE");
+        if (launcher_mode && !_stricmp(launcher_mode, "bigpicture")) _putenv_s("RECOMP_FULLSCREEN", "1");
     }
     pc_setting(ini, "Display", "Fullscreen", "RECOMP_FULLSCREEN", 0, 0, 1, FALSE);
     pc_setting(ini, "Display", "PreserveAspect", "RECOMP_PRESERVE_ASPECT", 1, 0, 1, FALSE);
@@ -236,11 +352,13 @@ static void configure_pc(void)
     pc_setting(ini, "Display", "TextureQuality", "RECOMP_TEXTURE_QUALITY", 0, 0, 2, FALSE);
     pc_setting(ini, "Display", "FMVQuality", "RECOMP_FMV_QUALITY", 0, 0, 1, FALSE);
     pc_setting(ini, "Display", "PreloadShaders", "RECOMP_SHADER_PRELOAD", 1, 0, 1, FALSE);
+    pc_setting(ini, "Display", "FieldOfView", "RECOMP_FOV", 0, 0, 130, FALSE);   /* 1.2.5: 0 Original, else 60..130 (1..59 read as 60) */
     pc_setting(ini, "Input", "Keyboard", "RECOMP_KEYBOARD", 1, 0, 1, FALSE);
     pc_setting(ini, "Input", "MouseAim", "RECOMP_MOUSE_AIM", 1, 0, 1, FALSE);
     pc_setting(ini, "Input", "MouseSensitivity", "RECOMP_MOUSE_SENSITIVITY", 100, 10, 500, FALSE);
     pc_setting(ini, "Input", "InvertY", "RECOMP_INVERT_Y", 0, 0, 1, FALSE);
     pc_setting(ini, "Input", "InvertFlight", "RECOMP_INVERT_FLIGHT", 0, 0, 1, FALSE);
+    pc_setting(ini, "Input", "ButtonPrompts", "RECOMP_BUTTON_PROMPTS", 0, 0, 2, FALSE);   /* 1.2.2: 0 Automatic, 1 Xbox, 2 PlayStation */
     if (!getenv("RECOMP_KEYBOARD_LAYOUT")) {
         GetPrivateProfileStringA("Input", "KeyboardLayout", "pc", layout, sizeof(layout), ini);
         ma2_normalise_layout(layout);
@@ -248,6 +366,7 @@ static void configure_pc(void)
     }
     pc_setting(ini, "Audio", "Enabled", "RECOMP_AC97_READY", 1, 0, 1, TRUE);
     pc_setting(ini, "Audio", "Volume", "RECOMP_AUDIO_VOLUME", 100, 0, 100, FALSE);
+    ma2_lang_initialize(ini);   /* 1.2.2: [Language] -> XC_LANGUAGE, before the game starts and before the PC text is used */
     ma2_pc_settings_initialize(ini);
     { char shown[MAX_PATH * 2]; fprintf(stderr, "[LAUNCH] settings=%s\n", xbox_log_path(ini, shown, sizeof shown)); }
     printf("Enter: Start | Space: A/confirm | F: B/back | arrows: menu | WASD: move\n");
@@ -509,32 +628,117 @@ static int crash_directory(char *directory, size_t size)
     DWORD n = GetEnvironmentVariableA("RECOMP_CRASH_DIR", directory, (DWORD)size);
     if (n && n < size) { CreateDirectoryA(directory, NULL); return 1; }
     n = GetEnvironmentVariableA("LOCALAPPDATA", directory, (DWORD)size);
-    if (!n || n >= size) {
-        GetModuleFileNameA(NULL, directory, (DWORD)size);
-        char *slash = strrchr(directory, '\\');
-        if (slash) *slash = 0;
-    }
+    if ((!n || n >= size) && !pc_exe_directory(directory, size)) return 0;
     if (strlen(directory) + 24 >= size) return 0;
     strcat(directory, "\\MechAssault2"); CreateDirectoryA(directory, NULL);
     strcat(directory, "\\Logs"); CreateDirectoryA(directory, NULL);
     return 1;
 }
 
-/* The crash box (W-06a): which two files to send, and where. */
+/* 1.1.6: the crash and freeze boxes start the report helper, "MA2 Report.exe" beside the game
+ * (report-helper/report.c in the public repo): the failure text, a "What happened?" box and Send report,
+ * which sends the logs, settings and the dump (names and profile folders removed) to the developer.
+ * Every call site keeps the 1.1.5 box as the fallback when the helper is missing or cannot start.
+ * Harness runs (RECOMP_SAVE_DIR) show neither, as before. Tests: RECOMP_TEST_REPORT_UI=1 makes a harness
+ * run act like a player's (the helper's window stays hidden through RECOMP_REPORT_HIDDEN=1, and a
+ * fallback box is written to the log instead of shown); RECOMP_REPORT_HELPER=<path> picks the helper
+ * (a missing path tests the fallback). */
+static void hang_say(const char *fmt, ...);
+static int report_ui_test(void) { const char *t = getenv("RECOMP_TEST_REPORT_UI"); return t && *t && *t != '0'; }
+static int report_ui_wanted(void) { return report_ui_test() || (!getenv("RECOMP_SAVE_DIR") && !getenv("RECOMP_ALLOW_MULTI")); }
+/* The helper's full path; 0 when it is not there. Also used by the in-game page (pc_native_settings.cpp). */
+int ma2_report_helper_path(wchar_t *out, DWORD size)
+{
+    wchar_t *slash;
+    DWORD n = GetEnvironmentVariableW(L"RECOMP_REPORT_HELPER", out, size);
+    if (!n || n >= size) {
+        n = GetModuleFileNameW(NULL, out, size);
+        if (!n || n >= size || !(slash = wcsrchr(out, L'\\')) || (size_t)(slash - out) + 18 >= size) { out[0] = 0; return 0; }
+        wcscpy(slash + 1, L"MA2 Report.exe");
+    }
+    {
+        DWORD a = GetFileAttributesW(out);
+        return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    }
+}
+/* This run's log (the file stderr writes to): the helper sends it. */
+int ma2_report_log_path(wchar_t *out, DWORD size)
+{
+    HANDLE h = ma2_log_file_handle();   /* 1.2.4: stderr itself is the log thread's pipe */
+    out[0] = 0;
+    if (h == INVALID_HANDLE_VALUE || !h || GetFileType(h) != FILE_TYPE_DISK) return 0;
+    if (!GetFinalPathNameByHandleW(h, out, size, 0)) { out[0] = 0; return 0; }
+    if (!wcsncmp(out, L"\\\\?\\", 4) && out[5] == L':') memmove(out, out + 4, (wcslen(out + 4) + 1) * sizeof(wchar_t));
+    return out[0] != 0;
+}
+/* The settings file this run uses (the helper sends it). */
+const char *ma2_report_ini_path(void) { return g_pc_switch_ini_path; }
+extern void apu_health_request(void);
+/* Starts the helper with the given arguments (after the helper path); 1 = started (process handle
+ * in *process when asked for). Writes one [REPORT] line either way. */
+static int report_helper_start(const wchar_t *args, HANDLE *process)
+{
+    wchar_t helper[MAX_PATH], log[MAX_PATH], ini[MAX_PATH], cmd[4 * MAX_PATH + 512];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    if (process) *process = NULL;
+    if (!ma2_report_helper_path(helper, MAX_PATH)) { hang_say("[REPORT] helper not found: the 1.1.5 box\n"); return 0; }
+    ma2_report_log_path(log, MAX_PATH);
+    ini[0] = 0;
+    if (g_pc_switch_ini_path[0]) MultiByteToWideChar(CP_ACP, 0, g_pc_switch_ini_path, -1, ini, MAX_PATH);
+    _snwprintf(cmd, sizeof cmd / sizeof *cmd - 1, L"\"%s\" %s%s%s%s%s%s%s", helper, args,
+               log[0] ? L" --log \"" : L"", log[0] ? log : L"", log[0] ? L"\"" : L"",
+               ini[0] ? L" --ini \"" : L"", ini[0] ? ini : L"", ini[0] ? L"\"" : L"");
+    cmd[sizeof cmd / sizeof *cmd - 1] = 0;
+    if (report_ui_test()) SetEnvironmentVariableW(L"RECOMP_REPORT_HIDDEN", L"1");
+    ma2_log_flush(5000);   /* 1.2.4: the helper sends the log: every line so far in the file first (bounded) */
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessW(helper, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        hang_say("[REPORT] the helper could not start (error %lu): the 1.1.5 box\n", GetLastError());
+        return 0;
+    }
+    hang_say("[REPORT] helper started (pid %lu)\n", pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    if (process) *process = pi.hProcess; else CloseHandle(pi.hProcess);
+    return 1;
+}
+/* A 1.1.5-style box (the fallback); a test run writes it to the log instead. */
+static int report_fallback_box(const wchar_t *text, UINT flags)
+{
+    if (report_ui_test()) {
+        char shown[1600];
+        WideCharToMultiByte(CP_UTF8, 0, text, -1, shown, sizeof shown, NULL, NULL);
+        for (char *c = shown; *c; c++) if (*c == '\n') *c = '|';
+        hang_say("[REPORT] fallback box (test run, not shown): %s\n", shown);
+        return getenv("RECOMP_TEST_REPORT_BOX_YES") ? IDYES : IDNO;
+    }
+    return MessageBoxW(NULL, text, L"MechAssault 2", flags | MB_SETFOREGROUND | MB_TOPMOST);
+}
+
+/* The crash box (wording 1.1.6): only when the report helper is missing or cannot start. */
 static void crash_message(const char *dump)
 {
-    char text[3 * MAX_PATH + 600], shown[MAX_PATH * 2];
-    int n = snprintf(text, sizeof(text), "MechAssault 2 has stopped unexpectedly.\n\n"
-                     "To report this, run the MechAssault 2 installer again and press Collect diagnostics. "
-                     "It puts one zip on your Desktop with the logs, your Windows user name removed: attach that zip.\n\n");
-    if (dump && *dump)
-        n += snprintf(text + n, sizeof(text) - n, "A crash report was saved as %s. It can contain your user name: "
-                      "share it only if a maintainer asks (Collect diagnostics can add it).\n\n",
-                      xbox_log_path(dump, shown, sizeof shown));
-    n += snprintf(text + n, sizeof(text) - n, "Folder: %%LOCALAPPDATA%%\\MechAssault2\\Logs");
-    if (MA2_SUPPORT_URL[0] && n > 0 && n < (int)sizeof(text))
-        snprintf(text + n, sizeof(text) - n, "\n\nReport at: %s", MA2_SUPPORT_URL);
-    MessageBoxA(NULL, text, "MechAssault 2", MB_ICONERROR | MB_OK | MB_SETFOREGROUND | MB_TOPMOST);
+    wchar_t text[3 * MAX_PATH + 800];
+    char shown[MAX_PATH * 2];
+    int n = _snwprintf(text, sizeof text / sizeof *text, L"MechAssault 2 has stopped unexpectedly.\n\n"
+                       L"To report this, run the MechAssault 2 installer again and choose Help > Report a problem. "
+                       L"It sends the game's logs with your Windows user name removed, or saves them as a zip in "
+                       L"%%LOCALAPPDATA%%\\MechAssault2\\Diagnostics.\n\n");
+    if (n < 0) n = 0;
+    if (dump && *dump) {
+        int k = _snwprintf(text + n, sizeof text / sizeof *text - n, L"A crash report was saved as %hs. Report a problem includes it, "
+                           L"with your user name removed.\n\n", xbox_log_path(dump, shown, sizeof shown));
+        if (k > 0) n += k;
+    }
+    {
+        int k = _snwprintf(text + n, sizeof text / sizeof *text - n, L"Folder: %%LOCALAPPDATA%%\\MechAssault2\\Logs");
+        if (k > 0) n += k;
+    }
+    if (MA2_SUPPORT_URL[0] && n > 0 && n < (int)(sizeof text / sizeof *text))
+        _snwprintf(text + n, sizeof text / sizeof *text - n, L"\n\nReport at: %hs", MA2_SUPPORT_URL);
+    text[sizeof text / sizeof *text - 1] = 0;
+    report_fallback_box(text, MB_ICONERROR | MB_OK);
 }
 
 /* W-06a: one header that says which build wrote this log, on which Windows. The installer writes
@@ -555,11 +759,11 @@ static void json_field(const char *json, const char *key, char *out, size_t size
 }
 static void log_build_identity(void)
 {
-    char exe[MAX_PATH], path[MAX_PATH + 32], version[64], public_version[64], kit[80], *slash, *json = NULL;
+    char exe[PC_PATH_BYTES], path[PC_PATH_BYTES + 32], version[64], public_version[64], kit[80], *slash, *json = NULL;
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     SYSTEMTIME utc = {0};
     unsigned long long bytes = 0;
-    GetModuleFileNameA(NULL, exe, sizeof(exe));
+    pc_module_path(NULL, exe, sizeof(exe));
     if (GetFileAttributesExA(exe, GetFileExInfoStandard, &attributes)) {
         bytes = ((unsigned long long)attributes.nFileSizeHigh << 32) | attributes.nFileSizeLow;
         FileTimeToSystemTime(&attributes.ftLastWriteTime, &utc);
@@ -581,6 +785,28 @@ static void log_build_identity(void)
     json_field(json, "version", version, sizeof(version));
     json_field(json, "public_version", public_version, sizeof(public_version));
     json_field(json, "kit_id", kit, sizeof(kit));
+    /* 1.1.6: the installer writes "low_memory_build": {"one_codegen_thread": N, "lighter_optimisation":
+     * {file: flags, ...}} only when the game was built with less memory; json_field reads strings only. */
+    {
+        const char *low = json ? strstr(json, "\"low_memory_build\"") : NULL;
+        long cg1 = 0, lighter = 0;
+        if (low) {
+            const char *p = strstr(low, "\"one_codegen_thread\"");
+            if (p && (p = strchr(p, ':'))) cg1 = strtol(p + 1, NULL, 10);
+            p = strstr(low, "\"lighter_optimisation\"");
+            if (p && (p = strchr(p, '{'))) {
+                int depth = 0, colons = 0;
+                for (; *p; p++) {
+                    if (*p == '{') depth++;
+                    else if (*p == '}') { if (--depth == 0) break; }
+                    else if (*p == ':' && depth == 1) colons++;
+                }
+                lighter = colons;
+            }
+        }
+        fprintf(stderr, "[LAUNCH] low_memory_build=%s one_codegen_thread=%ld lighter_optimisation=%ld\n",
+                low ? "yes" : "no", cg1, lighter);
+    }
     free(json);
     fprintf(stderr, "[LAUNCH] build version=%s exe_version=%s install=%s kit=%s exe_bytes=%llu exe_time=%04u-%02u-%02uT%02u:%02u:%02uZ\n",
             public_version[0] ? public_version : MA2_PUBLIC_VERSION, MA2_PUBLIC_VERSION,
@@ -593,13 +819,46 @@ static void log_build_identity(void)
         memset(&os, 0, sizeof(os)); os.dwOSVersionInfoSize = sizeof(os);
         if (get && get(&os) == 0)
             fprintf(stderr, "[LAUNCH] windows=%lu.%lu.%lu\n", os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber);
+        {   /* linux-proton-121: under Wine/Proton the Windows version above is Wine's pretend one; say what really runs.
+             * Only the versions (no paths or names). Never printed on Windows. */
+            typedef const char *(__cdecl *WineVersionFn)(void);
+            typedef void (__cdecl *WineHostFn)(const char **, const char **);
+            HMODULE nt = GetModuleHandleA("ntdll.dll");
+            WineVersionFn wv = (WineVersionFn)(void *)GetProcAddress(nt, "wine_get_version");
+            WineHostFn wh = (WineHostFn)(void *)GetProcAddress(nt, "wine_get_host_version");
+            if (wv) {
+                const char *sys = "", *rel = "";
+                if (wh) wh(&sys, &rel);
+                fprintf(stderr, "[LAUNCH] host=wine-%s on %s %s%s\n", wv(), sys ? sys : "", rel ? rel : "",
+                        getenv("STEAM_COMPAT_DATA_PATH") || getenv("PROTONPATH") ? " (Proton)" : "");
+            }
+        }
+    }
+    /* 1.1.6: CPU model and memory (no names or IDs; thread counts and power are in [CPU-TOPO]). */
+    {
+        int regs[4];
+        char brand[49] = {0};
+        unsigned long long ram_mb = 0, commit_mb = 0;
+        MEMORYSTATUSEX ms;
+        __cpuid(regs, (int)0x80000000);
+        if ((unsigned)regs[0] >= 0x80000004u) {
+            for (int i = 0; i < 3; i++) { __cpuid(regs, (int)(0x80000002u + i)); memcpy(brand + 16 * i, regs, 16); }
+            brand[48] = 0;
+        }
+        { char *b = brand; while (*b == ' ') b++; memmove(brand, b, strlen(b) + 1); }
+        for (size_t n = strlen(brand); n && brand[n - 1] == ' '; n--) brand[n - 1] = 0;
+        for (char *c = brand; *c; c++) if (*c == '"' || (unsigned char)*c < 32) *c = ' ';
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) { ram_mb = ms.ullTotalPhys >> 20; commit_mb = ms.ullTotalPageFile >> 20; }
+        fprintf(stderr, "[LAUNCH] hardware cpu=\"%s\" ram_mb=%llu commit_limit_mb=%llu\n",
+                brand[0] ? brand : "unknown", ram_mb, commit_mb);
     }
 }
 
 /* <crash dir>\<prefix>-<pid>.dmp; info may be NULL (hang report). Returns 1 when written. */
 static int write_dump(const char *prefix, EXCEPTION_POINTERS *info, char *path, size_t size)
 {
-    char directory[MAX_PATH];
+    char directory[PC_PATH_BYTES];
     int written = 0;
     path[0] = 0;
     if (!crash_directory(directory, sizeof(directory))) return 0;
@@ -622,7 +881,7 @@ static int write_dump(const char *prefix, EXCEPTION_POINTERS *info, char *path, 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *info)
 {
     static volatile LONG entered;
-    char path[MAX_PATH + 40];
+    char path[PC_PATH_BYTES + 40];
     int written;
     /* A second faulting thread waits: returning would end the process under the first one's box (W-08). */
     if (InterlockedExchange(&entered, 1)) { Sleep(INFINITE); }
@@ -633,11 +892,27 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *info)
     }
     ma2_pc_sticky_keys(0);
     written = write_dump("crash", info, path, sizeof(path));
+    ma2_log_crash_prepare();   /* 1.2.4 review 124d AL-2: a crashed log thread cannot carry the [CRASH] line: direct writes */
     fprintf(stderr, "[CRASH] code=0x%08lX dump=%s ok=%d\n",
             info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0, path, written);
     fflush(stderr);
-    if (!getenv("RECOMP_SAVE_DIR") && !getenv("RECOMP_ALLOW_MULTI"))
-        crash_message(written ? path : NULL);
+    if (!ma2_log_flush(5000))   /* 1.2.4: the [CRASH] line in the file, as when it was written directly (bounded) */
+        ma2_log_rescue();       /* a reader that stopped taking lines: direct writes for the [REPORT] lines that follow */
+    if (report_ui_wanted()) {
+        /* 1.1.6: the report helper (Send report); the 1.1.5 box only if it cannot start. The health line
+         * first, so the sent log ends with the audio and frame-time counters of this moment. */
+        wchar_t args[2 * MAX_PATH + 200], wdump[MAX_PATH + 40];
+        unsigned long code = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0;
+        unsigned long long rva = info && info->ExceptionRecord ?
+            (unsigned long long)((uintptr_t)info->ExceptionRecord->ExceptionAddress - (uintptr_t)GetModuleHandleW(NULL)) : 0;
+        apu_health_request();
+        Sleep(60);
+        MultiByteToWideChar(CP_ACP, 0, written ? path : "", -1, wdump, MAX_PATH + 40);
+        _snwprintf(args, sizeof args / sizeof *args - 1, L"--crash \"%s\" --sig \"0x%08lX:rva%llX\"", wdump, code, rva);
+        args[sizeof args / sizeof *args - 1] = 0;
+        if (!report_helper_start(args, NULL)) crash_message(written ? path : NULL);
+    }
+    ma2_log_flush(2000);   /* 1.2.4: the [REPORT] lines too; the process ends without the exit drain */
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -670,6 +945,19 @@ LONG xbox_FramebufferFlipCount(void);
 DWORD ma2_pc_menu_pulse_ms(void);
 int xbox_cs_waiters_dump(char *out, int cap);
 static uint32_t *g_hang_regs[7];   /* eax ecx edx ebx esi edi esp of the game thread (thread-local) */
+static char g_hang_dump[PC_PATH_BYTES + 40];   /* the newest hang-<pid>.dmp, for the report helper */
+/* The freeze question comes 90 s after the [HANG] report; RECOMP_TEST_HANG_ASK_S shortens it (tests only). */
+/* Wine/Proton: wine_get_version in ntdll ("9.0", "11.0"...), NULL on Windows. */
+static const char *host_wine_version(void)
+{
+    typedef const char *(__cdecl *WineVersionFn)(void);
+    WineVersionFn f = (WineVersionFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version");
+    return f ? f() : NULL;
+}
+/* Under Wine/Proton the question comes after 300 s instead of 90: a first level load there can wait that long on a
+ * slow or software GPU (seen with llvmpipe: about 100 s in the guest's GPU fence wait 0x40F510, then normal play), and
+ * "stopped responding" would be wrong. The [HANG] report itself still comes at 30 s. Windows keeps 90 s. */
+static DWORD hang_ask_ms(void) { const char *s = getenv("RECOMP_TEST_HANG_ASK_S"); return s && atoi(s) > 0 ? (DWORD)atoi(s) * 1000u : host_wine_version() ? 300000u : 90000u; }
 static void hang_say(const char *fmt, ...)
 {
     char line[1024];
@@ -683,10 +971,29 @@ static void hang_say(const char *fmt, ...)
     if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
     if (n > 0 && h != INVALID_HANDLE_VALUE) WriteFile(h, line, (DWORD)n, &wrote, NULL);
 }
+/* 1.2.4 (stall-124): the dump is written on its own thread and the report waits for it at most 5 s, so a stalled
+ * disk cannot hold the monitor (its "resumed after" time and the freeze question) as it did on 12-04. */
+static volatile LONG g_hang_dump_busy;
+static void hang_dump_write(void)
+{
+    char path[PC_PATH_BYTES + 40];
+    if (write_dump("hang", NULL, path, sizeof(path))) { hang_say("[HANG] dump=%s\n", path); snprintf(g_hang_dump, sizeof g_hang_dump, "%s", path); }
+    else hang_say("[HANG] dump could not be written (%s)\n", path[0] ? path : "no folder");
+}
+static DWORD WINAPI hang_dump_thread(LPVOID unused)
+{
+    (void)unused;
+    hang_dump_write();
+    InterlockedExchange(&g_hang_dump_busy, 0);
+    return 0;
+}
+/* Defined in nv2a_pb_exec.c (tick the GPU thread entered the host present, 0 when outside) and pc_capture.inl
+ * (how long the harness screenshot writer has been busy, 0 when idle). */
+extern volatile long g_nv2a_present_since;
+unsigned long ma2_capture_busy_ms(void);
 static void hang_report(void)
 {
     static char buf[16384];
-    char path[MAX_PATH + 40];
     uint32_t r[7];
     int i, n;
     for (i = 0; i < 7; i++) r[i] = g_hang_regs[i] ? *g_hang_regs[i] : 0;
@@ -702,6 +1009,10 @@ static void hang_report(void)
             if (v > g_xbox_code_lo && v < g_xbox_code_hi) { n += snprintf(buf + n, sizeof(buf) - n, " [+%X]%08X", i * 4, v); shown++; }
         }
         hang_say("%s\n", buf);
+        /* sub_0040F510's 4 pushes, then the return into D3DRenderer_Present and the fence it waits for */
+        if (sp[4] == 0x00042836u)
+            hang_say("[HANG] game thread: in the GPU fence wait (0040F510 from D3DRenderer_Present) for fence %08X, the GPU at %08X: "
+                     "it waits for the GPU thread\n", sp[5], r[1]);
     }
     n = xbox_cs_waiters_dump(buf, (int)sizeof(buf));
     if (n > 0) {
@@ -710,8 +1021,23 @@ static void hang_report(void)
         hang_say("[HANG] critical-section waiters:\n");
         if (h != INVALID_HANDLE_VALUE) WriteFile(h, buf, (DWORD)n, &wrote, NULL);
     }
-    if (write_dump("hang", NULL, path, sizeof(path))) hang_say("[HANG] dump=%s\n", path);
-    else hang_say("[HANG] dump could not be written (%s)\n", path[0] ? path : "no folder");
+    {   /* 1.2.4: the threads that write files, so a stalled disk names itself */
+        long since = g_nv2a_present_since;
+        unsigned long shot = ma2_capture_busy_ms();
+        if (since) hang_say("[HANG] GPU thread: inside the host present for %lu ms\n", (unsigned long)(GetTickCount() - (DWORD)since));
+        else hang_say("[HANG] GPU thread: not in the host present\n");
+        if (shot) hang_say("[HANG] screenshot writer: one shot being written for %lu ms\n", shot);
+        n = ma2_log_hang_lines(buf, (int)sizeof(buf));
+        if (n > 0) hang_say("%s", buf);
+    }
+    if (InterlockedExchange(&g_hang_dump_busy, 1)) { hang_say("[HANG] the last report's dump is still being written: no new one\n"); return; }
+    {
+        HANDLE t = CreateThread(NULL, 0, hang_dump_thread, NULL, 0, NULL);
+        if (!t) { hang_dump_write(); InterlockedExchange(&g_hang_dump_busy, 0); return; }   /* as up to 1.2.3 */
+        if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0)
+            hang_say("[HANG] the dump is not written after 5 s (the disk is slow): its line follows when it is\n");
+        CloseHandle(t);
+    }
 }
 static DWORD WINAPI hang_monitor(LPVOID unused)
 {
@@ -735,11 +1061,30 @@ static DWORD WINAPI hang_monitor(LPVOID unused)
             reported = 1; reports++;
             hang_report();
         }
-        if (!asked && now - last_move >= limit + 90000u && !getenv("RECOMP_SAVE_DIR")) {
+        if (!asked && now - last_move >= limit + hang_ask_ms() && (!getenv("RECOMP_SAVE_DIR") || report_ui_test())) {
+            int close_game = 0;
+            HANDLE helper = NULL;
+            wchar_t args[MAX_PATH + 64], wdump[MAX_PATH + 40];
             asked = 1;
-            if (MessageBoxW(NULL, L"MechAssault 2 has stopped responding.\n\nA report was saved in %LOCALAPPDATA%\\MechAssault2\\Logs. "
-                            L"To report this, run the MechAssault 2 installer again and press Collect diagnostics.\n\nClose the game?",
-                            L"MechAssault 2", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) == IDYES) {
+            /* 1.1.6: the report helper offers Send report, Close the game (exit 10) and Keep waiting (11);
+             * the 1.1.5 Yes/No box only if it cannot start. */
+            apu_health_request();
+            MultiByteToWideChar(CP_ACP, 0, g_hang_dump, -1, wdump, MAX_PATH + 40);
+            _snwprintf(args, sizeof args / sizeof *args - 1, L"--hang \"%s\"", wdump);
+            args[sizeof args / sizeof *args - 1] = 0;
+            if (report_helper_start(args, &helper)) {
+                DWORD code = 0;
+                WaitForSingleObject(helper, INFINITE);
+                GetExitCodeProcess(helper, &code);
+                CloseHandle(helper);
+                hang_say("[HANG] report helper closed (exit %lu: %s)\n", code, code == 10 ? "close the game" : "keep waiting");
+                close_game = code == 10;
+            } else {
+                close_game = report_fallback_box(L"MechAssault 2 has stopped responding.\n\nA report was saved in %LOCALAPPDATA%\\MechAssault2\\Logs. "
+                                                 L"To report this, run the MechAssault 2 installer again and choose Help > Report a problem.\n\nClose the game?",
+                                                 MB_YESNO | MB_ICONWARNING) == IDYES;
+            }
+            if (close_game) {
                 hang_say("[HANG] player closed the game\n");
                 ma2_pc_sticky_keys(0);
                 ExitProcess(3);
@@ -790,6 +1135,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    /* 1.2.2 (OQJ672): before anything else allocates, hold the address ranges the Xbox memory layout needs. */
+    xbox_MemoryLayoutEarlyHold();
     configure_logging();
     fprintf(stderr,"[LAUNCH] console=%s\n",GetConsoleWindow()?"present":"none");
     log_build_identity();
@@ -803,18 +1150,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Laptops (2026-10-15): Windows 11 may run a process under EcoQoS -- efficiency cores at low
      * clocks -- and ignore its timer resolution while its window is in the background, and an
      * i7-1260P run did not recover its frame rate after an alt-tab. Opt the whole process out:
-     * it is a game, and its audio and GPU threads keep real-time deadlines either way. */
+     * it is a game, and its audio and GPU threads keep real-time deadlines either way.
+     * Windows 10 knows only the speed control and refuses the pair (87): then speed only (1.1.8,
+     * pc_power_throttle.h; up to 1.1.7 a Windows 10 PC got no opt-out at all). */
     {
-#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
-#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
-#endif
-        PROCESS_POWER_THROTTLING_STATE throttling;
-        memset(&throttling,0,sizeof(throttling));
-        throttling.Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        throttling.ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED|PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-        throttling.StateMask=0;
-        if(!SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&throttling,sizeof(throttling)))
-            fprintf(stderr,"[LAUNCH] power throttling opt-out failed (%lu)\n",GetLastError());
+        unsigned long first_err,last_err;
+        int r=pc_power_optout(pc_power_set_throttling,NULL,&first_err,&last_err);
+        if(r==2) fprintf(stderr,"[LAUNCH] power throttling opt-out: %s\n",pc_power_optout_text(r));
+        else if(r==1) fprintf(stderr,"[LAUNCH] power throttling opt-out: %s (both: %lu)\n",pc_power_optout_text(r),first_err);
+        else fprintf(stderr,"[LAUNCH] power throttling opt-out failed (%lu, speed only: %lu)\n",first_err,last_err);
     }
 
     /* Windows timer resolution (easy-wins B1.3): Sleep() and waits otherwise round to ~15.6 ms and the
@@ -844,6 +1188,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     g_overlay_from_env = getenv("RECOMP_GAME_OVERLAY") != NULL;
     if(!getenv("RECOMP_GAME_OVERLAY"))_putenv_s("RECOMP_GAME_OVERLAY",
         GetFileAttributesA("pc_assets\\common.mgf")!=INVALID_FILE_ATTRIBUTES?"pc_assets":"..\\pc_assets");
+    if(!getenv("RECOMP_APU_DSP_PARAMS")) {   /* 1.2.2: native sound settings made by the installer from the player's disc */
+        char ndsp[MAX_PATH];
+        snprintf(ndsp,sizeof(ndsp),"%s\\dsp_params.ndsp",getenv("RECOMP_GAME_OVERLAY"));
+        _putenv_s("RECOMP_APU_DSP_PARAMS",ndsp);
+    }
     if(!getenv("RECOMP_CACHE_NAMESPACE")) {
         char version_path[MAX_PATH], version[64]={0};
         snprintf(version_path,sizeof(version_path),"%s\\cache.version",getenv("RECOMP_GAME_OVERLAY"));
@@ -906,11 +1255,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("Initializing Xbox memory layout...\n");
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
         fprintf(stderr, "[LAUNCH] memory layout failed: exit 1\n");
-        if (!getenv("RECOMP_SAVE_DIR"))   /* no box in harness runs (hidden window, nobody to click it) */
-        MessageBoxA(NULL, "MechAssault 2 could not reserve the memory it needs.\n\n"
-                    "Close overlays and screen recorders, or restart Windows, then try again.\n\n"
-                    "Details: the newest .log in %LOCALAPPDATA%\\MechAssault2\\Logs.",
-                    "MechAssault 2", MB_ICONERROR);
+        if (!getenv("RECOMP_SAVE_DIR")) {   /* no box in harness runs (hidden window, nobody to click it) */
+            const char *blocker = xbox_MemoryLayoutBlocker();   /* 1.2.2: a DLL found where the memory goes */
+            char text[512];
+            if (blocker)
+                snprintf(text, sizeof text, "MechAssault 2 could not reserve the memory it needs.\n\n"
+                         "%s, loaded into the game by another program, is in the way. "
+                         "Close that program or turn off its overlay, then try again.\n\n"
+                         "Details: the newest .log in %%LOCALAPPDATA%%\\MechAssault2\\Logs.", blocker);
+            else
+                snprintf(text, sizeof text, "%s", "MechAssault 2 could not reserve the memory it needs.\n\n"
+                         "Close overlays and screen recorders, or restart Windows, then try again.\n\n"
+                         "Details: the newest .log in %LOCALAPPDATA%\\MechAssault2\\Logs.");
+            MessageBoxA(NULL, text, "MechAssault 2", MB_ICONERROR);
+        }
         free(xbe_data);
         return 1;
     }

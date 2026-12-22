@@ -1,0 +1,12 @@
+{
+  "about": "pc_settings.ini at start-up: ranged keys, pipeline switches, keyboard layout, language, bindings",
+  "kind": "cpp",
+  "src": "settings_ini.cpp",
+  "slices": [["kit/source/game/src/main.c", ["g_pc_switch_ini_path", "pc_switch_ini_read", "pc_setting"]]],
+  "sources": ["kit/source/game/src/pc_lang.cpp"],
+  "include": ["kit/source/game/src", "kit/source/runtime/src"],
+  "libs": ["user32.lib"],
+  "max_len": 16384,
+  "timeout": 10,
+  "seed_globs": ["**/*.ini"]
+}

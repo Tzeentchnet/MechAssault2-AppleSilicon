@@ -1,0 +1,12 @@
+{
+  "about": "text.mgf readers: prompt word tables + learning, Persistent.mgText and font advances",
+  "kind": "cpp",
+  "src": "text_mgf.cpp",
+  "slices": [["kit/source/game/src/pc_lang.cpp", ["ini_names", "running", "game_words", "font_advance", "rd32", "load_game_text"]]],
+  "sources": ["kit/source/game/src/pc_prompts_lang.cpp"],
+  "include": ["kit/source/game/src"],
+  "libs": ["user32.lib"],
+  "max_len": 262144,
+  "timeout": 30,
+  "seed_globs": ["*.mgf"]
+}

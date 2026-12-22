@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include "platform/pc_frontend.h"
+#include "platform/pc_switch.h"
 
 extern void (*g_xbox_path_hook)(const char *xbox_path);
 static void (*previous_hook)(const char *xbox_path);
@@ -274,10 +275,47 @@ void ma2_cine_camera_fill(uint32_t cam)
     if (logged++ < 40) fprintf(stderr, "[CINEMATIC] camera %08X viewport %.3f,%.3f %.3fx%.3f (%.2f:1) -> %.3f,%.3f %.3fx%.3f (%.2f:1)\n",
                                cam, r[0], r[1], r[2], r[3], authored, x, y, w, h, shown);
 }
+/* 1.2.5 (issue #6): [Display] FieldOfView, horizontal degrees, 0 = original (default). The game builds every
+ * perspective view in sub_44BE0 from the camera's lens: vertical angle = lens / aspect, and the PC widening then
+ * adds width (Hor+), so a map's authored framing is kept and only the sides grow. FieldOfView widens every gameplay
+ * camera by one factor k on the tangent of the vertical half angle: a 50 degree (4:3) lens, a typical third-person
+ * camera, then shows FieldOfView degrees across this screen, and narrower lenses (zoom, scopes, a tighter map
+ * camera) stay narrower by the same ratio. Cinema shots (the cinema code asked the display aspect in the last
+ * 0.5 s of game time, return address 0x1C494E) and cinematic-only missions keep the authored lens, as do views
+ * smaller than a fifth of the screen (picture-in-picture), and so does the front end's 3DLobby (the hub and the menus'
+ * 3D backdrop; ma2_scn_front_end_level). Clamped to 60..130 degrees; the view never gets wider
+ * than 150 degrees vertically. RECOMP_FOV overrides the ini. The value is read on every view (PC_FIELD_OF_VIEW), so
+ * the Display page's Field of view row applies at once, in play and from the pause menu. */
+static double g_cine_shot_time = -1e9;
+int ma2_scn_front_end_level(void);   /* scenario/ma2_scenario.c */
+static float fov_gameplay(uint32_t cam, float fov)
+{
+    static int shown = -1;
+    int degrees = pc_setting_get(PC_FIELD_OF_VIEW, 0);
+    if (degrees != 0 && degrees < 60) degrees = 60;
+    if (degrees > 130) degrees = 130;
+    if (degrees < 0) degrees = 0;
+    if (degrees != shown) {
+        if (degrees || shown > 0) fprintf(stderr, "[PC-FOV] FieldOfView=%d: %s\n", degrees,
+                                          degrees ? "a 50 degree camera shows that many degrees across the screen" : "original lenses");
+        shown = degrees;
+    }
+    if (!degrees || !(fov > 0.01f && fov < 3.0f) || pc_display_cinematic_active() || ma2_scn_front_end_level()) return fov;
+    if (!gspan(cam, 0x200) || gd(0x4E2440u) - g_cine_shot_time < 0.5) return fov;
+    {
+        float w = gf(cam + 0x98), h = gf(cam + 0x9C), screen = pc_display_aspect(4.f / 3.f);
+        if (!(w * h >= 0.2f) || !(screen > 0.5f && screen < 8.f)) return fov;
+        /* the 50 degree lens: vertical half tangent tan(25)*3/4; wanted: tan(degrees/2)/screen */
+        double k = tan(degrees * 0.5 * 3.14159265358979 / 180.0) / screen / (tan(25.0 * 3.14159265358979 / 180.0) * 0.75);
+        double out = 2.0 * atan(k * tan(fov * 0.5));
+        return out < 2.618 ? (float)out : 2.618f;
+    }
+}
 /* The game derives the vertical FOV as hfov * k / aspect(viewport); undo the viewport change and keep the
  * authored horizontal extent: tan(v'/2) = tan(v/2) * authored / shown. */
 float ma2_cine_fov(uint32_t cam, float fov)
 {
+    fov = fov_gameplay(cam, fov);
     if (!(pc_display_cinematic_fill_cap() > 0.f)) return fov;
     CineRect *c = cine_rect_find(cam);
     float screen = pc_display_aspect(4.f / 3.f);
@@ -299,5 +337,6 @@ int ma2_cine_authored_aspect(uint32_t ret)
         while (i < n && seen[i] != ret) i++;
         if (i == n) { seen[n++] = ret; fprintf(stderr, "[CINE-ASPECT] caller %08X t=%.3f cinematic=%d\n", ret, gd(0x4E2440u), pc_display_cinematic_active()); }
     }
+    if (ret == 0x001C494Eu) g_cine_shot_time = gd(0x4E2440u);   /* a cinema shot is running (fov_gameplay) */
     return ret == 0x001C494Eu && pc_display_cinematic_fill_cap() > 0.f;
 }

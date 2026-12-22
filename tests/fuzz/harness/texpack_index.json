@@ -1,0 +1,14 @@
+{
+  "about": "texture pack index.json (jsmn) and the PC sprite index merge",
+  "kind": "cpp",
+  "src": "texpack_index.cpp",
+  "slices": [["kit/source/runtime/src/kernel/nv2a_texture_pack.cpp",
+              ["ComPtr", "fs", "file_limit", "digest_text", "read_file", "Json", "PendingRead", "Resource", "Entry", "Pack",
+               "dims_key", "read_index", "load_index"]]],
+  "include": ["kit/source/runtime/src/kernel"],
+  "libs": ["user32.lib"],
+  "cflags": ["/wd4996"],
+  "max_len": 262144,
+  "timeout": 30,
+  "seed_globs": ["*.json"]
+}

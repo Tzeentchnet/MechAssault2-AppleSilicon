@@ -4,6 +4,7 @@
 #include <math.h>
 #if defined(_WIN32)
 #include <windows.h>
+#include "pc_wine.h"   /* Wine/Proton: in-process naps */
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -62,6 +63,7 @@ static PcAtomic captured;
 static PcAtomic settings[PC_SETTING_COUNT], bindings[PC_BINDING_COUNT];
 static PcAtomic input_context, input_device, input_revision;
 static PcAtomic pad_buttons, pad_axes[6];
+static PcAtomic p1_device;   /* split screen: the device player 1 last used on purpose (no mouse motion) */
 static PcAtomic menu_buttons[8],camera_capture,text_capture;
 static PcAtomic display_size, render_size, movie_count, movie_skip, safe_start_movie_skip;
 static PcAtomic cinematic, cinematic_view, cinematic_fps;
@@ -177,7 +179,8 @@ static void pc_cinematic_pace(void) {
     LONGLONG remaining=next.QuadPart-now.QuadPart,spin=frequency.QuadPart/2000;
     if(remaining>spin) {
         LARGE_INTEGER due;due.QuadPart=-(LONGLONG)((double)(remaining-spin)*10000000.0/frequency.QuadPart);
-        if(timer && SetWaitableTimer(timer,&due,0,NULL,NULL,FALSE))WaitForSingleObject(timer,INFINITE);
+        if(pc_wine_nap(-due.QuadPart)){}   /* Wine/Proton: in-process sleep (pc_wine.h) */
+        else if(timer && SetWaitableTimer(timer,&due,0,NULL,NULL,FALSE))WaitForSingleObject(timer,INFINITE);
         else Sleep((DWORD)((remaining-spin)*1000/frequency.QuadPart));
     }
     do{YieldProcessor();QueryPerformanceCounter(&now);}while(now.QuadPart<next.QuadPart);
@@ -208,12 +211,23 @@ void pc_input_set_context(enum PcInputContext c) {
     }
 }
 enum PcInputContext pc_input_context(void) { return (enum PcInputContext)pc_load(&input_context); }
+static PcAtomic hub_menu_ms;
+void pc_input_set_hub_menu(int on, unsigned now_ms) { pc_store(&hub_menu_ms,on?(int)(now_ms|1u):0); }
+int pc_input_hub_menu(unsigned now_ms) {
+    unsigned at=(unsigned)pc_load(&hub_menu_ms);
+    return at!=0 && now_ms-at<250u;
+}
 static void pc_input_note(enum PcInputDevice d) {
     if(pc_exchange(&input_device,(int)d)!=(int)d) {
         pc_increment(&input_revision);pc_input_output_policy_changed();
     }
 }
 void pc_input_note_keyboard(void) { pc_input_note(PC_INPUT_KEYBOARD_MOUSE); }
+/* A key or a mouse button: player 1 is using the keyboard and mouse on purpose. Free cursor motion
+ * alone changes the prompts (pc_input_note_keyboard) but not this, so a pad player who nudges the mouse
+ * keeps the pad as player 1's (split screen join rules, xinput_device.c). */
+void pc_input_note_keyboard_press(void) { pc_input_note(PC_INPUT_KEYBOARD_MOUSE); pc_store(&p1_device,(int)PC_INPUT_KEYBOARD_MOUSE); }
+enum PcInputDevice pc_input_p1_device(void) { return (enum PcInputDevice)pc_load(&p1_device); }
 enum PcInputDevice pc_input_device(void) { return (enum PcInputDevice)pc_load(&input_device); }
 unsigned pc_input_revision(void) { return (unsigned)pc_load(&input_revision); }
 void pc_input_note_gamepad(unsigned buttons,unsigned lt,unsigned rt,int lx,int ly,int rx,int ry)
@@ -231,5 +245,5 @@ void pc_input_note_gamepad(unsigned buttons,unsigned lt,unsigned rt,int lx,int l
             pc_store(&pad_axes[i],values[i]);active=1;
         }
     }
-    if(active)pc_input_note(PC_INPUT_GAMEPAD);
+    if(active){pc_input_note(PC_INPUT_GAMEPAD);pc_store(&p1_device,(int)PC_INPUT_GAMEPAD);}
 }

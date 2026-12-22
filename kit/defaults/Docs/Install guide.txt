@@ -4,7 +4,7 @@ MechAssault 2 PC recompilation - install guide (version {{VERSION}})
 The installer builds a PC version of MechAssault 2 from your own disc. It
 contains no game data: the game's program, art, sound and levels come from
 your disc image. It runs on your PC and takes about 15 minutes on a fast
-8-core PC, longer on 4 cores.
+8-core PC; on 4 cores or with 8 GB of memory it can take an hour or more.
 
 
 WHAT YOU NEED
@@ -44,41 +44,67 @@ administrator rights except for Microsoft's Build Tools (their own installer
 asks).
 
 
-THE SEVEN PAGES
----------------
-1. Welcome - what the installer does. Collect diagnostics is always here,
-   even with nothing installed. If it finds an existing install it also
-   offers Update, Repair and Uninstall.
-2. Systems - Windows version, graphics card, memory, power, the C++
-   Build Tools and free space. A red row must be fixed before Next; for
-   missing Build Tools press "Install for me" (this downloads Microsoft's own
-   signed installer; by continuing you accept Microsoft's licence terms for
-   the Build Tools, linked on the page).
-3. Disc - choose your disc image (Choose disc image...) or a folder copied
-   from the disc (Choose a folder...). The installer identifies the disc.
-4. Location - the install folder, by default C:\Games\MechAssault 2. It must
-   be empty or a previous install, and not a protected, temporary or network
-   folder; FAT32 drives are refused (use an NTFS drive).
-   Free space on that drive is checked here.
-5. Loadout - optional enhanced textures and videos (see below), and
-   shortcuts.
-6. Install - the steps run one after another with a progress bar: checking
-   the disc, extracting the game files, analysing and translating the game
-   program, applying the PC fixes and features, compiling the game, building
-   the PC menus, installing. Copy log copies the log for a report; if the
-   install stops, Collect diagnostics saves a zip with the failed step and
-   the log.
-7. Done - Play, Open install folder, Open Scenario Editor and Controls.
+THE INSTALLER WINDOW
+--------------------
+1. Install MechAssault 2 - drop your disc image on the box or browse for it
+   (an .iso or .xiso file, or ma2.xbe in a folder copied from the disc).
+   The installer checks it. Install to shows the install folder, by default
+   C:\Games\MechAssault 2 Expanded, and the free space on that drive; Change
+   picks another. An earlier install keeps its own folder. The folder must
+   be empty or a previous install, and not a protected, temporary or
+   network folder; FAT32 drives are refused (use an NTFS drive). Install
+   options has the textures (Original, HD, Ultra HD),
+   the upscaled movies (see below) and the shortcuts. Its
+   Troubleshooting... page holds settings for when support asks, such as
+   "Keep my PC responsive" (builds more slowly in the background; chosen
+   for you on a laptop running on battery and on PCs with 4 CPU threads or
+   fewer). Press Install.
+2. Microsoft's C++ tools - if they are missing, the installer offers to
+   install them (this downloads Microsoft's own signed installer; Windows
+   asks for permission, and by continuing you accept Microsoft's licence
+   terms for the Build Tools, linked on that screen).
+3. Installing - a progress bar and the time left. Show details lists the
+   steps (reading your disc, setting things up, building the game,
+   installing) and has Open log. Building the game keeps the processor
+   busy: high CPU use and fan noise for 10-60 minutes are normal. If it
+   takes longer than estimated the window says so and keeps working; on a
+   PC with little memory it can wait for free memory and then carry on by
+   itself.
+4. Ready to play - Launch, Open install folder and Report a problem.
 
-Pause, cancel, resume: you can cancel at any time. Running the installer
-again with the same folder resumes where it stopped.
+If something stops the install, the window says why and offers Try again
+(finished steps are kept) and Send report (Save report when sending is not
+available). Help, at the bottom left, has Help & FAQ, Collect diagnostics,
+Report a problem and Open log.
+
+Cancel, resume: you can cancel at any time. Running the installer again
+with the same folder offers Continue, which keeps the finished steps.
 
 
 UPDATE AND REPAIR
 -----------------
 Run a newer installer and choose your install folder: Update rebuilds the game
 without the disc and keeps your settings and saves. Repair rebuilds the same
-version.
+version and replaces game files that were changed or are missing.
+
+After an install, the build is kept in the _work folder inside the install
+folder (a few GB; it is not kept when less than 10 GB would stay free on that
+drive). A later update or repair then compiles only the parts that changed,
+which usually takes a few minutes. To make everything again, turn on "Rebuild
+the game from scratch" in Install options.
+
+The files an update replaces are kept in the _previous folder until the new
+version has run for a minute or was closed normally; the next installer run
+then deletes them. Until then, --rollback (see COMMAND LINE) goes back to the
+earlier version.
+
+The installer keeps a copy of itself in the install folder (MechAssault 2
+Expanded Installer.exe), and the Start menu gets "Update MechAssault 2
+Expanded" when you chose Start menu shortcuts. Run either one: when a newer
+version is out, it offers "Update to" that version. Only when you press it
+does it download the new installer from the project's GitHub releases page,
+check it against the published one and let it update your install. If anything
+goes wrong, nothing is changed and the releases page is one click away.
 
 
 ENHANCED CONTENT (OPTIONAL)
@@ -106,7 +132,14 @@ COMMAND LINE
 ------------
 The installer's engine can also run without the window, for example:
   --uninstall [--yes] [--delete-user-data]
-  --diagnostics [--include-dump] [--include-botrec]
+  --rollback          back to the version the last update replaced
+  --update --clean-build   update or repair, everything made again
+  --no-keep-build     do not keep the build for the next update
+  --self-update       with --dest: update to the newest version (downloads its
+                      installer from the releases page and checks it first)
+  --no-self-update    no installer copy, no Update entry, no update check
+  --diagnostics [--include-dump] [--include-botrec]   (the zip goes on your
+                                                     Desktop)
 
 
 PROBLEMS

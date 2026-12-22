@@ -6,6 +6,14 @@ if(CMAKE_HOST_APPLE AND (NOT DEFINED CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STRE
 endif()
 
 project(mechassault2_recomp LANGUAGES C CXX)
+
+# Sources are UTF-8 whatever the PC's code page (as editor/build.cmd). Without it, Windows set to Japanese, Chinese or
+# Korean reads a UTF-8 character as a double-byte one and can swallow a quote or line end (error C2001, report HEOXOW).
+# Set before any target, so the launcher and the runtime libraries get it too. C and C++ only: rc.exe has no /utf-8.
+# tools/utf8_guard.py (gate quick) checks for this flag.
+if(MSVC)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>")
+endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -20,6 +28,13 @@ if(WIN32)
         OUTPUT_NAME "MechAssault 2"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/launcher")
     add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+    # clang-cl (the build under Wine/Proton, linux-proton-121): the MSVC STL from xwin wants a newer clang than LLVM 18
+    # (STL1000), and clang 16+ makes MSVC's implicit function declarations (warning C4013) errors. Both stay as MSVC treats
+    # them. Never applies to an MSVC build.
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C>:/clang:-Wno-error=implicit-function-declaration>")
+    endif()
     set(_ma2_default_runtime "${CMAKE_CURRENT_SOURCE_DIR}/..")
     set(_ma2_default_generated "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen")
 elseif(APPLE)
@@ -179,6 +194,11 @@ if(MA2_GENERATED_DIR)
         "${MA2_GENERATED_DIR}/recomp_0057.c" "${MA2_GENERATED_DIR}/recomp_0059.c")
     if(WIN32)
         set_source_files_properties(${MA2_NOINLINE_SOURCES} PROPERTIES COMPILE_OPTIONS /Ob0)
+        # linux-spike-fcommon: MSVC merges C tentative definitions (g_ma2_trace_launcher in two chunks); clang needs -fcommon
+        if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            set_property(SOURCE "${MA2_GENERATED_DIR}/recomp_0021.c" "${MA2_GENERATED_DIR}/recomp_fast_0021.c"
+                APPEND PROPERTY COMPILE_OPTIONS /clang:-fcommon)
+        endif()
     else()
         set_source_files_properties(${MA2_NOINLINE_SOURCES}
             PROPERTIES COMPILE_OPTIONS -fno-inline-functions)
@@ -194,6 +214,9 @@ if(WIN32)
         src/pc_draw_distance.c
         src/pc_gui_bridge.c
         src/pc_prompts.cpp
+        src/pc_prompt_style.c
+        src/pc_lang.cpp
+        src/pc_prompts_lang.cpp
         src/pc_storage.c
         src/bink_native.c
         src/ma2_tank_fixedstep.c

@@ -36,6 +36,10 @@ Beside the game
   library sources: https://www.gyan.dev/ffmpeg/builds/ - downloaded from
   gyan.dev on your PC during the install (each file checked against its
   SHA-256); not in the installer download
+  SDL 3.4.20 (SDL3.dll, official release build) - zlib licence - reads
+  PlayStation and other controllers that XInput does not see -
+  SDL3-LICENSE.txt - https://github.com/libsdl-org/SDL - in the installer
+  download (checked against its SHA-256 when the installer is built)
   Microsoft Visual C++ runtime DLLs - Microsoft's redistributable terms -
   copied from the Build Tools on your PC during the install; not in the
   installer download

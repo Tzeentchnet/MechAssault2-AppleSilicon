@@ -4,6 +4,8 @@ new window cannot start). Replays the wizard against a recorded install log (no 
 """
 import json, os, shutil, sys, tempfile, time
 from pathlib import Path
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+import isolate                                             # noqa: E402  (11-25: never the real %LOCALAPPDATA%\MechAssault2; first, before any installer import)
 os.environ['MA2_UI_MODULE'] = 'gui_legacy'               # the rig loads gui_legacy.py under the name 'gui'
 import rig
 from rig import WORK, pump, until, snap
@@ -725,7 +727,7 @@ def scenario_extras():
     click(app, 'Install'); until(root, lambda: app.pages['install'].failed, 90)
     p = app.pages['install']; pump(root, 0.4); msg = p.fail_msg.cget('text')
     check('compile error: names the compiler or linker error', p.failed and p.failed[0] == 'compile_error' and 'compiler or linker reported an error' in msg, msg)
-    check('compile error: suggests a simple folder, does not lead with antivirus', 'C:\\Games\\MechAssault 2' in msg and 'antivirus' not in msg.lower(), msg)
+    check('compile error: suggests a simple folder, does not lead with antivirus', 'C:\\Games\\MechAssault 2 Expanded' in msg and 'antivirus' not in msg.lower(), msg)
     b = __import__('gui').FAILURES['build_failed'][1]
     check('build failed (no compiler error): antivirus is not the first suspect', not b.startswith('This is usually caused by antivirus'), b)
     os.environ.pop('MA2_FAKE_FAIL'); root.destroy()

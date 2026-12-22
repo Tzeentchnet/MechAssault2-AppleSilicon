@@ -509,6 +509,9 @@ static int ai_fire_off(uint32_t ai, uint32_t weapon, uint32_t tgt, Ma2Vec3 from,
     uint32_t base = v - 32; g_esp = base;
     g_ecx = tgt; PUSH32(g_esp, 0u); PUSH32(g_esp, v + 16); PUSH32(g_esp, 0x001B43FCu); ap();
     if (off) { MEMF(v + 16) += off->x; MEMF(v + 20) += off->y; MEMF(v + 24) += off->z; }
+    /* 1.2.6 (report 194407): never fire from or at a point that is not a number; the game would launch a shot at a NaN position */
+    for (int k = 0; k < 3; k++)
+        if (!isfinite(MEMF(v + 4u * k)) || !isfinite(MEMF(v + 16u + 4u * k))) { regs_restore(&r); c7_add("F41", "nan_aim", 1); return -1; }
     g_esp = base;
     PUSH32(g_esp, tgt); PUSH32(g_esp, weapon); PUSH32(g_esp, v + 16); PUSH32(g_esp, v); PUSH32(g_esp, ai);
     PUSH32(g_esp, 0x001B4805u); f();
@@ -742,7 +745,7 @@ static void lead_learn(const Ma2World *w)
         int fi = -1, fo = 0;
         for (int q = 0; q < 64; q++) { if (g_pfly[q].ent == ent) { fi = q; break; } if (g_pfly[q].t0 < g_pfly[fo].t0) fo = q; }
         if (fi < 0) { g_pfly[fo].ent = ent; g_pfly[fo].t0 = w->time; g_pfly[fo].p0 = w->proj[i].pos; }
-        if (sp < 20.f || sp > 3000.f) continue;
+        if (!(sp >= 20.f && sp <= 3000.f)) continue;   /* 1.2.6: also a NaN speed (report 194407: one NaN shot made a template's speed NaN for good) */
         for (j = 0; j < g_npspd && g_pspd[j].tmpl != tm; j++) {}
         if (j == g_npspd) { if (g_npspd >= 256) continue; g_pspd[g_npspd].tmpl = tm; g_pspd[g_npspd].speed = sp; g_npspd++; c7_max("F41", "speeds_learnt", g_npspd); }
         else g_pspd[j].speed += (sp - g_pspd[j].speed) * 0.2f;
@@ -774,10 +777,11 @@ static Ma2Vec3 lead_off(const BotCtrl *c, const Ma2PlayerView *t, uint32_t wpn, 
         uint32_t tm = gva_ok(wpn, 0xA0) ? MEM32(wpn + 0x7C) : 0;
         for (int j = 0; j < g_npspd; j++) if (g_pspd[j].tmpl == tm && g_pspd[j].navg >= 3) { sp = g_pspd[j].avg; c7_add("chargefire", "lead_avg", 1); break; }
     }
-    if (sp <= 0.f) { c7_add("F41", "no_speed", 1); return z; }
+    if (!(sp > 0.f)) { c7_add("F41", "no_speed", 1); return z; }
     float k = d / sp * (skill_k(c) == 3 && ma2_bots_dragoon() ? 1.0f : q[skill_k(c)]);   /* Dragoon: perfect lead */
     Ma2Vec3 o = { t->vel.x * k, t->vel.y * k * 0.5f, t->vel.z * k };
     float m = sqrtf(o.x * o.x + o.y * o.y + o.z * o.z);
+    if (!isfinite(m)) { c7_add("F41", "nan_lead", 1); return z; }   /* 1.2.6: a NaN target velocity never leads a shot */
     if (m > 40.f) { float s = 40.f / m; o.x *= s; o.y *= s; o.z *= s; m = 40.f; }
     c7_add("F41", "lead_shots", 1); c7_add("F41", "lead_m_sum", m);
     return o;
@@ -3435,7 +3439,11 @@ static void body_teleport(uint32_t a, Ma2Vec3 p)
     for (int i = 0; i < 3; i++) { MEMF(comp + pos3[i]) = p.x; MEMF(comp + pos3[i] + 4) = p.y; MEMF(comp + pos3[i] + 8) = p.z; }
     MEMF(comp + 0x24) = p.y - 0.032f; MEMF(comp + 0x60) = p.y - 0.032f;
     MEMF(comp + 0x14) = 0.f; MEMF(comp + 0x1C) = 0.f; MEMF(comp + 0x20) = 0.f; MEMF(comp + 0x50) = 0.f; MEMF(comp + 0x58) = 0.f; MEMF(comp + 0x5C) = 0.f;
-    MEMF(a + 0x4C0) = p.x; MEMF(a + 0x4C4) = p.y; MEMF(a + 0x4C8) = p.z;
+    /* actor+0x4C0 is the physics position of the walkers only (pilot, 'Mech, BattleArmor). In a tank it is the inside of the
+     * MOPH physics component at +0x488: +0x4C8 is the vtable of its current transform (MOPH+0x40), and writing z there made
+     * the next call through it jump to a float (seed-harvest tour, tank set down: [ICALL] not code, AV in sub_002ADDE0). */
+    const int k = actor_kind(a);
+    if (k == MA2_KIND_PILOT || k == MA2_KIND_MECH || k == MA2_KIND_BATTLEARMOR) { MEMF(a + 0x4C0) = p.x; MEMF(a + 0x4C4) = p.y; MEMF(a + 0x4C8) = p.z; }
 }
 static int frozen_tele_pt(const BotCtrl *c, const Ma2PlayerView *me, Ma2Vec3 *out)
 {
@@ -6680,9 +6688,9 @@ static void ctrl_pilot_bomb(int index, Bot *b, const Ma2World *w, const Ma2Playe
     }
     /* Set it off by hand (fire again = sub_E6838, the human's second press): an enemy inside 20 m of our bomb,
      * no teammate inside its 25 m blast, and we are 30 m+ clear. The game's own trigger needs the enemy to
-     * stay 5 s inside 15 m; a walker crossing it does not. [C7] pbomb detonate / skip_det_team. */
+     * stay 5 s inside 15 m; a walker crossing it does not. [C7] pbombdet detonate / skip_det_team. */
     if (out && c->bomb_pack && w->time - c->bomb_t > 1.0 && w->time >= c->bomb_det_next && hdist2(me->pos, c->bomb_pos) > 30.f &&
-        c7_on("pbomb", "RECOMP_BOT_BOMB_DETONATE", "BombDetonate", 1)) {
+        c7_on("pbombdet", "RECOMP_BOT_BOMB_DETONATE", "BombDetonate", 1)) {
         const Ma2PlayerView *foe = NULL; int team = 0;
         for (int i = 0; i < w->nplayers; i++) {
             const Ma2PlayerView *p = &w->players[i];
@@ -6691,10 +6699,10 @@ static void ctrl_pilot_bomb(int index, Bot *b, const Ma2World *w, const Ma2Playe
             if (w->team_mode && p->nation == me->nation) { if (d < 25.f) team = 1; }
             else if (d < 20.f) foe = p;
         }
-        if (foe && team) { c7_add("pbomb", "skip_det_team", 1); c->bomb_det_next = w->time + 0.5; }
+        if (foe && team) { c7_add("pbombdet", "skip_det_team", 1); c->bomb_det_next = w->time + 0.5; }
         else if (foe) {
             ctrl_tap(c, 21, 2); c->bomb_det_next = w->time + 1.5;
-            c7_add("pbomb", "detonate", 1);
+            c7_add("pbombdet", "detonate", 1);
             if (diag) fprintf(stderr, "[BOT-BOMB] t=%.1f bot=%d DETONATE at %.0f,%.0f foe=%08X kind=%d d=%.1f me_d=%.0f%s", w->time, index, c->bomb_pos.x, c->bomb_pos.z,
                               foe->actor, foe->kind, hdist2(foe->pos, c->bomb_pos), hdist2(me->pos, c->bomb_pos), "\n");
         }

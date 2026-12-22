@@ -777,7 +777,8 @@ static void obj_bomb_mode_spot(Ma2Brain *b, const Ma2World *w, const Ma2PlayerVi
     const Ma2ObjectiveView *pick = NULL; float pd = 0.0f;
     if (me->actor != b->bspot_actor) { b->bspot_actor = me->actor; b->bspot_t0 = 0.0; b->bspot_done = 0; }   /* a new life */
     if (b->bomb_out) b->bspot_done = 1;
-    if (kind < 0 || b->bspot_done || !c7_on("pbomb", "RECOMP_BOT_BOMB_SPOTS", "BombSpots", 1)) return;
+    if (kind < 0 || b->bspot_done || !c7_on("bombspots", "RECOMP_BOT_BOMB_SPOTS", "BombSpots", 1)) return;
+    if (!c7_on("pbomb", "RECOMP_BOT_PILOT_BOMB", "PilotBomb", 1)) return;   /* no pilot bombs: no walk to a spot either */
     for (i = 0; i < w->nobjectives; i++) {
         const Ma2ObjectiveView *o = &w->objectives[i];
         float d = hdist(me->pos, o->pos);
@@ -787,7 +788,7 @@ static void obj_bomb_mode_spot(Ma2Brain *b, const Ma2World *w, const Ma2PlayerVi
     }
     if (!pick) return;
     if (b->bspot_t0 == 0.0) b->bspot_t0 = b->now;
-    if (b->now - b->bspot_t0 > 5.0) { b->bspot_done = 1; c7_add("pbomb", "spot_gave_up", 1); return; }   /* not worth more of a life on foot */
+    if (b->now - b->bspot_t0 > 5.0) { b->bspot_done = 1; c7_add("bombspots", "spot_gave_up", 1); return; }   /* not worth more of a life on foot */
     obj_set(b, OP_BOMB, pick->pos, 2.0f, 1.35f, s, pick->entity);
 }
 

@@ -105,7 +105,8 @@ struct Parser {
     static void utf8(std::string& o, unsigned cp) {
         if (cp < 0x80) o += char(cp);
         else if (cp < 0x800) { o += char(0xC0 | (cp >> 6)); o += char(0x80 | (cp & 63)); }
-        else { o += char(0xE0 | (cp >> 12)); o += char(0x80 | ((cp >> 6) & 63)); o += char(0x80 | (cp & 63)); }
+        else if (cp < 0x10000) { o += char(0xE0 | (cp >> 12)); o += char(0x80 | ((cp >> 6) & 63)); o += char(0x80 | (cp & 63)); }
+        else { o += char(0xF0 | (cp >> 18)); o += char(0x80 | ((cp >> 12) & 63)); o += char(0x80 | ((cp >> 6) & 63)); o += char(0x80 | (cp & 63)); }
     }
     bool str(std::string& o) {
         if (t[p] != '"') return false;
@@ -122,6 +123,13 @@ struct Parser {
                     if (p + 4 > t.size()) return false;
                     unsigned cp = unsigned(strtoul(t.substr(p, 4).c_str(), nullptr, 16));
                     p += 4;
+                    // 1.2.4: a character past U+FFFF comes as a surrogate pair (Python's json.dumps writes an emoji as
+                    // \ud83c\udfae): one 4-byte UTF-8 character, not two invalid 3-byte ones (an emoji folder in an
+                    // automation path named no file).
+                    if (cp >= 0xD800 && cp < 0xDC00 && p + 6 <= t.size() && t[p] == '\\' && t[p + 1] == 'u') {
+                        unsigned lo = unsigned(strtoul(t.substr(p + 2, 4).c_str(), nullptr, 16));
+                        if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); p += 6; }
+                    }
                     utf8(o, cp);
                     break;
                 }

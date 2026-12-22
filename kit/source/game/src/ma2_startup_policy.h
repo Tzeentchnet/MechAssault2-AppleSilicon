@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "pc_path.h"   /* 1.2.4: PC_PATH_BYTES: the logs folder is UTF-8 (a Japanese or emoji user name) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,7 +70,7 @@ static inline int ma2_prune_dumps(const char *dir, int keep)
 {
     static const char *const kinds[2] = { "crash-*.dmp", "hang-*.dmp" };
     Ma2DumpFile files[256];
-    char pattern[MAX_PATH], path[MAX_PATH];
+    char pattern[PC_PATH_BYTES], path[PC_PATH_BYTES];
     int n = 0, deleted = 0, i, k;
     WIN32_FIND_DATAA f;
     HANDLE h;
@@ -111,7 +112,7 @@ static inline int ma2_log_name_cmp(const void *a, const void *b) { return strcmp
 /* Deletes the oldest game logs so that at most `keep` remain. Returns how many were deleted. */
 static inline int ma2_prune_logs(const char *dir, int keep)
 {
-    char pattern[MAX_PATH], path[MAX_PATH];
+    char pattern[PC_PATH_BYTES], path[PC_PATH_BYTES];
     char (*names)[48];
     int n = 0, cap = 512, deleted = 0, i;
     WIN32_FIND_DATAA f;

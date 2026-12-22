@@ -30,19 +30,25 @@ Guest (Player Options). Game Demos is replaced by Custom Scenarios.
 Player Options: press 1 in the lobby (RB on a controller) or pause during
 play. Video Settings, Volume and Controls hold the PC options, drawn in the
 game's own style. On-screen prompts follow the device you used last and your
-current key bindings.
+current key bindings. Turning the camera with the mouse during play does not
+switch them to the keyboard.
 
 
 CONTROLLER
 ----------
 Xbox-style (XInput) controllers work as soon as they are plugged in, together
-with keyboard and mouse. PlayStation and older DirectInput-only pads need a
-tool such as Steam Input or DS4Windows.
+with keyboard and mouse. PlayStation (DualShock 4, DualSense), Switch Pro and
+most other USB or Bluetooth controllers work too. If DS4Windows or a similar
+tool also shows your PlayStation controller as an Xbox controller, the game
+uses that copy and ignores the other.
 
 Controls (with a controller in use) has "Invert right stick Y" and
 "Vibration"; they are saved in your player profile. Each Controls page links
 to the other device's page, so you can set up the controller with the mouse.
-Vibration works on Xbox-style (XInput) controllers. It stops when you switch
+Button prompts: Automatic shows the names for the controller you use. Xbox or
+PlayStation shows those names on any controller, for example a PlayStation
+controller through Steam Input, which looks like an Xbox controller.
+Vibration works on Xbox and PlayStation controllers. It stops when you switch
 to keyboard and mouse or leave the game window.
 
 In the tutorials, "Start" is shown as Esc while you play with the keyboard,

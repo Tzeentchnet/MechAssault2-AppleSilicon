@@ -90,7 +90,7 @@ struct Json {
     std::string value(int i) const {return i>=0?text.substr(tokens[i].start,tokens[i].end-tokens[i].start):std::string();}
     int member(int object,const char *key) const {
         if(object<0 || tokens[object].type!=JSMN_OBJECT)return -1;
-        for(int i=object+1;i<after[object];){int v=i+1;if(value(i)==key)return v;i=after[v];}return -1;
+        for(int i=object+1;i<after[object];){int v=i+1;if(v>=after[object])return -1;if(value(i)==key)return v;i=after[v];}return -1;   /* a key with no value: not found */
     }
     std::string string(int object,const char *key) const {
         int i=member(object,key);return i>=0&&tokens[i].type==JSMN_STRING?value(i):std::string();
@@ -104,6 +104,7 @@ struct Json {
 struct PendingRead;
 struct Resource {
     std::string file,sha,name,kind;
+    fs::path folder;   /* the index's folder: the enhanced pack, or pc_assets' extra pack (1.2.2: PC QTE sprites) */
     uint32_t width=0,height=0,depth=0,frames=0,mips=0,scale=0;
     uint64_t used=0,bytes=0;
     int status=0;
@@ -123,38 +124,65 @@ Pack packs[2];Pack *active=nullptr;
 int quality=-1;uint64_t generation=0,serial=0;
 Nv2aTexturePackStats stats={};
 bool tracing(){static bool on=getenv("RECOMP_TEXTURE_PACK_TRACE")!=nullptr;return on;}
+/* One index.json: its resources and pixel keys are appended to the pack. Throws on a malformed index. */
+void read_index(Pack &p,const fs::path &folder,int scale) {
+    Json j(folder/"index.json");
+    if(j.number(0,"schema")!=1 || j.number(0,"scale")!=(unsigned)scale)throw std::runtime_error("unsupported pack schema/scale");
+    int resources=j.member(0,"resources");if(resources<0 || j.tokens[resources].type!=JSMN_OBJECT)throw std::runtime_error("missing resources");
+    for(int i=resources+1;i<j.after[resources];){
+        int object=i+1;if(object>=j.after[resources])break;i=j.after[object];Resource r;
+        r.file=j.string(object,"dds_file");r.sha=j.string(object,"dds_sha256");r.name=j.string(object,"name");r.kind=j.string(object,"kind");
+        r.width=j.number(object,"original_width");r.height=j.number(object,"original_height");r.depth=j.number(object,"original_depth",1);
+        r.frames=j.number(object,"frames",1);r.mips=j.number(object,"mip_levels");r.scale=scale;r.folder=folder;
+        if(!r.width || !r.height || !r.depth || !r.frames || !r.mips || r.width>4096 || r.height>4096 || r.depth>2048 || r.frames>2048 || r.mips>15 ||
+           r.file.size()!=77 || r.file.compare(0,9,"textures/") || r.file.compare(73,4,".dds") || !digest_text(r.file.substr(9,64)) || !digest_text(r.sha) ||
+           j.number(object,"width")!=r.width*scale || j.number(object,"height")!=r.height*scale || j.number(object,"depth",1)!=r.depth)continue;
+        if(r.kind!="2d"&&r.kind!="array"&&r.kind!="cube"&&r.kind!="volume")continue;
+        if((r.kind=="cube"&&(r.frames!=6||r.depth!=1)) || (r.kind=="volume"&&r.frames!=1))continue;
+        p.dims.insert(dims_key(r.width,r.height,r.kind=="volume",r.kind=="cube"));
+        size_t id=p.resources.size();p.resources.push_back(std::move(r));
+        auto add=[&](const std::string &key,unsigned slice){if(!digest_text(key))return;
+            uint32_t e=(uint32_t)p.entries.size();if(p.matches.emplace(key,e).second)p.entries.push_back({id,slice});};
+        if(p.resources.back().kind=="array") {
+            int frames=j.member(object,"original_frame_match_keys");
+            if(frames>=0 && j.tokens[frames].type==JSMN_ARRAY && j.tokens[frames].size==(int)p.resources.back().frames) {
+                unsigned slice=0;for(int f=frames+1;f<j.after[frames];f=j.after[f])add(j.value(f),slice++);
+            }
+        } else add(j.string(object,"original_rgba_match_key"),0);
+    }
+}
 void load_index(Pack &p,int scale) {
     p.attempted=true;
     const char *root=getenv("RECOMP_TEXTURE_PACK_DIR");
     p.folder=fs::u8path(root&&*root?root:"game_files/texture_packs")/(std::to_string(scale)+"x");
     try {
-        Json j(p.folder/"index.json");
-        if(j.number(0,"schema")!=1 || j.number(0,"scale")!=(unsigned)scale)throw std::runtime_error("unsupported pack schema/scale");
-        int resources=j.member(0,"resources");if(resources<0 || j.tokens[resources].type!=JSMN_OBJECT)throw std::runtime_error("missing resources");
-        for(int i=resources+1;i<j.after[resources];){
-            int object=i+1;i=j.after[object];Resource r;
-            r.file=j.string(object,"dds_file");r.sha=j.string(object,"dds_sha256");r.name=j.string(object,"name");r.kind=j.string(object,"kind");
-            r.width=j.number(object,"original_width");r.height=j.number(object,"original_height");r.depth=j.number(object,"original_depth",1);
-            r.frames=j.number(object,"frames",1);r.mips=j.number(object,"mip_levels");r.scale=scale;
-            if(!r.width || !r.height || !r.depth || !r.frames || !r.mips || r.width>4096 || r.height>4096 || r.depth>2048 || r.frames>2048 || r.mips>15 ||
-               r.file.size()!=77 || r.file.compare(0,9,"textures/") || r.file.compare(73,4,".dds") || !digest_text(r.file.substr(9,64)) || !digest_text(r.sha) ||
-               j.number(object,"width")!=r.width*scale || j.number(object,"height")!=r.height*scale || j.number(object,"depth",1)!=r.depth)continue;
-            if(r.kind!="2d"&&r.kind!="array"&&r.kind!="cube"&&r.kind!="volume")continue;
-            if((r.kind=="cube"&&(r.frames!=6||r.depth!=1)) || (r.kind=="volume"&&r.frames!=1))continue;
-            p.dims.insert(dims_key(r.width,r.height,r.kind=="volume",r.kind=="cube"));
-            size_t id=p.resources.size();p.resources.push_back(std::move(r));
-            auto add=[&](const std::string &key,unsigned slice){if(!digest_text(key))return;
-                uint32_t e=(uint32_t)p.entries.size();if(p.matches.emplace(key,e).second)p.entries.push_back({id,slice});};
-            if(p.resources.back().kind=="array") {
-                int frames=j.member(object,"original_frame_match_keys");
-                if(frames>=0 && j.tokens[frames].type==JSMN_ARRAY && j.tokens[frames].size==(int)p.resources.back().frames) {
-                    unsigned slice=0;for(int f=frames+1;f<j.after[frames];f=j.after[f])add(j.value(f),slice++);
-                }
-            } else add(j.string(object,"original_rgba_match_key"),0);
-        }
+        read_index(p,p.folder,scale);
         fprintf(stderr,"[TEXTURE-PACK] %dx index: %zu resources, %zu pixel matches\n",scale,p.resources.size(),p.entries.size());
     } catch(const std::exception &e) {p.resources.clear();p.entries.clear();p.matches.clear();p.dims.clear();
         fprintf(stderr,"[TEXTURE-PACK] %dx unavailable: %s; using originals\n",scale,e.what());}
+    /* 1.2.2: the PC QTE sprites drawn at this size by the installer (qte_icons.py), beside the enhanced pack.
+     * Its keys are the 1x PC sprites' pixels, so they never replace a disc texture. A bad extra index is dropped on its own. */
+    const char *extra_root=getenv("RECOMP_PC_TEXTURE_PACK_DIR");
+    fs::path extra=fs::u8path(extra_root&&*extra_root?extra_root:"pc_assets/texture_packs")/(std::to_string(scale)+"x");
+    std::error_code missing;
+    if(!fs::is_regular_file(extra/"index.json",missing))return;
+    size_t resources=p.resources.size(),entries=p.entries.size();
+    std::vector<std::string> added;
+    try {
+        Pack extra_pack;read_index(extra_pack,extra,scale);
+        for(auto &key:extra_pack.matches){
+            if(p.matches.count(key.first))continue;
+            const Entry &e=extra_pack.entries[key.second];
+            uint32_t id=(uint32_t)p.entries.size();p.resources.push_back(extra_pack.resources[e.resource]);
+            p.entries.push_back({p.resources.size()-1,e.slice});p.matches.emplace(key.first,id);added.push_back(key.first);
+            const Resource &r=p.resources.back();p.dims.insert(dims_key(r.width,r.height,r.kind=="volume",r.kind=="cube"));
+        }
+        fprintf(stderr,"[TEXTURE-PACK] %dx PC sprites: %zu resources\n",scale,added.size());
+    } catch(const std::exception &e) {
+        for(auto &key:added)p.matches.erase(key);
+        p.resources.resize(resources);p.entries.resize(entries);
+        fprintf(stderr,"[TEXTURE-PACK] %dx PC sprites unavailable: %s\n",scale,e.what());
+    }
 }
 void evict(Resource &r) {
     if(r.gpu)nv2a_gpu_cpu_count(NV2A_CPU_PACK_EVICT,1);
@@ -225,7 +253,7 @@ bool load_gpu(ID3D11Device *device,Resource &r) {
     std::vector<uint8_t> bytes;
     try {
         CpuPhase read(NV2A_CPU_PACK_READ);
-        bytes=read_verified(active->folder/fs::u8path(r.file),r.sha,r.kind);read.bytes=bytes.size();
+        bytes=read_verified(r.folder/fs::u8path(r.file),r.sha,r.kind);read.bytes=bytes.size();
     } catch(const std::exception &e) {r.status=-1;stats.failures++;if(tracing()||stats.failures<=16)fprintf(stderr,"[TEXTURE-PACK] original fallback: %s (%s)\n",r.name.c_str(),e.what());return false;}
     return create_gpu(device,r,bytes);
 }
@@ -275,7 +303,7 @@ bool async_reads() {
 }
 void queue_read(Resource &r) {
     auto job=std::make_shared<PendingRead>();
-    job->path=active->folder/fs::u8path(r.file);job->sha=r.sha;job->kind=r.kind;
+    job->path=r.folder/fs::u8path(r.file);job->sha=r.sha;job->kind=r.kind;
     {   /* T2-3 B6.2 (R11 E2): a failed thread start must not leave r.pending set forever */
         std::lock_guard<std::mutex> hold(reads.lock);
         if(!reads.started){std::thread(read_worker).detach();reads.started=true;}
@@ -344,12 +372,12 @@ static int scheduled_quality(int selected) {
             long q=strtol(end+1,&end,10);at[count]=(int)sec;to[count]=(int)std::clamp(q,0L,2L);count++;
             v=*end==','?end+1:end;
         }
-        if(count)fprintf(stderr,"[TEXTURE-PACK] TQ schedule: %d steps\n",count);
+        if(count)fprintf(stderr,"[TEXTURE-PACK] TQ schedule: %d steps\n",count);
     }
     if(!count)return selected;
     ULONGLONG now=GetTickCount64();if(!start)start=now;
     while(step<count && now-start>=(ULONGLONG)at[step]*1000ull){forced=to[step];
-        fprintf(stderr,"[TEXTURE-PACK] TQ schedule step %d: quality %d at %d s\n",step,forced,at[step]);step++;}
+        fprintf(stderr,"[TEXTURE-PACK] TQ schedule step %d: quality %d at %d s\n",step,forced,at[step]);step++;}
     return forced>=0?forced:selected;
 }
 extern "C" void nv2a_texture_pack_frame(void) {

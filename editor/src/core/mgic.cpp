@@ -142,6 +142,9 @@ bool read_picture(const Mgic& m, Picture& p, std::string* err) {
     p.depth = std::max(1u, pic->u32(T_DPTH, 1));
     const MgicChunk* bits = pic->chunk(T_BITS);
     if (!bits || !p.width || !p.height || p.width > 16384 || p.height > 16384) { if (err) *err = "bad PIC"; return false; }
+    // A damaged or hostile file's 2 billion mip levels make level_offset loop for minutes (a 16384 picture has 15 levels);
+    // absurd frame and depth counts overflow the size sums.
+    if (p.mips > 16 || p.frames > 4096 || p.depth > 4096) { if (err) *err = "bad PIC"; return false; }
     p.bits = bits->data;
     if (!p.dxt() && !bytes_per_pixel(p.format())) { if (err) *err = "unsupported pixel format"; return false; }
     if (!p.dxt() && !p.swizzled()) {

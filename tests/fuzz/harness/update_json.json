@@ -1,0 +1,9 @@
+{
+  "about": "game update check answer: latest + notes JSON, version compare, relay address",
+  "kind": "c",
+  "src": "update_json.c",
+  "include": ["kit/source/game/src", "kit/source/runtime/src"],
+  "max_len": 65536,
+  "timeout": 10,
+  "seed_globs": ["**/*.json"]
+}

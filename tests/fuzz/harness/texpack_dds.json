@@ -1,0 +1,13 @@
+{
+  "about": "texture pack DDS replacement: BC7 check, volume swap, DirectXTex loader on a WARP device",
+  "kind": "cpp",
+  "src": "texpack_dds.cpp",
+  "slices": [["kit/source/runtime/src/kernel/nv2a_texture_pack.cpp", ["word", "set_word", "volume_rgba"]]],
+  "sources": ["kit/source/runtime/src/kernel/vendor/directxtex/DDSTextureLoader11.cpp"],
+  "include": ["kit/source/runtime/src/kernel"],
+  "libs": ["d3d11.lib", "dxguid.lib", "user32.lib"],
+  "max_len": 1048576,
+  "timeout": 30,
+  "rss_mb": 6144,
+  "seed_globs": ["*.dds"]
+}

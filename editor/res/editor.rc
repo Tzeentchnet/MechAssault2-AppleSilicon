@@ -2,14 +2,16 @@
 // The project icon (kit/source/game/src/app.ico, original art) with a yellow "SE" badge.
 // Rebuild ma2se.ico from that icon with make_se_icon.py; it keeps the game icon's sizes and adds 256.
 101 ICON "ma2se.ico"
+// 1.2.4: UTF-8 as the process code page (narrow paths are UTF-8, as in the game).
+1 24 "editor.manifest"
 // The MA2 dictionary (snapshot of dictionary/catalog.json; refresh data/catalog.json).
 201 RCDATA "..\data\catalog.json"
 // Palette audit verdicts (template uid -> kind), from dictionary/audit.json.
 202 RCDATA "..\data\palette_kinds.tsv"
 // Same number as src/app/version.h.
 1 VERSIONINFO
- FILEVERSION 1,1,5,0
- PRODUCTVERSION 1,1,5,0
+ FILEVERSION 1,2,7,0
+ PRODUCTVERSION 1,2,7,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -20,9 +22,9 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "FileDescription", "MA2 Scenario Editor\0"
-   VALUE "FileVersion", "1.1.5\0"
-   VALUE "ProductName", "MechAssault 2 PC Recomp (unofficial)\0"
-   VALUE "ProductVersion", "1.1.5\0"
+   VALUE "FileVersion", "1.2.7\0"
+   VALUE "ProductName", "MechAssault 2 Expanded (unofficial)\0"
+   VALUE "ProductVersion", "1.2.7\0"
    VALUE "OriginalFilename", "MA2 Scenario Editor.exe\0"
   END
  END

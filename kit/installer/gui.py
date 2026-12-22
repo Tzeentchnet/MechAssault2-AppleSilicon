@@ -1,4 +1,4 @@
-"""The MechAssault 2 PC Recomp Installer window (install.py does the work; precheck.py does the checks).
+"""The MechAssault 2 Expanded Installer window (install.py does the work; precheck.py does the checks).
 
 The common path is three screens: Setup (choose the disc, press Install), Installing, Done (LAUNCH). Everything else is a state of
 those: Install options and Troubleshooting pages, Update / Repair / Continue for an existing or interrupted install, and the
@@ -12,7 +12,7 @@ import ctypes, faulthandler, json, os, sys, time, traceback      # the standard 
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TITLE = 'MechAssault 2 PC Recomp Installer'
+TITLE = 'MechAssault 2 Expanded Installer'
 APP_ID = 'MechAssault2.PCRecomp.Installer'
 STARTUP_LOG = (None, None)
 
@@ -44,6 +44,7 @@ try:
     import tkinter as tk
     from tkinter import filedialog, ttk
     import install, precheck, progress, ui_theme                     # noqa: E402
+    import selfupdate                                                 # noqa: E402  (1.1.7: Update to the newest version)
     import ui_kit, ui_win                                             # noqa: E402
     from ui_kit import P, HexButton, Link, Toggle, Segment, Zone      # noqa: E402
 except Exception:                                                     # the classic window may still work (main() falls back)
@@ -64,6 +65,7 @@ PHASES = [('read', 'Reading your disc', ('check', 'disc', 'extract', 'verify')),
           ('setup', 'Setting things up', ('analyze', 'recompile', 'generate', 'patch')),
           ('build', 'Building the game', ('build',)),
           ('install', 'Installing', ('assets', 'install')),
+          ('shaders', 'Building shaders ahead of time', ('shaders',)),
           ('textures-2x', 'HD textures', ('textures-2x',)),
           ('textures-4x', 'Ultra HD textures', ('textures-4x',)),
           ('videos', 'Upscaled movies', ('videos',)),
@@ -73,7 +75,7 @@ TEX_NAMES = {'original': 'Original', '2x': 'HD', '4x': 'Ultra HD'}
 FAILED = {
     'build_failed': ('Building the game didn\'t finish', 'Something stopped the build. Your progress is saved, so try again.'),
     'compile_error': ('Building the game failed', 'The C++ tools reported an error. If the install folder\'s name has unusual characters, '
-                      'choose a simple one such as C:\\Games\\MechAssault 2. Otherwise try again.'),
+                      'choose a simple one such as C:\\Games\\MechAssault 2 Expanded. Otherwise try again.'),
     'access_denied': ('Windows or your antivirus blocked a file', 'If your antivirus reported a threat in the install folder and you trust '
                       'this game, restore the file from its protection history, then try again.'),
     'out_of_memory': ('This PC ran out of memory', 'Close other programs, especially web browsers and Discord.'
@@ -86,6 +88,8 @@ FAILED = {
                         'or a damaged download doesn\'t work), then try again.'),
     'compiler': ('Microsoft\'s C++ tools didn\'t work', 'Try again. If it keeps happening, collect diagnostics from Help.'),
     'unexpected': ('Something went wrong', 'Your progress is saved, so try again. If it keeps happening, collect diagnostics from Help.'),
+    'busy': ('Another installer is using this folder', 'Wait until the other MechAssault 2 Expanded installer finishes, or close it, '
+             'then press Try again. Nothing was changed.'),          # 1.2.4 (install.FolderGuard)
 }
 DISC_HINTS = {'not_xbox': ('That isn\'t an Xbox disc image', 'Choose an .iso or .xiso made from the MechAssault 2 disc'),
               'no_xbe': ('That isn\'t a MechAssault 2 disc image', 'It is a different game or an incomplete copy'),
@@ -100,11 +104,49 @@ DISC_HINTS = {'not_xbox': ('That isn\'t an Xbox disc image', 'Choose an .iso or 
               'read_error': ('Windows couldn\'t read that file', 'Choose the disc image again'),
               'relative': ('Choose the file itself', 'Use Browse to pick it'),
               'disc': ('The disc image couldn\'t be read', 'Choose it again, or make the disc image again')}
+BUILD_NOTE = 'High CPU use and fan noise for 10-60 minutes are normal.'          # 1.1.6 (I1): the build step looks busy, not stuck
+QUICK_NOTE = 'Only the parts that changed are compiled again.'                    # 1.1.7: the build step of a quick rebuild
+# 1.2.2 (STRINGS-seed.md, draft): Install options; the same label and note as the launcher's tick (recomplauncher.json)
+SEED_LABEL = 'Build shaders ahead of time'
+SEED_TEXT = 'Builds the game\'s shaders during install so the first play doesn\'t stutter (for example at the first explosion).'
+SEED_COST = 'Adds up to 5 minutes to the install.'
+REBUILD_TITLE = 'Rebuild the game from scratch'                                    # 1.1.7: Install options, on Update and Repair
+REBUILD_SUB = 'Slower. Every part of the game is made again instead of only what changed.'
+OVERRUN = 'Taking longer than estimated, still working'
 MEMWAIT_TITLE = 'Waiting for memory'
 MEMWAIT_NOTE = 'Close other programs, such as web browsers and Discord. The build carries on by itself when memory frees up.'
 MEMWAIT_HINT = ('If it keeps waiting, check that Windows manages the page file size automatically (Settings > System > About > Advanced '
                 'system settings > Performance Settings > Advanced > Virtual memory), and free a few GB on C: if it is nearly full.')
 SAC_TEXT = 'Windows Smart App Control is on. If it blocks the game, setup will help.'
+# 1.1.7 self-update: an existing install, a newer release announced by the project's server (selfupdate.py)
+SU_OFFER = 'Version %s is available.'
+SU_LINK = 'Update to %s'
+SU_KICKER = 'UPDATE TO %s'
+SU_DOWNLOADING = 'Downloading version %s'
+SU_STARTING = 'Starting the new installer'
+SU_BODY = ('The new installer comes from the project\'s GitHub releases page and is checked before it runs. It then updates this '
+           'install; your settings and saves stay as they are.')
+SU_SIZE = '%d of %d MB'
+SU_FAILED_KICKER = 'UPDATE NOT STARTED'
+# 1.2.0: a reply from the developer to a report sent from this PC (report.check_replies), shown first, once
+RP_TITLE = 'A REPLY TO YOUR REPORT'
+RP_HEAD = 'Reply to your report %s (%s)'
+RP_FROM = 'From the developer:'
+RP_ANSWER = 'Your answer'
+RP_PRIVATE = 'Please don\'t type personal details. You\'re anonymous if you don\'t.'
+RP_ATTACH = 'Attach my latest logs'
+RP_ATTACH_NOTE = 'Adds the game and installer logs, your settings and PC details, like a report.'
+RP_SEND = 'SEND ANSWER'
+RP_LATER = 'Close'
+RP_SENDING = 'Sending…'
+RP_SENT = 'Answer sent.'
+RP_SENT_LOGS = 'Answer sent with your latest logs.'
+RP_FAILED = 'Could not send your answer (%s).'
+RP_TRY = 'Try again'
+RP_EMPTY = 'Type an answer first.'
+RP_NOT_NOW = 'The developer can\'t take an answer to this message any more.'
+RP_DONE = 'DONE'
+RP_NEXT = 'NEXT REPLY'
 HELP_TEXT = [
     ('Windows warned me about the installer', 'Windows SmartScreen warns about programs it does not recognize, and this installer is not '
      'code-signed. If you downloaded it from where you expected, choose More info, then Run anyway. The installer never changes your '
@@ -113,7 +155,8 @@ HELP_TEXT = [
      'disc image (.iso or .xiso) or a folder. Tools that copy original Xbox discs are widely documented. This installer never links to '
      'download sites and carries no game files: the game\'s program, art, sound and levels all come from your disc.'),
     ('What does the installer do?', None),                  # TECH
-    ('How long does it take?', 'Usually 15 to 40 minutes, depending on the PC. HD textures and upscaled movies are made on your graphics '
+    ('How long does it take?', 'Usually 15 to 40 minutes, depending on the PC. Later updates usually take a few minutes, because only '
+     'the parts that changed are compiled again. HD textures and upscaled movies are made on your graphics '
      'card afterwards and take hours. You can keep using the PC, play while they finish later, or add them any time by running the '
      'installer again.'),
     ('Smart App Control', 'If Windows Smart App Control is on, it can block programs that were built on this PC, including this game. If '
@@ -121,8 +164,9 @@ HELP_TEXT = [
      'decide carefully. The installer never changes it.'),
     ('Settings, saves and logs', 'They are kept in %LOCALAPPDATA%\\MechAssault2. Updating, repairing and uninstalling keep them unless '
      'you ask otherwise. Your own scenarios in Documents\\MechAssault 2 are never deleted.'),
-    ('Something went wrong', 'Open Help > Collect diagnostics. It saves one .zip with the installer and game logs (your user name is '
-     'replaced) for a problem report on %s.'),
+    ('Something went wrong', 'Press Send report on the screen that stopped, or open Help > Report a problem. It sends the installer and '
+     'game logs, your settings and PC details to the developer (your user and PC names are replaced) and gives you a report number to '
+     'quote. Help > Collect diagnostics saves the same .zip on this PC instead, for a problem report on %s.'),
 ]
 
 TECH = ('The installer reads your disc image, translates the original Xbox program to C with the open-source xboxrecomp toolkit, applies '
@@ -137,7 +181,7 @@ def __getattr__(name):
     raise AttributeError(name)
 
 def short_path(p, n):
-    """A long path cut at folder boundaries: C:\\Users\\...\\Games\\MechAssault 2 (never in the middle of a name)."""
+    """A long path cut at folder boundaries: C:\\Users\\...\\Games\\MechAssault 2 Expanded (never in the middle of a name)."""
     p = str(p)
     if len(p) <= n: return p
     parts = p.split('\\')
@@ -163,6 +207,28 @@ def fmt_minutes(m):
     h, r = divmod(m, 60)
     return '%d h %d min' % (h, r) if r else '%d h' % h
 
+def report_available():
+    """1.1.6: True when this build can send a report (report.py's relay address is set); False also if report.py cannot load."""
+    try:
+        import report
+        return report.available()
+    except Exception as e:
+        print('ui: report sending not available (%s)' % e, flush=True)
+        return False
+
+def gentle_default():
+    """1.1.6 (I4): "Keep my PC responsive" starts selected on a PC running on battery or with 4 or fewer CPU threads, where a build at
+    normal priority makes the PC hard to use. Everywhere else (and if anything here fails) it starts at Normal, as in 1.1.5."""
+    try:
+        cpus = os.cpu_count() or 0
+        battery = precheck.on_battery()
+        if battery or 0 < cpus <= 4:
+            print('ui: "Keep my PC responsive" preselected (%s)' % ('on battery' if battery else '%d CPU threads' % cpus), flush=True)
+            return True
+    except Exception as e:
+        print('ui: gentler default not available (%s)' % e, flush=True)
+    return False
+
 def fmt_left(sec):
     if sec < 60: return 'Less than a minute left'
     m = sec / 60.0
@@ -173,11 +239,27 @@ def fmt_left(sec):
 
 # ---------------------------------------------------------------------------- the window
 
+
+def _arrows():
+    """The small disclosure arrows. Under Wine/Proton the window's fonts have no \u25b8/\u25be (they drew as empty boxes): plain
+    '+' / '-' there. Windows unchanged."""
+    try:
+        import wine_host
+        if wine_host.is_wine(): return '+', '-'
+    except Exception:
+        pass
+    return '\u25b8', '\u25be'
+
+ARROW_CLOSED, ARROW_OPEN = _arrows()
+
 class App:
     W, H = 880, 520                                 # logical client size
 
-    def __init__(self, root, scale=None, plain=None):
+    def __init__(self, root, scale=None, plain=None, launcher=None):
         self.root = root
+        # 1.2.0 RecompLauncher --window: {'dest', 'xiso', 'textures', 'videos', 'report', 'waiting', 'shaders' (1.2.2)}; the window is locked to dest
+        # (no folder choice, no shortcuts, no uninstall, no self-update), and its runs feed the launcher's progress lines.
+        self.launcher = launcher; self.lw = {'last': None, 'ran': False, 'extras': None}
         self.q = queue.Queue(); self.worker = None; self.inst = None
         self.launches_hook = None
         self.facts = {'gpus': None, 'reco': None, 'compiler': None, 'minutes': None, 'sac': None, 'vs_list': None}
@@ -185,14 +267,19 @@ class App:
         self.disc = ''; self.image = None; self.disc_token = 0; self.disc_checking = False
         self.dest = ''; self.folder = None; self.dest_token = 0; self.dest_chosen = False; self.tried_other = False
         self.texture = 'original'; self.videos = False
+        self.seed = True                                     # 1.2.2: Build shaders ahead of time (on; the launcher's tick decides there)
         self.sc = {'desktop': True, 'start': True, 'editor': False}
-        self.awake = True; self.lowprio = False; self.merge = True; self.switch = True
+        self.awake = True; self.lowprio = gentle_default(); self.merge = True; self.switch = True
         self.jobs = None; self.vs = None; self.keep_work = False; self.engine = 'auto'; self.upscaler = ''
+        self.clean_build = False; self.quick = None          # 1.1.7: Rebuild from scratch (Update / Repair); the engine's reuse decision
         self.mode = 'install'; self.screen = 'setup'; self.page = None; self.stop = None; self.confirm = None
         self.notice = None; self.menu = None; self.failed = None; self.extras_failed = None
         self.model = None; self.lines = []; self.step_title = ''; self.slow = ''; self.shown_frac = 0.0; self.shown_eta = None
-        self.memwait = None
+        self.memwait = None; self.overrun = False; self.rep = None
+        self.su = {'for': None, 'state': None, 'info': None}; self.handoff = False     # 1.1.7: self-update offer and download
+        self.replies = []; self.rp = None                                              # 1.2.0: the developer's replies waiting
         self.started = None; self.show_details = False; self.tools_busy = False; self.tools_cancel = False
+        self.tools_fail = None; self.tools_fails = 0         # 1.2.5: the last Build Tools failure (shown on the C++ tools page) and how many
         self.w = {}; self.primary = None; self.want_focus = None; self.prog = {}; self.scan_x = 0.0
         self.closing = False; self.fallbacks = ui_win.FALLBACKS
         self.forced_scale = scale is not None
@@ -221,17 +308,37 @@ class App:
         root.bind('<Return>', self.on_return); root.bind('<KP_Enter>', self.on_return)
         root.bind('<Escape>', self.on_escape)
         # what is in the remembered folder decides the first screen (as 1.1.3's Welcome banner did)
-        self.dest = precheck.remembered_install() or precheck.default_install_folder()
+        if launcher:
+            self.dest = precheck.clean_path(str(launcher['dest'])); self.dest_chosen = True       # never moved to another drive
+            self.sc = {'desktop': False, 'start': False, 'editor': False}
+            hd = ''
+        else:
+            self.dest = precheck.remembered_install() or precheck.default_install_folder()
+            try: hd = selfupdate.handoff_dest()            # 1.1.7: an older installer downloaded this one to update that folder
+            except Exception: hd = ''
+        if hd and install.is_install(precheck.clean_path(hd)):
+            self.dest = hd; self.handoff = True
+            print('ui: started by the self-update of %s' % hd, flush=True)
+        # 1.2.0: "Update now" in the game's Messages starts this installer copy with MA2_GAME_UPDATE=<its install folder>: open on
+        # that folder and start the self-update (download from GitHub, SHA-256 + size check, hand-over) as soon as it is offered.
+        self.su_auto = False
+        gu = os.environ.pop('MA2_GAME_UPDATE', '')
+        if gu and not self.handoff and install.is_install(precheck.clean_path(gu)):
+            self.dest = gu; self.su_auto = True
+            print('ui: started by Update now in the game for %s' % gu, flush=True)
         self.mode = self.mode_for(self.dest)
         self.load_installed_choices()
+        if launcher: self.launcher_ticks()
         self.check_dest()
-        resume = self.read_resume_marker()
-        for fn in (self.detect_hardware, self.detect_compiler, self.detect_misc, self.find_disc):
+        resume = None if launcher else self.read_resume_marker()     # the standalone installer's restart note is not for this folder
+        for fn in (self.detect_hardware, self.detect_compiler, self.detect_misc, self.find_disc, self.find_replies):
             threading.Thread(target=self.guarded(fn), daemon=True).start()
         self.render()
         self._after = root.after(100, self.pump)
         self._tick = 0
         if resume: root.after(300, lambda: self.resume_after_restart(resume))
+        elif self.handoff: root.after(600, self.handoff_begin)
+        threading.Thread(target=self.guarded(selfupdate.cleanup_old), daemon=True).start()
 
     # -- scale and placement
     def pick_scale(self, forced=None):
@@ -292,7 +399,22 @@ class App:
             rel = install.install_relation(d)
         except Exception:
             return 'install'
+        if self.launcher and rel == 'newer': return 'update'        # as --recomplauncher: the launcher's release is the one to install
         return 'update' if rel == 'older' else 'maintain' if rel in ('same', 'newer') else 'install'
+
+    def launcher_ticks(self):
+        """--window: the launcher's ticks (--textures, --videos) pre-tick the window's own choices; the window decides from here.
+        One texture choice in the window: both ticked = Ultra HD (4x). A pack already installed is not asked for again."""
+        L, h = self.launcher, self.have()
+        tex = set(L.get('textures') or [])
+        for t in ('4x', '2x'):
+            if t in tex and not h.get(t): self.texture = t; break
+        if L.get('videos') and not h.get('videos'): self.videos = True
+        self.seed = bool(L.get('shaders'))            # 1.2.2: the launcher's "Build shaders ahead of time" tick (absent = off, as 1.2.1)
+        x = precheck.clean_path(L.get('xiso') or '')
+        if x and precheck.is_absolute(x):
+            self.disc = x; self.disc_checking = True; self.disc_token += 1; token = self.disc_token
+            self.bg(lambda: precheck.validate_image(x, install.RELEASE), lambda r: self.disc_checked(token, r))
 
     def state(self):
         return precheck.read_state(precheck.clean_path(self.dest)) or {}
@@ -348,7 +470,23 @@ class App:
 
     def minutes(self):
         m = self.facts.get('minutes') or 15
-        return 1 if self.action() == 'addons' else m
+        if self.action() == 'addons': return 1
+        if self.action() in ('update', 'repair') and not self.clean_build and self.reuse_hint() == 'fast': return progress.QUICK_MINUTES
+        return m
+
+    def reuse_hint(self):
+        """1.1.7: what an update of the chosen folder would do with its kept build ('fast' / 'rebuild' / None), worked out once per
+        folder in the background (install.reuse_preview). None until known and on any error: the full estimate stays."""
+        d = precheck.clean_path(self.dest)
+        if self.facts.get('reuse_for') != d:
+            self.facts['reuse_for'] = d; self.facts['reuse'] = None
+            def done(res):
+                if self.facts.get('reuse_for') != d: return
+                self.facts['reuse'] = None if isinstance(res, Exception) else res
+                if res == 'fast' and self.screen in ('setup', 'options'): self.render()
+            try: self.bg(lambda: install.reuse_preview(d), done)
+            except Exception as e: print('ui: kept build check not available (%s)' % e, flush=True)
+        return self.facts.get('reuse')
 
     def extras_time(self):
         o = self.opts()
@@ -362,7 +500,8 @@ class App:
         return dict(xiso=precheck.clean_path(self.disc) or None, dest=precheck.clean_path(self.dest),
                     textures=tex, videos=self.videos, update=action in ('update', 'repair'),
                     shortcuts=[k for k, v in self.sc.items() if v] if action in ('install', 'update', 'repair') else [],
-                    keep_awake=self.awake, low_priority=self.lowprio, merge_settings=self.merge, switch_textures=self.switch)
+                    keep_awake=self.awake, low_priority=self.lowprio, merge_settings=self.merge, switch_textures=self.switch,
+                    shaders=self.seed)
 
     # -- background facts
     def detect_hardware(self):
@@ -425,6 +564,8 @@ class App:
         if isinstance(res, Exception):
             res = precheck.ImageResult(False, 'read_error', 'Couldn\'t read the file: %s.' % res, 'Can\'t read the file')
         self.disc_checking = False; self.image = res
+        if not res.ok and isinstance(res.info, dict) and 'xbe' in res.info:      # 1.2.3: which edition, for a report
+            print('ui: disc image refused (%s): ma2.xbe %s' % (res.code, precheck.describe_xbe(res.info['xbe'])), flush=True)
         self.want_focus = 'primary' if res.ok else 'zone'
         self.render()
 
@@ -442,20 +583,21 @@ class App:
         self.render()
 
     def browse_dest(self):
+        if self.launcher: return                     # locked to the launcher's folder
         p = self.pick_folder()
         if p: self.set_dest(p)
 
     def pick_folder(self):
-        """The folder picker; a folder with other things in it gets a new "MechAssault 2" folder inside it. None = cancelled."""
+        """The folder picker; a folder with other things in it gets a new "MechAssault 2 Expanded" folder inside it. None = cancelled."""
         p = filedialog.askdirectory(parent=self.root, title='Install folder', mustexist=False)
         if not p: return None
         p = os.path.normpath(p)
-        try:                       # a folder with other things in it: install into a new "MechAssault 2" folder inside it (no question asked)
+        try:                       # a folder with other things in it: install into a new "MechAssault 2 Expanded" folder inside it (no question asked)
             pp = Path(p)
             if pp.is_dir() and any(pp.iterdir()) and precheck.read_state(p) is None and not precheck.is_install(p) and pp.parent != pp:
-                p = str(pp / 'MechAssault 2')
+                p = str(pp / precheck.FOLDER_NAME)
             elif pp.parent == pp:
-                p = str(pp / 'Games' / 'MechAssault 2')
+                p = str(pp / 'Games' / precheck.FOLDER_NAME)
         except OSError:
             pass
         return p
@@ -491,7 +633,7 @@ class App:
             try: free = shutil.disk_usage(root).free
             except OSError: continue
             if free > need * 1.3 and (best is None or free > best[1]): best = (root, free)
-        return str(Path(best[0]) / 'Games' / 'MechAssault 2') if best else None
+        return str(Path(best[0]) / 'Games' / precheck.FOLDER_NAME) if best else None
 
     def set_texture(self, v):
         self.texture = v; self.check_dest(keep=True); self.render()
@@ -514,8 +656,9 @@ class App:
     def on_escape(self, e=None):
         if self.menu: self.menu = None; self.want_focus = 'help'; self.render(); return 'break'
         if self.confirm: self.confirm = None; self.render(); return 'break'
+        if self.screen == 'reply': self.reply_close(); return 'break'
         back = {'options': 'setup', 'trouble': 'options', 'page': self.page_back if self.screen == 'page' else None,
-                'diag': getattr(self, 'diag_back', 'setup'), 'uninstall': 'setup'}.get(self.screen)
+                'diag': getattr(self, 'diag_back', 'setup'), 'report': getattr(self, 'report_back', 'setup'), 'uninstall': 'setup'}.get(self.screen)
         if back: self.go(back); return 'break'
 
     # -- rendering
@@ -556,6 +699,16 @@ class App:
             if k in self.w: return self.w[k]
         return None
 
+    def wrap(self, text, font, width):
+        """text in lines that each fit `width` (logical px) in `font`, as Tk would wrap them (one row per line)."""
+        f, w = self.k.fonts[font], self.k.dp(width)
+        lines, cur = [], ''
+        for word in text.split():
+            nxt = (cur + ' ' + word) if cur else word
+            if cur and f.measure(nxt) > w: lines.append(cur); cur = word
+            else: cur = nxt
+        return lines + ([cur] if cur else [])
+
     def T(self, x, y, text, font='body', fill='text', anchor='nw', width=None, px=False):
         dp = (lambda v: v) if px else self.k.dp
         return self.cv.create_text(dp(x), dp(y), text=text, font=self.k.fonts[font], fill=P.get(fill, fill), anchor=anchor,
@@ -584,11 +737,7 @@ class App:
         W, H = dp(self.W), dp(self.H); top = H - dp(64); cy = top + dp(32)
         cv.create_rectangle(0, top, W, H, fill=P['panel'], outline='', tags='s')
         cv.create_line(0, top, W, top, fill=P['line'], width=k.line(), tags='s')
-        def width(it):
-            if isinstance(it, tuple):
-                if it[0] == 'text': return k.fonts[it[2]].measure(it[1])
-                return sum(k.fonts[it[2]].measure(s) for s, _ in it[1])
-            return it.winfo_reqwidth()
+        width = self.footer_width
         def draw(it, x):
             if isinstance(it, tuple):
                 if it[0] == 'text': cv.create_text(x, cy, text=it[1], font=k.fonts[it[2]], fill=P.get(it[3], it[3]), anchor='w', tags='s')
@@ -681,7 +830,7 @@ class App:
         zb = top + zh + 18
         dim = not ready
         dim = False                                   # the rows work before the disc is chosen
-        ch1 = self.link('dest', 'Change', self.browse_dest)
+        ch1 = None if self.launcher else self.link('dest', 'Change', self.browse_dest)
         dl, dc = self.drive_line()
         self.row(zb, 'Install to', short_path(self.dest, 34), dl, dc, ch1, dim, first=True)
         tl, ts = self.tex_line()
@@ -700,6 +849,8 @@ class App:
         if r is None:
             return ('text', 'Checking the install folder\u2026', 'small', 'muted'), self.button('primary', label, self.begin, enabled=False)
         err = r.first_error()
+        if err and self.launcher:                     # the launcher's folder: the strip says what to do (free up space)
+            return self.seg_total(), self.button('primary', label, self.begin, enabled=False)
         if err and err.code == 'space':
             return self.seg_total(), self.button('primary', 'CHOOSE DRIVE', self.browse_dest)
         if err:
@@ -714,7 +865,23 @@ class App:
             left.append(self.link('f_diag', 'Collect diagnostics', self.open_diag, quiet=True, bg='panel'))
         if legal:
             left += [('text', 'Unofficial fan project', 'small', 'muted'), self.link('legal', 'Legal', lambda: self.show_page('legal'), quiet=True, bg='panel')]
+        if diag and self.footer_crowded(left, [total, prim]):         # 1.2.0: a long total (Ultra HD + movies) ran into Legal:
+            d = self.w.pop('f_diag'); left.remove(d); d.destroy()     # Collect diagnostics stays in Help
         self.footer(left, [total, prim])
+
+    def footer_width(self, it):
+        k = self.k
+        if isinstance(it, tuple):
+            if it[0] == 'text': return k.fonts[it[2]].measure(it[1])
+            return sum(k.fonts[it[2]].measure(s) for s, _ in it[1])
+        return it.winfo_reqwidth()
+
+    def footer_crowded(self, left, right):
+        """The footer's left items would reach its right items (as footer() places them, with a gap to spare)."""
+        dp = self.k.dp
+        lend = dp(40) - dp(4) + sum(self.footer_width(it) + dp(14) for it in left)
+        rstart = dp(self.W) - dp(24) + dp(5) - sum(self.footer_width(it) + dp(14) for it in right) + dp(14)
+        return lend > rstart - dp(10)
 
     def setup_strip(self, y, ready):
         """At most one notice under the rows: a folder problem, then the space stop, then a note, then Smart App Control."""
@@ -730,7 +897,7 @@ class App:
             self.strip(y, '%s needs %.1f GB free and has %.1f GB. Choose another drive or free up some space.'
                        % (drive, self.need_bytes() * 1.1 / precheck.GB, (r.free or 0) / precheck.GB), bad=True)
         elif err:
-            links = [self.link('fix', 'Use %s' % precheck.short(err.fix, 30), lambda f=err.fix: self.set_dest(f), bg='panel2')] if err.fix else []
+            links = [self.link('fix', 'Use %s' % precheck.short(err.fix, 30), lambda f=err.fix: self.set_dest(f), bg='panel2')] if err.fix and not self.launcher else []
             self.strip(y, err.text, bad=True, links=links)
         elif self.notice:
             self.strip(y, self.notice[1], self.notice[0] == 'bad')
@@ -820,7 +987,7 @@ class App:
         y = 150
         dl, dc = self.drive_line()
         self.row(y, 'Installed in' if m != 'resume' else 'Install to', short_path(self.dest, 34), dl, dc,
-                 self.link('dest', 'Change', self.install_elsewhere), first=True); y += 50     # another folder = a fresh install there
+                 None if self.launcher else self.link('dest', 'Change', self.install_elsewhere), first=True); y += 50     # another folder = a fresh install there
         if self.needs_disc():
             img = self.image
             if self.disc_checking: self.row(y, 'Disc', 'Checking\u2026', Path(self.disc).name, 'muted', None)
@@ -843,10 +1010,15 @@ class App:
         if m == 'resume':
             items.append(self.link('startover', 'Discard the HD content' if core_done else 'Start over',
                                    lambda: self.ask('startover'), quiet=True))
-        if m in ('update', 'maintain'):
+        if m in ('update', 'maintain') and not self.launcher:      # the launcher removes its own games
             items.append(self.link('uninstall', 'Uninstall', lambda: self.go('uninstall'), quiet=True))
+        items.append(self.link('report', 'Report a problem', self.open_report, quiet=True))      # 1.1.6
         for it in items: self.put(it, x, y); x += it.winfo_reqwidth() / k.scale + 18
+        offer = self.self_update_offer() if m in ('update', 'maintain') and not self.notice else None
         if self.notice: self.strip(y + 44, self.notice[1], self.notice[0] == 'bad')
+        elif offer:
+            v = offer['latest']
+            self.strip(y + 44, SU_OFFER % v, links=[self.link('selfupdate', SU_LINK % v, self.self_update_start, bg='panel2')])
         if self.confirm: return self.confirm_footer()
         ok = (not self.needs_disc() or (self.image and self.image.ok))
         label = {'update': 'UPDATE', 'resume': 'CONTINUE'}.get(m) or ('ADD CONTENT' if self.action() == 'addons' else 'REPAIR')
@@ -857,14 +1029,117 @@ class App:
             tp = self.install_primary(bool(ok), label)
         exe = Path(precheck.clean_path(self.dest)) / 'MechAssault 2.exe'
         if m in ('update', 'maintain') or (m == 'resume' and core_done):
-            if m in ('update', 'maintain') and tp[0][0] == 'segs': tp = (('segs', [('Rebuilds the game \u00b7 ', 'text')] + tp[0][1][1:], 'mono'), tp[1])
+            if m in ('update', 'maintain') and tp[0][0] == 'segs' and self.action() != 'addons': tp = (('segs', [('Rebuilds the game \u00b7 ', 'text')] + tp[0][1][1:], 'mono'), tp[1])
             if exe.is_file():
-                play = self.button('play', 'PLAY', self.play, primary=False)
-                play.ghost = True; play.draw()
                 total, prim = tp
                 hl = self.link('help', 'Help', self.open_menu, quiet=True, bg='panel')
+                if self.launcher:                               # the launcher plays the game itself: no PLAY
+                    self.footer([hl], [total, prim]); return
+                play = self.button('play', 'PLAY', self.play, primary=False)
+                play.ghost = True; play.draw()
                 self.footer([hl], [total, play, prim]); return
         self.std_footer(tp)
+
+    # -- 1.1.7: self-update (selfupdate.py): offer, download with progress and Cancel, verify, hand over, close
+    def self_update_offer(self):
+        """The relay's answer for this install, asked once per folder in the background (only on an existing install, never when this
+        installer was itself started by a self-update). Returns the check() result when a newer, downloadable version is out."""
+        try:
+            if self.handoff or not selfupdate.enabled(): return None
+            d = precheck.clean_path(self.dest)
+            if self.su.get('for') != d:
+                self.su = {'for': d, 'state': 'checking', 'info': None}
+                def done(res):
+                    if self.su.get('for') != d: return
+                    ok = isinstance(res, dict) and res.get('ok')
+                    self.su.update(state='offer' if ok else 'none', info=res if ok else None)
+                    print('ui: self-update check: %s' % (res.get('cause') if isinstance(res, dict) else res), flush=True)
+                    if ok and self.screen == 'setup' and self.mode in ('update', 'maintain'): self.render()
+                    if ok and self.su_auto:
+                        self.su_auto = False; print('ui: starting the update the game asked for', flush=True); self.self_update_start()
+                self.bg(lambda: selfupdate.check(install.PUBLIC_VERSION, log=lambda s: print('ui: ' + s, flush=True)), done)
+            return self.su.get('info') if self.su.get('state') == 'offer' else None
+        except Exception as e:
+            print('ui: self-update check not available (%s)' % e, flush=True)
+            return None
+
+    def self_update_start(self):
+        info = self.su.get('info')
+        if not info or self.su.get('state') not in ('offer', 'failed'): return
+        self.su.update(state='downloading', done=0, total=int(info['size']), cancel=False)
+        self.notice = None; self.confirm = None
+        self.go('selfupdate')
+        last = [0.0]
+        def progress_cb(done, total):
+            now = time.monotonic()
+            if now - last[0] >= 0.15 or done >= total:
+                last[0] = now; self.q.put(('call', lambda: self.self_update_progress(done, total)))
+        def work():
+            return selfupdate.download(info, install.PUBLIC_VERSION, progress=progress_cb, cancelled=lambda: self.su.get('cancel'),
+                                       log=lambda s: print('ui: ' + s, flush=True))
+        def done(res):
+            if isinstance(res, Exception): return self.self_update_failed(getattr(res, 'cause', 'error'), res)
+            self.su['state'] = 'starting'; self.render()
+            try:
+                selfupdate.launch(res, info['sha256'], precheck.clean_path(self.dest), install.PUBLIC_VERSION,
+                                  log=lambda s: print('ui: ' + s, flush=True))
+            except Exception as e:
+                shutil.rmtree(Path(res).parent, ignore_errors=True)
+                return self.self_update_failed(getattr(e, 'cause', 'start'), e)
+            self.root.after(400, self.close)
+        self.bg(work, done)
+
+    def self_update_progress(self, done, total):
+        self.su['done'], self.su['total'] = done, total
+        if self.screen != 'selfupdate' or not self.prog.get('su_fill'): return
+        dp = self.k.dp
+        frac = min(1.0, done / float(total or 1))
+        self.cv.coords(self.prog['su_fill'], dp(43), dp(153), dp(43) + (dp(837) - dp(43)) * frac, dp(173))
+        self.cv.itemconfigure(self.prog['su_size'], text=SU_SIZE % (done >> 20, total >> 20))
+        self.taskbar.set('normal', frac)
+
+    def self_update_cancel(self):
+        self.su['cancel'] = True
+        if self.w.get('su_cancel'):
+            try: self.w['su_cancel'].configure(state='disabled')
+            except Exception: pass
+
+    def self_update_failed(self, cause, err=None):
+        print('ui: self-update stopped: %s (%s)' % (cause, err), flush=True)
+        v = (self.su.get('info') or {}).get('latest', '')
+        self.su['state'] = 'failed'
+        self.taskbar.set('none')
+        self.show_stop(style='needs', icon='needs' if cause == 'cancelled' else 'bad', kicker=SU_FAILED_KICKER, head=SU_LINK % v,
+                       body=selfupdate.text(cause), primary=('BACK', self.self_update_back),
+                       links=[(selfupdate.LINK_TEXT, lambda: self.web(selfupdate.RELEASES_PAGE))])
+
+    def self_update_back(self):
+        if self.su.get('info'): self.su['state'] = 'offer'
+        self.stop = None; self.go('setup')
+
+    def scr_selfupdate(self):
+        k, dp, cv = self.k, self.k.dp, self.cv
+        s = self.su; v = (s.get('info') or {}).get('latest', '')
+        self.kicker(40, 30, SU_KICKER % v)
+        self.T(40, 56, SU_STARTING if s.get('state') == 'starting' else SU_DOWNLOADING % v, 'h1')
+        self.T(40, 100, SU_BODY, 'body', 'muted', width=620)
+        cv.create_rectangle(dp(40), dp(150), dp(840), dp(176), fill=P['panel'], outline=P['steel'], width=k.line(), tags='s')
+        self.prog['su_fill'] = cv.create_rectangle(dp(43), dp(153), dp(43), dp(173), fill=P['amber'], outline='', tags='s')
+        self.prog['su_size'] = self.T(840, 200, '', 'mono', 'text', anchor='e')
+        right = []
+        if s.get('state') == 'downloading':
+            right.append(self.link('su_cancel', 'Cancel', self.self_update_cancel, quiet=True, bg='panel'))
+        self.footer([], right)
+        self.self_update_progress(s.get('done', 0), s.get('total', 1))
+
+    def handoff_begin(self):
+        """Started by an older installer's self-update: begin the update of that folder at once when nothing is needed from the player."""
+        try:
+            if self.screen == 'setup' and self.mode == 'update' and not self.needs_disc() and not self.worker:
+                print('ui: self-update: starting the update', flush=True)
+                self.begin()
+        except Exception as e:
+            print('ui: self-update: the update did not start by itself (%s)' % e, flush=True)
 
     def stopped_while(self, step):
         """The same plain step names as the Installing list ("building the game", "making the HD textures")."""
@@ -874,6 +1149,7 @@ class App:
     def install_elsewhere(self):
         """Change on an installed / interrupted install: pick another folder for a fresh install there (the existing install is left
         exactly as it is; picking it again keeps Update / Repair / Continue)."""
+        if self.launcher: return
         p = self.pick_folder()
         if not p or os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(precheck.clean_path(self.dest) or '.')): return
         self.notice = None; self.confirm = None
@@ -909,22 +1185,29 @@ class App:
         cv.create_rectangle(0, 0, dp(self.W), dp(self.H), fill=P['panel'], outline='', tags='s')
         self.T(40, 22, 'INSTALL OPTIONS', 'h1s')
         y = 66
-        secs = []
+        secs = []; pending = []
         def sec(title, subs, widget):
+            pending.append((title, subs, widget))
+        def lay_out():
+            # 1.2.2: with every section shown (Update / Repair) the rows close up a little so nothing runs into the footer
             nonlocal y
-            n = len(subs)
-            h = 30 + 18 * n
-            self.T(40, y + 11, title, 'row')
-            for i, (s, c) in enumerate(subs): self.T(40, y + 34 + 18 * i, s, 'small', c, width=520)
-            if widget is not None: self.put(widget, 840 + (4 if isinstance(widget, Link) else 0), y + h / 2 + 4, anchor='e')
-            y += h + 8
-            secs.append(y)
-            cv.create_line(dp(40), dp(y - 4), dp(840), dp(y - 4), fill=P['line'], width=k.line(), tags='s')
+            need = sum(30 + 18 * len(s) + 8 for _, s, _ in pending) + 34          # (+ the Troubleshooting link)
+            room = self.H - 64 - y
+            f = max(0.8, min(1.0, room / float(need))) if need else 1.0
+            for title, subs, widget in pending:
+                n = len(subs)
+                h = (30 + 18 * n) * f
+                self.T(40, y + 11 * f, title, 'row')
+                for i, (s, c) in enumerate(subs): self.T(40, y + (34 + 18 * i) * f, s, 'small', c, width=520)
+                if widget is not None: self.put(widget, 840 + (4 if isinstance(widget, Link) else 0), y + h / 2 + 4, anchor='e')
+                y += h + 8 * f
+                secs.append(y)
+                cv.create_line(dp(40), dp(y - 4), dp(840), dp(y - 4), fill=P['line'], width=k.line(), tags='s')
         dl, _ = self.drive_line()
         need = self.need_bytes() * 1.1 / precheck.GB
         loc = '%s \u00b7 %s \u00b7 needs %.1f GB' % (short_path(self.dest, 40), dl, need)
         sec('Install location', [(loc, 'danger' if self.folder and 'space' in self.folder.codes() else 'muted')],
-            self.link('o_dest', 'Change', self.browse_dest if self.mode == 'install' else self.install_elsewhere, bg='panel'))
+            None if self.launcher else self.link('o_dest', 'Change', self.browse_dest if self.mode == 'install' else self.install_elsewhere, bg='panel'))
         reco = self.facts.get('reco'); h = self.have()
         if reco is None:
             seg = Segment(cv, k, [('original', 'Original', True), ('2x', 'HD', False), ('4x', 'Ultra HD', False)], self.texture, self.set_texture, P['panel'], key='o_tex')
@@ -949,13 +1232,19 @@ class App:
             tg = Toggle(cv, k, self.videos, self.set_videos, P['panel'], enabled=not h['videos'], key='o_vid')
             subs = [('Already installed.', 'text')] if h['videos'] else [('Sharpens the game\'s pre-rendered movies. In-game cutscenes are unaffected.', 'text'), ('+3.5 GB \u00b7 needs 25 GB free while it runs \u00b7 many hours \u00b7 uses your graphics card', 'muted')]
             sec('Upscaled movies', subs, tg)
-        if self.action() in ('install', 'update', 'repair'):
+        sec(SEED_LABEL, [(s, 'text') for s in self.wrap(SEED_TEXT, 'small', 520)] + [(SEED_COST, 'muted')],
+            Toggle(cv, k, self.seed, lambda v: setattr(self, 'seed', v), P['panel'], key='o_seed'))
+        if self.action() in ('install', 'update', 'repair') and not self.launcher:     # the launcher makes its own shortcuts
             f = tk.Frame(cv, bg=P['panel'])
             for key, label in (('desktop', 'Desktop'), ('start', 'Start menu'), ('editor', 'Scenario Editor')):
                 tk.Label(f, text=label, font=k.fonts['small'], fg=P['muted'], bg=P['panel']).pack(side='left', padx=(dp(14), dp(4)))
                 t = Toggle(f, k, self.sc[key], lambda v, key=key: self.sc.__setitem__(key, v), P['panel'], key='o_sc_' + key)
                 t.pack(side='left'); self.w[t.key] = t
             sec('Shortcuts', [('Where to find the game', 'muted')], f)
+        if self.action() in ('update', 'repair'):          # 1.1.7: off = the quick rebuild when nothing it depends on changed
+            sec(REBUILD_TITLE, [(REBUILD_SUB, 'muted')],
+                Toggle(cv, k, self.clean_build, lambda v: (setattr(self, 'clean_build', v), self.render()), P['panel'], key='o_clean'))
+        lay_out()
         self.put(self.link('trouble', 'Troubleshooting\u2026', lambda: self.go('trouble'), quiet=True, bg='panel'), 36, y + 4)
         self.footer([], [self.seg_total(), self.button('done', 'DONE', lambda: self.go('setup', focus='options'))])
 
@@ -1012,6 +1301,8 @@ class App:
     def begin(self):
         """Primary on Setup / Update / Repair / Continue: the checks the 1.1.3 Systems page did, then the install."""
         self.notice = None
+        r = self.recheck_folder()                     # 1.2.1 (TN6DL3): the folder can change between Setup's check and this press
+        if r is not None and not r.ok: return self.folder_back(r)
         act = self.action()
         if act == 'resume' or act == 'addons': return self.start()
         try:
@@ -1020,7 +1311,7 @@ class App:
             w = {'ok': True}
         if not w.get('ok', True):
             return self.show_stop(style='failed', icon='blocked', kicker='CAN\'T INSTALL', head='This PC needs a newer Windows',
-                                  body='MechAssault 2 PC Recomp needs 64-bit Windows 10 (version 1903 or later) or Windows 11.', primary=None)
+                                  body='MechAssault 2 Expanded needs 64-bit Windows 10 (version 1903 or later) or Windows 11.', primary=None)
         comp = self.facts.get('compiler')
         if comp is None:
             self.waiting('Getting ready\u2026')
@@ -1028,12 +1319,38 @@ class App:
         else:
             self.after_compiler(comp)
 
+    FOLDER_RECHECK_WAIT = 3.0                         # seconds; a slow (network) folder: the engine's own check is the backstop
+
+    def recheck_folder(self):
+        """precheck.check_folder on the chosen folder now (as check_dest asks it), waiting at most FOLDER_RECHECK_WAIT seconds.
+        The FolderReport, or None when it did not answer in time or failed (then the install goes on: the engine checks too)."""
+        text, need, enhanced = self.dest, self.need_bytes(), self.texture != 'original' or self.videos
+        box = {}
+        def run():
+            try: box['r'] = precheck.check_folder(text, need, enhanced, install.KIT)
+            except Exception as e: print('ui: the folder check before installing failed: %s' % e, flush=True)
+        t = threading.Thread(target=run, daemon=True); t.start(); t.join(self.FOLDER_RECHECK_WAIT)
+        return box.get('r')
+
+    def folder_back(self, r):
+        """The install folder can't be used as it is now: back to Setup with its folder notice (setup_strip: the problem, and the
+        fix link when there is one), nothing started. A later folder check still running is dropped (the token)."""
+        self.dest_token += 1
+        self.folder = r
+        err = r.first_error()
+        print('ui: the install folder changed since it was checked (%s); back to Setup' % (err.code if err else '?'), flush=True)
+        self.taskbar.set('none')
+        self.go('setup', focus='fix' if err and err.fix and not self.launcher else 'primary')
+        self.attention()
+
     def after_compiler(self, comp):
         if isinstance(comp, Exception):
             print('ui: compiler check failed (the install checks again): %s' % comp, flush=True); comp = {'state': 'ready'}
         self.facts['compiler'] = comp
         st = comp.get('state')
-        if st == 'ready': return self.start()
+        if st == 'ready':
+            self.tools_fail = None; self.tools_fails = 0
+            return self.start()
         if st == 'incomplete':
             names = [install.VS_PARTS[m][0] for m in comp.get('missing') or [] if m in install.VS_PARTS]
             return self.show_stop(style='needs', icon='needs', kicker='ACTION NEEDED', head='Microsoft\'s C++ tools need a part',
@@ -1041,6 +1358,7 @@ class App:
                                        % (' and '.join(names) or 'a part the game needs'),
                                   primary=('OPEN VS INSTALLER', self.open_vsi), links=[('Check again', self.recheck_compiler)], details=comp.get('detail'),
                                   back=True, help=True)
+        if comp.get('clang'): return self.linux_tools_stop()       # 1.2.1: under Wine/Proton the LLVM toolchain, never the Build Tools
         sysdrive = os.environ.get('SystemDrive', 'C:') + '\\'
         try: free = shutil.disk_usage(sysdrive).free
         except OSError: free = None
@@ -1048,12 +1366,68 @@ class App:
             return self.show_stop(style='needs', icon='needs', kicker='ACTION NEEDED', head='Free up space on %s' % sysdrive[:2],
                                   body='Microsoft\'s C++ tools need about 8 GB free on %s, and it has %.1f GB. Free up some space, then press Check again.'
                                        % (sysdrive[:2], free / precheck.GB), primary=('CHECK AGAIN', self.recheck_compiler))
+        if self.tools_fail is not None: return self.tools_failed_stop()
         self.show_stop(style='needs', icon='needs', kicker='ACTION NEEDED', head='Install Microsoft\'s C++ tools',
                        body='The game is built on this PC with Microsoft\'s free C++ Build Tools (about 6 GB, 10-30 minutes). Windows will ask '
                             'for permission. By continuing you accept Microsoft\'s license terms for the Build Tools.',
                        primary=('INSTALL C++ TOOLS', self.install_tools), back=True, help=True,
                        links=[('License terms', lambda: self.web('https://visualstudio.microsoft.com/license-terms/')),
                               ('I\'ll install them myself', self.manual_tools)])
+
+    # 1.2.5 (MA2-AWA4KW): a failed Build Tools install is said on the C++ tools page (1.2.4 showed the same page again with no word
+    # that it failed). The text is the exit code's own advice; from the second failure on, installing them yourself is the main action.
+    TOOLS_FAILED_HEAD = 'Microsoft\'s C++ tools didn\'t install'
+    TOOLS_FAILED_AGAIN_HEAD = 'Microsoft\'s C++ tools still didn\'t install'
+    TOOLS_FAILED_BODY = 'Check your internet connection and try again, or install them yourself.'     # not a Stop: no better words
+
+    @staticmethod
+    def tools_failure_text(res):
+        """What a failed Build Tools install says on the page: for Microsoft's exit code its own advice (install.BUILD_TOOLS_EXIT, else
+        the general line with the code); for a failure before their installer ran (download, signature, the administrator prompt) the
+        Stop's own words without the long no-compiler paragraph; anything else the general line."""
+        code = getattr(res, 'code', None)
+        if isinstance(code, int) and not isinstance(code, bool): return install.build_tools_failure(code)[0]
+        if isinstance(res, install.Stop):
+            text = str(res).replace(install.NO_COMPILER, '').strip()
+            if text: return text
+        return App.TOOLS_FAILED_BODY
+
+    def note_tools_failure(self, res):
+        """Remember a failed Build Tools install for the C++ tools page (and the report: self.failed). A declined administrator prompt
+        is said too, but does not count towards 'failed again'."""
+        self.tools_fail = res
+        if getattr(res, 'code', None) != 'uac': self.tools_fails += 1
+        self.failed = ('compiler', str(res))
+
+    def tools_failed_stop(self):
+        """The C++ tools page after a failed Build Tools install: what went wrong (the failure's own text), TRY AGAIN; from the second
+        failure on I'LL INSTALL THEM MYSELF is the main button (Try again a link). A failure page: Send report is there."""
+        res = self.tools_fail
+        again = self.tools_fails >= 2
+        terms = ('License terms', lambda: self.web('https://visualstudio.microsoft.com/license-terms/'))
+        if again:
+            primary, links = ('I\'LL INSTALL THEM MYSELF', self.manual_tools), [('Try again', self.install_tools), terms]
+        else:
+            primary, links = ('TRY AGAIN', self.install_tools), [('I\'ll install them myself', self.manual_tools), terms]
+        self.show_stop(style='failed', icon='bad', kicker='COULDN\'T FINISH', head=self.TOOLS_FAILED_AGAIN_HEAD if again else self.TOOLS_FAILED_HEAD,
+                       body=self.tools_failure_text(res), details=str(res), primary=primary, links=links, back=True, help=True)
+
+    # 1.2.1 Linux (Wine/Proton): Microsoft's Build Tools do not install there, so the game is built with LLVM (clang) and the
+    # Microsoft C runtime and Windows SDK (xwin). The same flow as the Build Tools screen: one button, the licence named, then on.
+    # Texts: LINUX-STRINGS.md B1-B5 (PROPOSED, owner to approve).
+    LINUX_TOOLS_HEAD = 'Download the build tools for Linux'
+    LINUX_TOOLS_BODY = ('On Linux the game is built with LLVM (clang) and Microsoft\'s C++ runtime and Windows SDK. The installer downloads '
+                        'them once (about %s) and checks every file. By continuing you accept Microsoft\'s license terms for the C++ '
+                        'runtime and Windows SDK.')        # the size: toolchain_fetch.size_text(), from data/toolchain.json
+
+    def linux_tools_stop(self):
+        import toolchain_fetch
+        self.show_stop(style='needs', icon='needs', kicker='ACTION NEEDED', head=self.LINUX_TOOLS_HEAD,
+                       body=self.LINUX_TOOLS_BODY % toolchain_fetch.size_text(),
+                       primary=('DOWNLOAD TOOLS', self.install_tools), back=True, help=True,
+                       links=[('License terms', lambda: self.web(toolchain_fetch.SPEC['xwin']['licence_url'])),
+                              ('LLVM license', lambda: self.web('https://llvm.org/LICENSE.txt'))],
+                       details=(self.facts.get('compiler') or {}).get('detail'))
 
     def web(self, url):
         import webbrowser
@@ -1081,8 +1455,14 @@ class App:
     def install_tools(self):
         """The one-click Build Tools install, exactly as the 1.1.3 Systems page ran it, then on into the game install."""
         self.tools_busy = True; self.tools_cancel = False
-        self.waiting('Installing Microsoft\'s C++ tools\u2026')
-        self.slow = 'Windows will ask for permission; Microsoft\'s own window shows its progress (10-30 minutes)'
+        linux = bool((self.facts.get('compiler') or {}).get('clang'))
+        if linux:
+            self.waiting('Downloading the build tools for Linux\u2026')
+            import toolchain_fetch
+            self.slow = 'About %s, once; every file is checked' % toolchain_fetch.size_text()
+        else:
+            self.waiting('Installing Microsoft\'s C++ tools\u2026')
+            self.slow = 'Windows will ask for permission; Microsoft\'s own window shows its progress (10-30 minutes)'
         self.render()
         work = Path(os.environ.get('TEMP', '.')) / 'MA2-buildtools'
         logf = None
@@ -1096,10 +1476,10 @@ class App:
                 try: logf.write(line + '\n')
                 except (OSError, ValueError): pass
             self.q.put(('log', line))
-            if 'downloading' in line.lower(): self.q.put(('call', lambda: self.set_slow('Downloading Microsoft\'s installer')))
+            if 'downloading' in line.lower() and not linux: self.q.put(('call', lambda: self.set_slow('Downloading Microsoft\'s installer')))
         def go():
             try:
-                note('MechAssault 2 Recomp installer, Build Tools one-click install, %s' % time.strftime('%Y-%m-%d %H:%M'))
+                note('MechAssault 2 Expanded Installer, Build Tools one-click install, %s' % time.strftime('%Y-%m-%d %H:%M'))
                 install.install_build_tools(work, note, lambda: self.tools_cancel)
                 res = install.compiler_state()
                 note('compiler check afterwards: %s' % res.get('state'))
@@ -1114,9 +1494,13 @@ class App:
             if isinstance(res, Exception):
                 if getattr(res, 'code', None) == 'reboot': return self.show_restart()
                 if getattr(res, 'kind', None) == 'cancelled': return self.go('setup')
-                return self.show_stop(style='failed', icon='bad', kicker='COULDN\'T FINISH', head='Microsoft\'s C++ tools didn\'t install',
-                                      body='Check your internet connection and try again, or install them yourself.', details=str(res),
-                                      primary=('TRY AGAIN', self.install_tools), links=[('I\'ll install them myself', self.manual_tools)])
+                if linux:
+                    return self.show_stop(style='failed', icon='bad', kicker='COULDN\'T FINISH', head='The build tools for Linux didn\'t download',
+                                          body='Check your internet connection and try again.', details=str(res),
+                                          primary=('TRY AGAIN', self.install_tools))
+                self.note_tools_failure(res)            # 1.2.5: check again (a part may be there now), then the C++ tools page says it
+                self.waiting('Checking Microsoft\'s C++ tools\u2026')
+                return self.bg(install.compiler_state, self.after_compiler)
             self.facts['compiler'] = res
             self.after_compiler(res)
         self.bg(go, done)
@@ -1134,11 +1518,13 @@ class App:
         if self.action() == 'resume':
             st = self.state()
             o = st.get('options') or {}
-            p.update(textures=o.get('textures', []), videos=o.get('videos', False), update=bool(st.get('update')), xiso=p['xiso'] or st.get('xiso'))
+            p.update(textures=o.get('textures', []), videos=o.get('videos', False), update=bool(st.get('update')), xiso=p['xiso'] or st.get('xiso'),
+                     shaders=bool(st.get('shader_seed', p['shaders'])))
         extra = {}
         if self.jobs: extra['jobs'] = self.jobs
         if self.vs: extra['vs'] = self.vs
         if self.keep_work: extra['keep_work'] = True
+        if self.clean_build and p['update']: extra['clean_build'] = True
         if self.engine == 'cpu': extra['allow_cpu'] = True
         for var in ('MA2_TEXTURE_ENGINE', 'MA2_VIDEO_ENGINE'):
             if self.engine in ('pytorch', 'vulkan', 'cpu'): os.environ[var] = 'vulkan' if self.engine == 'vulkan' else 'pytorch'
@@ -1154,12 +1540,19 @@ class App:
         else:
             self.inst = install.Installer(p['xiso'], p['dest'], p['textures'], p['videos'], install_build_tools=False, update=p['update'],
                                           shortcuts=p['shortcuts'], keep_awake=p['keep_awake'], low_priority=p['low_priority'],
-                                          merge_settings=p['merge_settings'], switch_textures=p['switch_textures'], **extra, **cb)
+                                          merge_settings=p['merge_settings'], switch_textures=p['switch_textures'],
+                                          shaders=p['shaders'], **extra, **cb)
             self.inst.on_status = lambda text: q.put(('status', text))
+            self.inst.on_reuse = lambda mode: q.put(('reuse', mode))      # 1.1.7: the quick rebuild's shorter estimates
             self.inst.until = os.environ.get('MA2_INSTALLER_UNTIL')
+        if self.launcher:
+            self.inst.launcher = True                 # the launcher's folder is never remembered for the standalone installer
+            self.lw['ran'] = True; self.lw['last'] = None
+            if self.launcher.get('report'): self.launcher['report'].wait(None)
         self.inst.on_plan = lambda names: q.put(('plan', names))
         self.inst.on_wait = lambda info: q.put(('wait', info))      # 1.1.5: the build waits for free memory (a calm state, not a stop)
         self.last_params = p
+        self.quick = None
         self.started = time.monotonic()
         self.worker = threading.Thread(target=self.work, daemon=True); self.worker.start()
         self.go('progress')
@@ -1175,8 +1568,22 @@ class App:
             q.put(('log', traceback.format_exc())); q.put(('stopped', ('unexpected', 'Unexpected error (details in the log).', None)))
 
     def event(self, kind, value):
+        rep = self.launcher and self.launcher.get('report')
+        if kind in ('done', 'stopped') and self.launcher:
+            self.lw['last'] = 'done' if kind == 'done' else ('extras' if value[0] == 'extras' else 'stopped')
+            if kind == 'stopped' and value[0] == 'extras': self.lw['extras'] = value[1]
+        if rep:                                      # --window: the same progress lines as the hidden step
+            try:
+                if kind == 'plan': rep.plan(value)
+                elif kind == 'log': rep.log(value)
+                elif kind == 'step': rep.step(*value)
+                elif kind == 'reuse': rep.reuse(value)
+                elif kind in ('done', 'stopped'): rep.wait(self.launcher.get('waiting') or 'Waiting')
+            except Exception:
+                traceback.print_exc()
         if kind == 'plan':
             self.model = progress.ProgressModel(list(value))
+            if self.quick == 'fast': self.model.set_quick(True)
             if self.screen == 'progress': self.render()
             return
         if kind == 'log':
@@ -1188,6 +1595,13 @@ class App:
             if not self.model: self.model = progress.ProgressModel([name])
             self.model.step(name, skipped); self.step_title = self.phase_title(name); self.slow = ''
             if self.screen == 'progress': self.update_progress(full=True)
+            return
+        if kind == 'reuse':
+            self.quick = value
+            if self.model:
+                try: self.model.set_quick(value == 'fast')
+                except Exception: pass
+            if self.screen == 'progress': self.update_progress()
             return
         if kind == 'status':
             self.slow = value
@@ -1229,7 +1643,7 @@ class App:
         if not m: return 0.0
         tot = got = 0.0
         for s in m.steps:
-            w = progress.STEP_SECONDS.get(s) or EXTRA_SECONDS.get(s) or 1
+            w = getattr(m, 'seconds', progress.STEP_SECONDS).get(s) or EXTRA_SECONDS.get(s) or 1
             st = m.status.get(s)
             if st in ('done', 'kept'): f = 1.0
             elif st == 'active':
@@ -1252,6 +1666,7 @@ class App:
         if self.shown_eta is None or e < self.shown_eta[0] - (time.monotonic() - self.shown_eta[1]):
             self.shown_eta = (e, time.monotonic())
         left = self.shown_eta[0] - (time.monotonic() - self.shown_eta[1])
+        self.overrun = left <= 0                   # 1.1.6: the estimate has run out (the window says so instead of "less than a minute")
         return max(left, 30.0)
 
     def scr_progress(self):
@@ -1269,7 +1684,7 @@ class App:
         self.prog['note'] = self.T(40, 170, '', 'body', 'muted', anchor='w', width=560)
         self.prog['eta'] = self.T(840, 170, '', 'mono', 'text', anchor='e')
         if not tools:
-            dl = self.link('details', ('\u25be Hide details' if self.show_details else '\u25b8 Show details'), self.toggle_details, quiet=True)
+            dl = self.link('details', ('%s Hide details' % ARROW_OPEN if self.show_details else '%s Show details' % ARROW_CLOSED), self.toggle_details, quiet=True)
             self.put(dl, 36, 196)
             if self.show_details:
                 ph = self.phases()
@@ -1312,12 +1727,15 @@ class App:
         if self.memwait: title = MEMWAIT_TITLE + '\u2026'
         cv.itemconfigure(self.prog['title'], text=title)
         slow = self.slow[:1].upper() + self.slow[1:] if self.slow else ''          # the engine's own phrase ("taking longer: low memory, ...")
-        cv.itemconfigure(self.prog['note'], text=MEMWAIT_NOTE if self.memwait else (slow or 'You can keep using your PC.'))
+        busy = (QUICK_NOTE if self.quick == 'fast' else BUILD_NOTE) if (m and getattr(m, 'current', None) == 'build') else 'You can keep using your PC.'
+        cv.itemconfigure(self.prog['note'], text=MEMWAIT_NOTE if self.memwait else (slow or busy))
+        self.overrun = False
         e = self.eta() if m and not self.memwait else None
-        cv.itemconfigure(self.prog['eta'], text=fmt_left(e) if e is not None else ('Working out the time left\u2026' if m and not self.memwait else ''))
+        cv.itemconfigure(self.prog['eta'], text=(OVERRUN if self.overrun else fmt_left(e)) if e is not None else
+                         ('Working out the time left\u2026' if m and not self.memwait else ''))
         if self.prog.get('steps'):
             for it, (t, st) in zip(self.prog['steps'], self.phases()):
-                cv.itemconfigure(it, text={'done': '\u2713 ', 'active': '\u25b8 ', 'failed': '\u2715 '}.get(st, '\u25cb ') + t,
+                cv.itemconfigure(it, text={'done': '\u2713 ', 'active': ARROW_CLOSED + ' ', 'failed': '\u2715 '}.get(st, '\u25cb ') + t,
                                  fill=P['ok'] if st == 'done' else P['amber'] if st == 'active' else P['danger'] if st == 'failed' else P['muted'])
         if full or self._tick % 10 == 0: self.update_title(frac)
         if frac is not None: self.taskbar.set('paused' if self.memwait else 'normal', frac)
@@ -1373,6 +1791,7 @@ class App:
             return self.show_restart()
         if kind == 'compiler':
             self.facts['compiler'] = None
+            if isinstance(code, int) and not isinstance(code, bool): self.note_tools_failure(install.Stop(msg, kind, code))   # a Build Tools exit code
             self.waiting('Checking Microsoft\'s C++ tools\u2026')
             return self.bg(install.compiler_state, lambda c: self.after_compiler(c) if not (isinstance(c, dict) and c.get('state') == 'ready') else self.show_failed(kind, msg))
         if kind == 'disc':
@@ -1380,6 +1799,12 @@ class App:
             self.mode = self.mode_for(self.dest)
             self.image = precheck.ImageResult(False, 'disc', msg, 'The disc image could not be read')
             self.attention(); return self.go('setup', focus='zone' if self.mode == 'install' else 'disc_change')
+        if kind == 'folder':                      # 1.2.1 (TN6DL3): the folder filled (or became unusable) after Setup checked it
+            self.mode = self.mode_for(self.dest)
+            r = self.recheck_folder()
+            if r is not None and not r.ok: return self.folder_back(r)
+            self.check_dest()                     # (fine again by now: Setup as it is, the engine's words in the log)
+            return self.go('setup')
         if kind == 'disk_full':
             drive = os.path.splitdrive(precheck.clean_path(self.dest))[0] or 'the install drive'
             return self.show_stop(style='needs', icon='needs', kicker='ACTION NEEDED', head='Free up space on %s' % drive,
@@ -1424,10 +1849,15 @@ class App:
         ui_kit.icon(self.cv, s.get('icon', 'needs'), dp(40 + 30), dp(56 + 34), dp(30), 's')
         self.kicker(126, 60, s.get('kicker', ''), col)
         self.T(126, 88, s.get('head', ''), 'h1', width=700)
-        self.T(126, 136, s.get('body', ''), 'body', 'muted', width=620)
-        x = 122
+        body = self.T(126, 136, s.get('body', ''), 'body', 'muted', width=620)
+        x, y = 122, 216
+        try:                                                     # 1.2.5: a body of four lines or more pushes the links down
+            bb = self.cv.bbox(body)
+            if bb: y = max(y, bb[3] / k.scale + 14)
+        except (tk.TclError, TypeError, ZeroDivisionError):
+            pass
         for i, (label, fn) in enumerate(s.get('links') or []):
-            l = self.link('stop_link%d' % i, label, fn); self.put(l, x, 216); x += l.winfo_reqwidth() / k.scale + 18
+            l = self.link('stop_link%d' % i, label, fn); self.put(l, x, y); x += l.winfo_reqwidth() / k.scale + 18
         left = []
         if s.get('back'): left.append(self.link('back', '\u2039 Back', lambda: self.go('setup'), quiet=True, bg='panel'))
         if s.get('help'): left.append(self.link('help', 'Help', self.open_menu, quiet=True, bg='panel'))
@@ -1435,6 +1865,12 @@ class App:
         if s.get('note'): left.append(('text', s['note'], 'small', 'muted'))
         right = []
         if s.get('close'): right.append(self.link('close', 'Close', self.close_for_later, quiet=True, bg='panel'))
+        if s.get('help') and s.get('style') == 'failed':        # 1.1.6: a failure has a Send report button (never a needs-you stop)
+            try:
+                b = self.button('send', 'SEND REPORT' if report_available() else 'SAVE REPORT', lambda: self.open_report(failure=True), primary=False)
+                b.ghost = True; b.draw(); right.append(b)
+            except Exception as e:
+                print('ui: Send report not available (%s)' % e, flush=True)
         if s.get('primary'): right.append(self.button('primary', s['primary'][0], s['primary'][1]))
         self.footer(left, right)
 
@@ -1449,7 +1885,7 @@ class App:
     def save_resume(self):
         try:
             d = dict(disc=self.disc, dest=self.dest, texture=self.texture, videos=self.videos, sc=self.sc, awake=self.awake, lowprio=self.lowprio,
-                     merge=self.merge, switch=self.switch, time=time.time())
+                     merge=self.merge, switch=self.switch, seed=self.seed, time=time.time())
             self.marker().parent.mkdir(parents=True, exist_ok=True)
             self.marker().write_text(json.dumps(d), encoding='utf-8')
         except OSError as e:
@@ -1469,7 +1905,7 @@ class App:
         self.clear_signin()
         self.texture, self.videos = d.get('texture', 'original'), bool(d.get('videos'))
         self.sc.update(d.get('sc') or {}); self.awake = d.get('awake', True); self.lowprio = d.get('lowprio', False)
-        self.merge = d.get('merge', True); self.switch = d.get('switch', True)
+        self.merge = d.get('merge', True); self.switch = d.get('switch', True); self.seed = bool(d.get('seed', True))
         if d.get('dest'): self.set_dest(d['dest'])
         if d.get('disc'): self.disc = d['disc']; self.image = precheck.validate_image(d['disc'], install.RELEASE)
         self.facts['compiler'] = None
@@ -1502,7 +1938,14 @@ class App:
     def shortcut_line(self):
         st = getattr(self.inst, 'state', None) or {}
         if 'shortcuts' not in st: return ''
-        made = [Path(p) for p in st.get('shortcuts') or [] if 'Editor' not in Path(p).name]
+        # 1.2.1: under Wine/Proton the shortcuts live inside the prefix, not on the Linux desktop or menu: say nothing about them
+        # rather than point the player at a desktop where they are not. (On Windows, unchanged.)
+        try:
+            import wine_host
+            if wine_host.is_wine(): return ''
+        except Exception:
+            pass
+        made = [Path(p) for p in st.get('shortcuts') or [] if 'Editor' not in Path(p).name and not Path(p).name.startswith('Report a problem')]
         asked = any(self.sc.get(x) for x in ('desktop', 'start')) and self.action() in ('install', 'update', 'repair', 'resume')
         try: desk = install.known_folder('desktop')
         except Exception: desk = None
@@ -1538,7 +1981,10 @@ class App:
             self.strip(372, notes[0] if len(notes[0]) < 160 else notes[0][:157] + '\u2026',
                        links=[self.link('notes', 'Details', lambda: self.show_page('notes'), bg='panel2')], width=800)
         of = self.link('open_folder', 'Open install folder', lambda: self.launch('open', precheck.clean_path(self.dest)), quiet=True, bg='panel')
-        self.footer([], [of, self.button('primary', 'LAUNCH', self.play, big=True)])
+        rp = self.link('report', 'Report a problem', self.open_report, quiet=True, bg='panel')        # 1.1.6
+        if self.launcher:                              # the launcher plays the game: closing the window ends its setup step
+            self.footer([rp], [of, self.button('primary', 'DONE', self.close, big=True)]); return
+        self.footer([rp], [of, self.button('primary', 'LAUNCH', self.play, big=True)])
 
     def play(self):
         exe = Path(precheck.clean_path(self.dest)) / 'MechAssault 2.exe'
@@ -1644,6 +2090,7 @@ class App:
         f = tk.Frame(self.cv, bg=P['panel2'], highlightthickness=k.line(), highlightbackground=P['steel'])
         items = [('m_help', 'Help & FAQ', lambda: self.menu_do(lambda: self.show_page('help'))),
                  ('m_diag', 'Collect diagnostics\u2026', lambda: self.menu_do(self.open_diag)),
+                 ('m_report', 'Report a problem\u2026', lambda: self.menu_do(self.open_report)),
                  ('m_log', 'Open log', lambda: self.menu_do(self.open_log))]
         ws = []
         for key, label, fn in items:
@@ -1664,7 +2111,7 @@ class App:
 
     def menu_do(self, fn):
         self.menu = None; fn()
-        if self.menu is None and self.screen not in ('page', 'diag'): self.render()
+        if self.menu is None and self.screen not in ('page', 'diag', 'report'): self.render()
 
     # -- Collect diagnostics (in the window; the zip goes to LocalAppData, never into guarded folders)
     def open_diag(self):
@@ -1684,12 +2131,12 @@ class App:
         y = 120
         d = self.diag
         if extras.get('dump'):
-            self.T(40, y + 14, 'Include the newest crash or hang dump (it can contain folder names and your user name)', 'small', 'text', anchor='w')
+            self.T(40, y + 14, 'Include the newest crash or hang dump (your user and PC names in it are overwritten)', 'small', 'text', anchor='w')
             self.put(Toggle(cv, k, d['dump'], lambda v: d.__setitem__('dump', v), P['panel'], key='d_dump'), 840, y + 14, anchor='e'); y += 36
         if extras.get('botrec'):
             self.T(40, y + 14, 'Include the newest bot match recording', 'small', 'text', anchor='w')
             self.put(Toggle(cv, k, d['rec'], lambda v: d.__setitem__('rec', v), P['panel'], key='d_rec'), 840, y + 14, anchor='e'); y += 36
-        self.put(self.link('d_preview', ('\u25be ' if d['preview'] else '\u25b8 ') + 'What goes in the zip', self.toggle_preview, quiet=True, bg='panel'), 36, y + 4)
+        self.put(self.link('d_preview', ((ARROW_OPEN if d['preview'] else ARROW_CLOSED) + ' ') + 'What goes in the zip', self.toggle_preview, quiet=True, bg='panel'), 36, y + 4)
         y += 36
         if d['preview']:
             self.T(52, y, 'recomp-install.json (what is installed where)\npc_settings.ini (your settings)\nthe newest three game logs and the newest installer logs\n'
@@ -1726,6 +2173,311 @@ class App:
             if self.screen == 'diag': self.want_focus = 'primary'; self.render()
         self.bg(work, done)
 
+    # -- Send report (1.1.6): one page; the zip is always saved on this PC first, then sent when the build has a relay address
+    def open_report(self, failure=False):
+        try:
+            self.report_back = self.screen if self.screen not in ('report', 'page', 'diag') else 'setup'
+            fail = bool(failure and self.failed)
+            self.rep = {'failure': fail, 'text': '', 'busy': None, 'result': None, 'preview': None, 'previewing': False,
+                        'send': report_available(), 'kind': 'install-fail' if fail else 'manual'}
+            self.go('report', focus='r_text')
+        except Exception as e:                   # never worse than 1.1.5: Collect diagnostics
+            print('ui: the report page could not open (%s); Collect diagnostics instead' % e, flush=True)
+            self.open_diag()
+
+    def scr_report(self):
+        try:
+            self._scr_report()
+        except Exception:
+            print('ui: the report page failed; Collect diagnostics instead:\n%s' % traceback.format_exc(), flush=True)
+            self.report_to_diag()
+
+    def report_to_diag(self, result=None):
+        """The 1.1.5 Collect diagnostics page instead of the report page (any failure in the new page lands here)."""
+        for wdg in list(self.w.values()):
+            try: wdg.destroy()
+            except tk.TclError: pass
+        for c in self.cv.winfo_children():
+            try: c.destroy()
+            except tk.TclError: pass
+        self.cv.delete('s'); self.w = {}; self.primary = None
+        self.diag_back = getattr(self, 'report_back', 'setup')
+        self.diag = {'dump': False, 'rec': False, 'result': result, 'busy': False, 'preview': False}
+        self.screen = 'diag'; self.page = None
+        self.scr_diag()
+
+    def _scr_report(self):
+        k, dp, cv = self.k, self.k.dp, self.cv
+        r = self.rep if isinstance(self.rep, dict) else None
+        if r is None: raise RuntimeError('no report state')
+        cv.create_rectangle(0, 0, dp(self.W), dp(self.H), fill=P['panel'], outline='', tags='s')
+        send = r['send']
+        self.T(40, 22, 'SEND A REPORT' if send else 'SAVE A REPORT', 'h1s')
+        stage = (getattr(self.inst, 'stage', '') or '') if r['failure'] else ''
+        intro = ('The install stopped while %s. A report helps the developer fix it.' % self.stopped_while(stage)) if stage else \
+                ('A report helps the developer fix it.' if r['failure'] else 'Tell the developer what went wrong.')
+        self.T(40, 62, intro, 'body', 'muted', width=780)
+        self.T(40, 100, 'What happened?' + (' (optional)' if r['failure'] else ''), 'row', anchor='w')
+        self.T(840, 100, RP_PRIVATE, 'small', 'muted', anchor='e')
+        f = tk.Frame(cv, bg=P['panel2'], highlightthickness=k.line(), highlightbackground=P['steel'], highlightcolor=P['amber'])
+        txt = tk.Text(f, bg=P['panel2'], fg=P['text'], font=k.fonts['small'], bd=0, wrap='word', padx=dp(6), pady=dp(4),
+                      insertbackground=P['text'], height=4, takefocus=1)
+        txt.pack(fill='both', expand=True)
+        txt.insert('1.0', r.get('text') or '')
+        if r['busy'] or r['result']: txt.configure(state='disabled')
+        def keep(e=None):
+            try:
+                t = txt.get('1.0', 'end-1c')
+                if len(t) > 2000: txt.delete('1.0 + 2000 chars', 'end'); t = t[:2000]
+                r['text'] = t
+            except tk.TclError:
+                pass
+        txt.bind('<KeyRelease>', keep); txt.bind('<<Paste>>', lambda e: self.root.after(1, keep), add='+')
+        txt.bind('<Tab>', lambda e: (e.widget.tk_focusNext().focus_set(), 'break')[1])
+        txt.bind('<Shift-Tab>', lambda e: (e.widget.tk_focusPrev().focus_set(), 'break')[1])
+        cv.create_window(dp(40), dp(118), window=f, anchor='nw', width=dp(800), height=dp(84), tags='s')
+        txt.key = 'r_text'; txt.enabled = True; self.w['r_text'] = txt
+        self.report_text = keep
+        line = ('Sends logs, settings and PC details to the developer. No names or personal files.' if send else
+                'Saves logs, settings and PC details in one .zip on this PC. Nothing is sent.')
+        t = self.T(40, 220, line, 'small', 'text', anchor='w')
+        x1 = cv.bbox(t)[2] / k.scale
+        self.put(self.link('r_what', 'What\'s included?', self.report_preview, quiet=True, bg='panel', small=True), x1 + 10, 220, anchor='w')
+        y = 248
+        res = r.get('result')
+        if r['busy']:
+            self.T(40, y + 12, 'Sending…' if r['busy'] == 'send' else 'Saving…', 'body', 'text', anchor='w')
+        elif res:
+            self.report_outcome(y, res)
+        elif r['previewing']:
+            self.T(40, y + 12, 'Checking what goes in the report…', 'small', 'muted', anchor='w')
+        elif r['preview'] is not None:
+            items = r['preview']
+            rows = ['%s  %s' % (precheck.short(a, 44), self.kb(n)) for a, n in items[:14]]
+            half = (len(rows) + 1) // 2
+            self.T(52, y, '\n'.join(rows[:half]), 'mono_s', 'muted', width=380)
+            if rows[half:]: self.T(452, y, '\n'.join(rows[half:]), 'mono_s', 'muted', width=380)
+        back = self.link('back', '‹ Back', lambda: self.go(self.report_back), quiet=True, bg='panel')
+        left = [back]
+        if res:
+            prim = self.button('primary', 'DONE', lambda: self.go(self.report_back))
+        else:
+            if send: left.append(self.link('r_save', 'Save a copy instead', lambda: self.do_report(send=False), quiet=True, bg='panel', enabled=not r['busy']))
+            prim = self.button('primary', 'SEND' if send else 'SAVE', lambda: self.do_report(send=send), enabled=not r['busy'])
+        self.footer(left, [prim])
+
+    @staticmethod
+    def kb(n):
+        return '%.1f MB' % (n / 1048576.0) if n >= 1048576 else '%d KB' % max(1, round(n / 1024.0))
+
+    def report_outcome(self, y, res):
+        import report
+        if isinstance(res, Exception):
+            self.strip(y, 'Couldn\'t make the report: %s' % res, bad=True, width=800); return
+        sent = res.get('sent'); folder = Path(res['path']).parent
+        head, body = report.outcome_text(sent, precheck.short(folder, 52))
+        ok = bool(sent and sent.get('ok'))
+        if ok:
+            links = [self.link('r_copy', 'Copy number', lambda: self.copy_text(sent['id']), bg='panel2')]
+        else:
+            links = [self.link('r_folder', 'Open folder', lambda: self.launch('select', res['path']), bg='panel2')]
+            if precheck.MA2_SUPPORT_URL: links.append(self.link('r_issues', 'Issues page', lambda: self.web(precheck.MA2_SUPPORT_URL), bg='panel2'))
+        self.strip(y, head + ' ' + body, bad=bool(sent) and not ok and sent.get('cause') != 'unset', links=links, width=800)
+
+    def copy_text(self, text):
+        self.root.clipboard_clear(); self.root.clipboard_append(text)
+
+    def report_args(self):
+        r = self.rep
+        fail = r['failure'] and self.failed
+        stage = (getattr(self.inst, 'stage', '') or '') if fail else ''
+        failure = ('%s: %s' % self.failed) if fail else ''
+        try:
+            import report
+            sig = report.signature(stage, self.failed[0]) if fail else ''
+        except Exception:
+            sig = ''
+        dest = precheck.remembered_install() or precheck.clean_path(self.dest) or precheck.default_install_folder()
+        installing = self.worker is not None and self.worker.is_alive()      # 1.2.2: a report made during an install says so
+        return dict(dest=dest, stage=stage, failure=failure, sig=sig, lines=list(self.lines) if fail else None, installing=installing)
+
+    def report_preview(self):
+        """What's included?: the real member list and sizes, from a report bundle made in a temporary folder (deleted again)."""
+        r = self.rep
+        if not r or r['previewing'] or r['busy']: return
+        if getattr(self, 'report_text', None): self.report_text()
+        r['previewing'] = True; self.want_focus = 'r_what'; self.render()
+        a = self.report_args(); gpus = self.facts.get('gpus')
+        def work():
+            import report, tempfile
+            tmp = Path(tempfile.mkdtemp(prefix='ma2-report-preview-'))
+            try:
+                res = report.make_and_send(a['dest'], tmp, r['text'], r['kind'], a['sig'], 'installer', install.PUBLIC_VERSION, install.BUILD, gpus,
+                                           a['stage'], a['failure'], a['lines'], send_it=False, installing=a['installing'])
+                return sorted(res['sizes'].items())
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        def done(res):
+            r['previewing'] = False
+            r['preview'] = [] if isinstance(res, Exception) else res
+            if isinstance(res, Exception): print('ui: report preview failed: %s' % res, flush=True)
+            if self.screen == 'report': self.want_focus = 'r_what'; self.render()
+        self.bg(work, done)
+
+    def do_report(self, send=True):
+        r = self.rep
+        if not r or r['busy']: return
+        if getattr(self, 'report_text', None): self.report_text()
+        r['busy'] = 'send' if send else 'save'; r['result'] = None; self.render()
+        a = self.report_args(); gpus = self.facts.get('gpus'); text = r['text']; kind = r['kind']
+        out = Path(precheck.diagnostics_dir())
+        def work():
+            out.mkdir(parents=True, exist_ok=True)
+            try:
+                import report
+                return report.make_and_send(a['dest'], out, text, kind, a['sig'], 'installer', install.PUBLIC_VERSION, install.BUILD, gpus,
+                                            a['stage'], a['failure'], a['lines'], send_it=send, log=lambda s: print('ui: ' + s, flush=True),
+                                            installing=a['installing'])
+            except Exception:
+                print('ui: the report could not be made; Collect diagnostics instead:\n%s' % traceback.format_exc(), flush=True)
+                return ('fallback', precheck.collect_diagnostics(a['dest'], out, install.PUBLIC_VERSION, install.BUILD, gpus, False, False,
+                                                                 a['stage'], a['failure'], a['lines'] or []))
+        def done(res):
+            r['busy'] = None
+            if isinstance(res, tuple) and res and res[0] == 'fallback':
+                if self.screen == 'report': self.report_to_diag(res[1])
+                else: self.diag = {'dump': False, 'rec': False, 'result': res[1], 'busy': False, 'preview': False}
+                return
+            r['result'] = res
+            if isinstance(res, dict):
+                s = res.get('sent')
+                print('ui: report %s (%s)' % (('sent as %s' % s['id']) if s and s.get('ok') else 'saved, not sent: %s' % ((s or {}).get('cause') or 'save only'),
+                                               Path(res['path']).name), flush=True)
+            if self.screen == 'report': self.want_focus = 'primary'; self.render()
+        self.bg(work, done)
+
+    # -- 1.2.0: replies from the developer (report.py conversations). Checked once at start, only when this PC sent a report in
+    # the last 60 days; a reply waiting is shown before anything else (a player whose install failed never reaches the game).
+    def find_replies(self):
+        import report
+        got = report.check_replies(log=lambda s: print('ui: ' + s, flush=True))
+        if got: self.q.put(('call', lambda: self.got_replies(got)))
+
+    def got_replies(self, got):
+        self.replies.extend(got); self.maybe_show_reply()
+
+    def maybe_show_reply(self):
+        busy = (self.worker is not None and self.worker.is_alive()) or self.tools_busy or self.su.get('state') == 'downloading'
+        if self.replies and self.rp is None and not busy and not self.menu and \
+           self.screen not in ('progress', 'selfupdate', 'report', 'diag', 'uninstall', 'reply'):
+            self.reply_back = self.screen
+            self.open_reply()
+
+    def open_reply(self):
+        r = self.replies.pop(0)
+        self.rp = {'r': r, 'text': '', 'attach': True, 'busy': False, 'result': None}
+        print('ui: showing reply %d to %s' % (r['n'], r['id']), flush=True)
+        self.go('reply', focus='rp_text' if r['can_answer'] else 'primary')
+        self.attention()
+        def seen():
+            import report
+            report.mark_seen(r['id'], r['n'])
+        threading.Thread(target=self.guarded(seen), daemon=True).start()   # shown = read: it is not shown again
+
+    def reply_close(self):
+        if self.rp and self.rp['busy']: return
+        if self.replies: self.open_reply(); return
+        self.rp = None
+        self.go(getattr(self, 'reply_back', 'setup') if getattr(self, 'reply_back', 'setup') != 'reply' else 'setup')
+
+    def scr_reply(self):
+        import report
+        k, dp, cv = self.k, self.k.dp, self.cv
+        p = self.rp; r = p['r']; res = p['result']
+        cv.create_rectangle(0, 0, dp(self.W), dp(self.H), fill=P['panel'], outline='', tags='s')
+        self.T(40, 22, RP_TITLE, 'h1s')
+        self.T(40, 64, RP_HEAD % (r['id'], report.short_date(r['sent'])), 'row', anchor='w')
+        self.T(40, 88, RP_FROM, 'small', 'muted', anchor='w')
+        f = tk.Frame(cv, bg=P['panel2'])
+        msg = tk.Text(f, bg=P['panel2'], fg=P['text'], font=k.fonts['body'], bd=0, highlightthickness=0, wrap='word', padx=dp(8), pady=dp(6),
+                      cursor='arrow', takefocus=0, height=5)
+        sb = ttk.Scrollbar(f, orient='vertical', command=msg.yview, style='Dark.Vertical.TScrollbar'); msg['yscrollcommand'] = sb.set
+        msg.insert('1.0', r['text']); msg.configure(state='disabled')
+        if len(r['text']) > (300 if r['can_answer'] else 700) or r['text'].count('\n') > (4 if r['can_answer'] else 10):
+            sb.pack(side='right', fill='y')                         # only a long reply scrolls
+        msg.pack(side='left', fill='both', expand=True)
+        cv.create_window(dp(40), dp(102), window=f, anchor='nw', width=dp(800), height=dp(124 if r['can_answer'] else 250), tags='s')
+        y = 244 if r['can_answer'] else 370
+        if r['can_answer']:
+            self.T(40, y, RP_ANSWER, 'row', anchor='w')
+            self.T(840, y, RP_PRIVATE, 'small', 'muted', anchor='e')
+            box = tk.Frame(cv, bg=P['panel2'], highlightthickness=k.line(), highlightbackground=P['steel'], highlightcolor=P['amber'])
+            txt = tk.Text(box, bg=P['panel2'], fg=P['text'], font=k.fonts['small'], bd=0, wrap='word', padx=dp(6), pady=dp(4),
+                          insertbackground=P['text'], height=3, takefocus=1)
+            txt.pack(fill='both', expand=True)
+            txt.insert('1.0', p['text'])
+            if p['busy'] or (res and res.get('ok')): txt.configure(state='disabled')
+            def keep(e=None):
+                try:
+                    t = txt.get('1.0', 'end-1c')
+                    if len(t) > report.MAX_MESSAGE: txt.delete('1.0 + %d chars' % report.MAX_MESSAGE, 'end'); t = t[:report.MAX_MESSAGE]
+                    p['text'] = t
+                    if t.strip() and p['result'] and p['result'].get('cause') == 'empty':      # the "type an answer" note goes
+                        p['result'] = None; self.want_focus = 'rp_text'; self.root.after(1, self.render)
+                except tk.TclError:
+                    pass
+            txt.bind('<KeyRelease>', keep); txt.bind('<<Paste>>', lambda e: self.root.after(1, keep), add='+')
+            txt.bind('<Tab>', lambda e: (e.widget.tk_focusNext().focus_set(), 'break')[1])
+            txt.bind('<Shift-Tab>', lambda e: (e.widget.tk_focusPrev().focus_set(), 'break')[1])
+            cv.create_window(dp(40), dp(y + 16), window=box, anchor='nw', width=dp(800), height=dp(66), tags='s')
+            txt.key = 'rp_text'; txt.enabled = True; self.w['rp_text'] = txt
+            self.reply_text = keep
+            y += 98
+            if not (res and res.get('ok')):
+                self.T(40, y, RP_ATTACH, 'small', 'text', anchor='w')
+                self.T(40, y + 20, RP_ATTACH_NOTE, 'small', 'muted', anchor='w')
+                self.put(Toggle(cv, k, p['attach'], lambda v: p.__setitem__('attach', v), P['panel'], key='rp_attach'), 840, y + 8, anchor='e')
+            y += 44
+        if p['busy']:
+            self.T(40, y + 10, RP_SENDING, 'body', 'text', anchor='w')
+        elif res:
+            if res.get('ok'): self.strip(y, RP_SENT_LOGS if res.get('logs') else RP_SENT, width=800)
+            elif res.get('cause') == 'empty': self.strip(y, RP_EMPTY, bad=True, width=800)
+            elif res.get('cause') == 'closed': self.strip(y, RP_NOT_NOW, bad=True, width=800)
+            else:
+                why = res.get('message') or report.CAUSES.get(res.get('cause'), report.CAUSES['error'])
+                self.strip(y, RP_FAILED % why.rstrip('.'), bad=True, width=800)
+        left = [self.link('rp_close', RP_LATER, self.reply_close, quiet=True, bg='panel', enabled=not p['busy'])]
+        more = bool(self.replies)
+        if not r['can_answer'] or (res and (res.get('ok') or res.get('cause') == 'closed')):
+            prim = self.button('primary', RP_NEXT if more else RP_DONE, self.reply_close)
+        else:
+            prim = self.button('primary', RP_TRY.upper() if res and not res.get('ok') and res.get('cause') != 'empty' else RP_SEND,
+                               self.do_answer, enabled=not p['busy'])
+        self.footer(left, [prim])
+
+    def do_answer(self):
+        p = self.rp
+        if not p or p['busy']: return
+        if getattr(self, 'reply_text', None): self.reply_text()
+        r = p['r']; text = p['text']; attach = p['attach']
+        if not text.strip():
+            p['result'] = {'ok': False, 'cause': 'empty'}; self.want_focus = 'rp_text'; self.render(); return
+        p['busy'] = True; p['result'] = None; self.render()
+        dest = precheck.remembered_install() or precheck.clean_path(self.dest) or precheck.default_install_folder()
+        gpus = self.facts.get('gpus'); out = Path(precheck.diagnostics_dir())
+        def work():
+            import report
+            if attach: out.mkdir(parents=True, exist_ok=True)
+            return report.send_answer(r['id'], text, attach, dest, out, 'installer', install.PUBLIC_VERSION, install.BUILD, gpus,
+                                      log=lambda s: print('ui: ' + s, flush=True))
+        def done(res):
+            p['busy'] = False
+            p['result'] = res if isinstance(res, dict) else {'ok': False, 'cause': 'error'}
+            print('ui: answer to %s: %s' % (r['id'], p['result'].get('cause')), flush=True)
+            if self.screen == 'reply': self.want_focus = 'primary'; self.render()
+        self.bg(work, done)
+
     # -- Uninstall
     def scr_uninstall(self):
         k, dp, cv = self.k, self.k.dp, self.cv
@@ -1752,7 +2504,7 @@ class App:
             if isinstance(res, Exception): self.notice = ('bad', 'The uninstall stopped: %s' % res)
             else: self.notice = ('info', res['text'])
             self.mode = self.mode_for(d)
-            if self.mode == 'install': self.dest = precheck.default_install_folder(); self.texture = 'original'; self.videos = False
+            if self.mode == 'install': self.dest = precheck.default_install_folder(keep_old=False); self.texture = 'original'; self.videos = False
             self.check_dest(); self.go('setup')
         self.bg(lambda: install.uninstall(d, wipe), done)
 
@@ -1782,6 +2534,7 @@ class App:
             ui_win.degrade('drop', e)
         self._tick += 1
         if self.screen == 'progress' and self.model and self._tick % 5 == 0: self.update_progress()
+        if self.replies and self.rp is None and self._tick % 5 == 0: self.maybe_show_reply()
         if self._tick % 5 == 0 and not self.forced_scale: self.check_dpi()
         self._after = self.root.after(100, self.pump)
         if self.anim and self.screen == 'progress': self.animate()
@@ -1804,6 +2557,7 @@ class App:
         except (tk.TclError, AttributeError): pass
 
     def close(self):
+        if self.su.get('state') == 'downloading': self.su['cancel'] = True     # 1.1.7: a download in progress stops (its folder is deleted)
         if self.worker and self.worker.is_alive():
             self.attention()
             if self.screen == 'progress': self.ask('cancel')
@@ -1865,11 +2619,117 @@ def start_legacy():
     gui_legacy.message_box = lambda text: message_box(text)
     gui_legacy.main()
 
+def launcher_window(dest, xiso, textures, videos, report=None, waiting=None, make_root=None, shaders=False):
+    """1.2.0 RecompLauncher --window (install.py --recomplauncher --window): the window, locked to dest, pre-ticked from the
+    launcher's ticks. Runs until the player closes it and returns {'last': None|'done'|'extras'|'stopped', 'ran', 'extras'}, or
+    None when it could not start. The window's "ui:" lines go to its log; stdout stays the launcher's (progress lines only).
+    MA2_LAUNCHER_UI_TEST (tests only): steps the window takes by itself, see launcher_test_steps."""
+    saved = sys.stdout, sys.stderr
+    log_path, log = open_ui_log()
+    if log: sys.stdout = sys.stderr = log
+    try:
+        try:
+            print('ui: installer window %s for RecompLauncher, session %s' % (install.build_label(), precheck.session_id()), flush=True)
+            if IMPORT_ERROR: raise RuntimeError('a part of the new window failed to load:\n' + IMPORT_ERROR)
+            if os.environ.get('MA2_UI_CRASH_TEST'): raise RuntimeError('MA2_UI_CRASH_TEST: simulated start-up failure')
+            ui_win.set_dpi_awareness(); ui_win.set_app_id(APP_ID); ui_theme.load_fonts()
+            root = make_root() if make_root else tk.Tk()
+            _KEEP.append(root)
+            root.withdraw()
+            test = os.environ.get('MA2_LAUNCHER_UI_TEST')
+            hidden = bool(test or os.environ.get('MA2_UI_OFFSCREEN'))      # tests: never visible, never activated (as tests/installer/rig.py)
+            if hidden: root.attributes('-alpha', 0.0); root.attributes('-toolwindow', True)
+            app = App(root, launcher=dict(dest=str(dest), xiso=xiso, textures=list(textures or []), videos=bool(videos),
+                                          report=report, waiting=waiting, shaders=bool(shaders)))
+            if hidden:
+                try: ctypes.windll.user32.SetWindowLongW(app.hwnd, -20, ctypes.windll.user32.GetWindowLongW(app.hwnd, -20) | 0x08000000)
+                except Exception: pass
+            root.deiconify()
+            if hidden: root.attributes('-alpha', 0.0)
+            else:
+                try: root.lift(); root.focus_force()
+                except tk.TclError: pass
+            if test: launcher_test_steps(root, app, test)
+        except Exception:
+            traceback.print_exc(); return None
+        try:
+            root.mainloop()
+        except Exception:
+            traceback.print_exc()
+        print('ui: the window closed (%s)' % (app.lw['last'] or 'no run'), flush=True)
+        return dict(app.lw)
+    finally:
+        sys.stdout, sys.stderr = saved
+        if log:
+            try: log.close()
+            except Exception: pass
+        if log_path and log_path.is_file() and log_path.stat().st_size == 0:
+            try: log_path.unlink()
+            except OSError: pass
+
+def launcher_test_steps(root, app, spec):
+    """MA2_LAUNCHER_UI_TEST="until:setup;primary;until:done;shot:<file.bmp>;close": the launcher simulator's hook (never a mouse
+    or keyboard on the desktop). until:<screen> waits for it (10 min at most), wait:<s>, primary presses the primary button,
+    cancel stops a run, shot:<file.bmp> saves the window (PrintWindow, off screen), close closes it (as the title bar's X)."""
+    steps = [x for x in spec.split(';') if x]
+    t0 = [time.monotonic()]
+    def tick():
+        if app.closing or not steps: return
+        cmd, _, arg = steps[0].partition(':')
+        if cmd == 'until':
+            ok = app.screen == arg and (arg not in ('setup', 'options') or (not app.disc_checking and app.folder is not None))
+            if not ok and time.monotonic() - t0[0] < 600: return root.after(200, tick)
+        elif cmd == 'wait':
+            if time.monotonic() - t0[0] < float(arg or 1): return root.after(200, tick)
+        elif cmd == 'primary':
+            if app.primary is not None and app.primary.enabled: app.primary.invoke()
+        elif cmd == 'cancel':
+            app.cancel_install()
+        elif cmd == 'shot':
+            try: window_bmp(root, arg)
+            except Exception: traceback.print_exc()
+        elif cmd == 'close':
+            steps.pop(0); print('ui: test step close', flush=True); app.close(); return
+        print('ui: test step %s done' % cmd, flush=True)
+        steps.pop(0); t0[0] = time.monotonic()
+        root.after(200, tick)
+    root.after(500, tick)
+
+def window_bmp(root, path):
+    """The window (title bar included) as a 24-bit .bmp, with PrintWindow: works off screen. Tests only (the kit has no PIL)."""
+    import struct
+    from ctypes import wintypes
+    u, g = ctypes.windll.user32, ctypes.windll.gdi32
+    root.update_idletasks(); root.update()
+    hwnd = u.GetParent(root.winfo_id()) or root.winfo_id()
+    r = wintypes.RECT(); u.GetWindowRect(hwnd, ctypes.byref(r)); w, h = r.right - r.left, r.bottom - r.top
+    dc = u.GetDC(0); mem = g.CreateCompatibleDC(dc); bmp = g.CreateCompatibleBitmap(dc, w, h); g.SelectObject(mem, bmp)
+    u.PrintWindow(hwnd, mem, 2)
+    class BIH(ctypes.Structure):
+        _fields_ = [('size', ctypes.c_uint), ('w', ctypes.c_int), ('h', ctypes.c_int), ('planes', ctypes.c_ushort), ('bits', ctypes.c_ushort),
+                    ('comp', ctypes.c_uint), ('img', ctypes.c_uint), ('x', ctypes.c_int), ('y', ctypes.c_int), ('u', ctypes.c_uint), ('i', ctypes.c_uint)]
+    bi = BIH(); bi.size = ctypes.sizeof(BIH); bi.w = w; bi.h = h; bi.planes = 1; bi.bits = 24
+    data = ctypes.create_string_buffer(((w * 3 + 3) & ~3) * h)
+    g.GetDIBits(mem, bmp, 0, h, data, ctypes.byref(bi), 0)
+    g.DeleteObject(bmp); g.DeleteDC(mem); u.ReleaseDC(0, dc)
+    with open(path, 'wb') as f:
+        f.write(b'BM' + struct.pack('<IHHI', 54 + len(data.raw), 0, 0, 54))
+        f.write(struct.pack('<IiiHHIIiiII', 40, w, h, 1, 24, 0, len(data.raw), 2835, 2835, 0, 0))
+        f.write(data.raw)
+
 def main():
     log_path, log = STARTUP_LOG if STARTUP_LOG[1] else open_ui_log()     # opened at the top of this file when run as the window
     if log: sys.stdout = sys.stderr = log
     try: print('ui: installer window %s, session %s' % (install.build_label(), precheck.session_id()), flush=True)
     except Exception: pass
+    ldest = os.environ.get('MA2_RECOMPLAUNCHER_DEST', '').strip()
+    if ldest.startswith('/'): ldest = precheck.clean_path(ldest)      # Wine/Proton: RecompLauncher's /home/... as Z:\home\...
+    if ldest and IMPORT_ERROR is None:
+        # 1.2.0: started by RecompLauncher's Play (recomplauncher.json start.program's second entry) because the built game is not
+        # in its folder: the window locked to that folder, as the --window setup step (Repair, Continue or Install there).
+        print('ui: started by RecompLauncher for its own folder', flush=True)
+        selfupdate.switch_off()
+        if launcher_window(ldest, None, [], False) is not None: return
     try:
         root, app = start_new()
     except Exception:

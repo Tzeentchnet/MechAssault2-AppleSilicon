@@ -1,0 +1,18 @@
+{
+  "about": "MA2 Report.exe: relay answers (replies, send), the reply store, recomp-install.json, .botrec, logs and dumps it redacts",
+  "kind": "c",
+  "src": "report_helper.c",
+  "slices": [["report-helper/report.c", ["MAX_TEXT", "Buf", "buf_reserve", "buf_add", "buf_adds", "buf_addc", "buf_addf", "buf_free", "w2u", "u2w",
+               "env_get", "Secret", "g_secret", "g_nsecret", "secrets_init", "lower_ascii", "word_byte", "alnum_byte", "ci_eq", "Accept", "replace_all",
+               "accept_path", "accept_word", "is_space", "email_at", "redact", "g_scrubbed", "x_fill", "wlower", "scrub_bytes8",
+               "scrub_bytes16", "users_skip", "scrub_users8", "scrub_users16", "scrub_email8", "scrub_email16", "scrub", "read_file",
+               "write_file", "make_dirs", "CreateCompFn", "CompFn", "CloseFn", "under_wine", "botrec_scrub", "Ctx", "g", "g_text", "g_relay", "json_str",
+               "json_true", "line_of", "clean_message", "valid_id", "STORE_NAME", "KEEP_DAYS", "MAX_MESSAGE", "MAX_ENTRIES", "Entry",
+               "g_store", "g_nstore", "days_from_civil", "civil_from_days", "today_days", "parse_date", "fmt_date", "is_hex64", "store_file",
+               "store_load", "entry_live", "store_save", "store_find", "json_read_str", "json_ws", "reply_line_text", "run_replies"]]],
+  "include": ["report-helper"],
+  "libs": ["user32.lib", "advapi32.lib"],
+  "max_len": 65536,
+  "timeout": 10,
+  "seed_globs": ["*.bin"]
+}

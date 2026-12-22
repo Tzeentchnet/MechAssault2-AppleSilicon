@@ -196,6 +196,8 @@ VOID AcquireSRWLockShared(PSRWLOCK lock)     { pthread_rwlock_rdlock(srw_lazy_in
 VOID ReleaseSRWLockShared(PSRWLOCK lock)     { pthread_rwlock_unlock(srw_lazy_init(lock)); }
 VOID AcquireSRWLockExclusive(PSRWLOCK lock)  { pthread_rwlock_wrlock(srw_lazy_init(lock)); }
 VOID ReleaseSRWLockExclusive(PSRWLOCK lock)  { pthread_rwlock_unlock(srw_lazy_init(lock)); }
+BOOLEAN TryAcquireSRWLockShared(PSRWLOCK lock)    { return pthread_rwlock_tryrdlock(srw_lazy_init(lock)) == 0; }
+BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK lock) { return pthread_rwlock_trywrlock(srw_lazy_init(lock)) == 0; }
 
 /* ===================================================================== */
 /* One-time initialisation                                               */
@@ -220,6 +222,56 @@ BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, PVOID *
             __atomic_store_n(&once->Ptr, (PVOID)1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&once_lock);
+    return ok;
+}
+
+/* INIT_ONCE.Ptr for the two-step form: NULL = not started. */
+#define ONCE_DONE    ((PVOID)1)
+#define ONCE_RUNNING ((PVOID)2)
+static pthread_mutex_t g_once_step_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_once_step_cond = PTHREAD_COND_INITIALIZER;
+
+BOOL InitOnceBeginInitialize(PINIT_ONCE once, DWORD flags, PBOOL pending, PVOID *context)
+{
+    if (!once || !pending || flags) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (context)
+        *context = NULL;
+    *pending = FALSE;
+    if (__atomic_load_n(&once->Ptr, __ATOMIC_ACQUIRE) == ONCE_DONE)
+        return TRUE;
+
+    pthread_mutex_lock(&g_once_step_lock);
+    while (once->Ptr == ONCE_RUNNING)
+        pthread_cond_wait(&g_once_step_cond, &g_once_step_lock);
+    if (!once->Ptr) {
+        __atomic_store_n(&once->Ptr, ONCE_RUNNING, __ATOMIC_RELAXED);
+        *pending = TRUE;
+    }
+    pthread_mutex_unlock(&g_once_step_lock);
+    return TRUE;
+}
+
+BOOL InitOnceComplete(PINIT_ONCE once, DWORD flags, PVOID context)
+{
+    BOOL ok;
+
+    (void)context;
+    if (!once || (flags & ~INIT_ONCE_INIT_FAILED)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_once_step_lock);
+    ok = once->Ptr == ONCE_RUNNING;
+    if (ok) {
+        __atomic_store_n(&once->Ptr, flags ? NULL : ONCE_DONE, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&g_once_step_cond);
+    }
+    pthread_mutex_unlock(&g_once_step_lock);
+    if (!ok)
+        SetLastError(ERROR_GEN_FAILURE);
     return ok;
 }
 
@@ -853,6 +905,12 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
     o->signaled  = 1;
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
+    return TRUE;
+}
+
+BOOL SetThreadPriorityBoost(HANDLE h, BOOL disableBoost)
+{
+    (void)h; (void)disableBoost;
     return TRUE;
 }
 

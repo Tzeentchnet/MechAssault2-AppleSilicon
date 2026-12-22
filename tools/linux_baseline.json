@@ -1,0 +1,67 @@
+{
+ "about": "tools/linux_check.py compares against this file. compile: the last accepted numbers per mode (default = without generated code, lifted = with it). windows_includes.allowed: where direct includes of windows.h, d3d11*, dxgi*, xaudio2* and dsound.h may stay (platform layer, renderer backend, Windows-only programs); outside_allowed: the files that still have one elsewhere. The counts may only fall.",
+ "compile": {
+  "default": {
+   "tus": 93,
+   "ok": 47,
+   "failed": 42,
+   "skipped": 4,
+   "errors": 4125,
+   "compiler": "13.3.0"
+  },
+  "lifted": {
+   "tus": 95,
+   "ok": 50,
+   "failed": 45,
+   "skipped": 0,
+   "errors": 5290,
+   "compiler": "13.3.0",
+   "lifted_tus": [
+    "recomp_0010.c",
+    "recomp_dispatch.c"
+   ]
+  }
+ },
+ "windows_includes": {
+  "allowed": [
+   "kit/source/runtime/src/platform/*",
+   "kit/source/game/src/pc_*",
+   "kit/source/runtime/src/apu/apu_xaudio2.c",
+   "kit/source/runtime/src/audio/wma_decoder.c",
+   "kit/source/runtime/src/video/video_player.c",
+   "kit/source/game/vendor/imgui-1.92.5/imgui.cpp",
+   "kit/source/game/vendor/imgui-1.92.5/backends/imgui_impl_win32.cpp",
+   "kit/source/runtime/src/d3d/*",
+   "kit/source/runtime/src/kernel/nv2a_gpu_d3d11.c",
+   "kit/source/runtime/src/kernel/nv2a_shader_cache.*",
+   "kit/source/runtime/src/kernel/nv2a_texture_pack.cpp",
+   "kit/source/runtime/src/kernel/vendor/directxtex/*",
+   "kit/source/game/vendor/imgui-1.92.5/backends/imgui_impl_dx11.cpp",
+   "kit/source/game/src/launcher.c",
+   "kit/source/game/src/app.rc"
+  ],
+  "outside_allowed": [
+   "kit/patches/diff/recomp_0097.c.json",
+   "kit/source/game/src/audio_lifetime.c",
+   "kit/source/game/src/bots/ma2_bot_c7.c",
+   "kit/source/game/src/bots/ma2_bot_nav.c",
+   "kit/source/game/src/bots/ma2_bots_core.c",
+   "kit/source/game/src/ma2_cinematic.c",
+   "kit/source/game/src/ma2_startup_policy.h",
+   "kit/source/game/src/ma2_tank_trace.c",
+   "kit/source/game/src/main.c",
+   "kit/source/game/src/scenario/ma2_scenario.c",
+   "kit/source/game/src/scenario/ma2_scenario_audio.cpp",
+   "kit/source/runtime/src/apu/apu_mmio_hook.c",
+   "kit/source/runtime/src/input/xinput_feedback.h",
+   "kit/source/runtime/src/input/xinput_test_shim.h",
+   "kit/source/runtime/src/kernel/nv2a_gpu_memory.c",
+   "kit/source/runtime/src/kernel/nv2a_gpu_pacing.h",
+   "kit/source/runtime/src/kernel/nv2a_gpu_wait.c",
+   "kit/source/runtime/src/kernel/nv2a_pb_exec.c",
+   "kit/source/runtime/src/usb/ohci_tick_timer.h",
+   "kit/source/runtime/src/video/fb_present.c",
+   "kit/source/runtime/src/video/video_pump.c"
+  ]
+ }
+}

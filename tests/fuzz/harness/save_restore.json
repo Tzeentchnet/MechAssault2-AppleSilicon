@@ -1,0 +1,12 @@
+{
+  "about": "saves written whole: pc_settings.ini repair and save, the profiles' and GlobalSettings.dat .ma2bak restore, the *.ma2tmp sweep",
+  "kind": "c",
+  "src": "save_restore.c",
+  "slices": [["kit/source/runtime/src/kernel/kernel_file.c", ["SHADOW_SUFFIX", "SAVE_BAK_SUFFIX", "path_body", "path_leaf", "save_kind", "SAVE_READ", "save_file_whole", "copy_in_place", "replace_file", "save_check_on_read", "shadow_of_live_process", "shadow_sweep_folder", "xbox_file_shadow_sweep"]],
+             ["kit/source/game/src/pc_storage.c", ["ini_lock", "ini_lock_once", "ini_depth", "ini_failed", "ini_error", "ini_target", "ini_temp_narrow", "ini_lock_init", "ma2_pc_ini_begin", "ma2_pc_ini_put", "ma2_pc_ini_end", "PC_INI_READ", "ini_whole_utf16", "ma2_pc_ini_whole", "ma2_pc_ini_repair"]]],
+  "include": ["kit/source/game/src", "kit/source/runtime/src"],
+  "libs": ["user32.lib", "advapi32.lib"],
+  "max_len": 4096,
+  "timeout": 20,
+  "seed_globs": ["**/save_restore_*.bin"]
+}

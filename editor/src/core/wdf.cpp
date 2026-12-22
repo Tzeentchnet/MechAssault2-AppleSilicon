@@ -249,6 +249,21 @@ void WTree::build(const Wdf& w) {
             c = w.objs[ci].sibling();
         }
     }
+    // A damaged or hostile file can link objects in a loop (A's child is B, B's child is A): every walk up to the root or
+    // down a subtree would then never end. Each loop is cut where it closes (that object becomes a top-level one).
+    std::vector<uint8_t> state(w.objs.size(), 0);   // 0 not seen, 1 on the current walk, 2 done
+    std::vector<int> path;
+    for (size_t i = 0; i < w.objs.size(); i++) {
+        int j = int(i);
+        path.clear();
+        while (j >= 0 && state[size_t(j)] == 0) { state[size_t(j)] = 1; path.push_back(j); j = parent_of[size_t(j)]; }
+        if (j >= 0 && state[size_t(j)] == 1) {
+            auto& sib = kids[size_t(parent_of[size_t(j)])];
+            sib.erase(std::remove(sib.begin(), sib.end(), j), sib.end());
+            parent_of[size_t(j)] = -1;
+        }
+        for (int k : path) state[size_t(k)] = 2;
+    }
 }
 
 void WTree::subtree(int index, std::vector<int>& out) const {

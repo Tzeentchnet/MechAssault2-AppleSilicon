@@ -136,6 +136,14 @@ void xbox_SetTotalRam(size_t bytes);
  */
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size);
 
+/* 1.2.2: call first thing in WinMain. Picks the lowest base whose every window is free (0x10000 on a normal PC) and
+ * reserves the layout's windows there, so nothing the process allocates before xbox_MemoryLayoutInit lands in them.
+ * Windows only (a no-op under Wine and elsewhere); safe to skip: the init then tries its bases as before. */
+void xbox_MemoryLayoutEarlyHold(void);
+
+/* After xbox_MemoryLayoutInit failed: the file name of the first DLL found in the layout's windows, or NULL. */
+const char *xbox_MemoryLayoutBlocker(void);
+
 /**
  * Release the reserved Xbox memory layout.
  */
@@ -480,6 +488,27 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
  * Free a block from the Xbox heap. Currently a no-op (bump allocator).
  */
 void xbox_HeapFree(uint32_t xbox_va);
+
+/** One [HEAP] line on free space and its largest run (RECOMP_HEAP_TRACE=1: the
+ *  address-ordered map too). Thread-safe. */
+void xbox_HeapReport(const char *what);
+
+/** Heap segments: a title's own heap (XAPI RtlCreateHeap/RtlpExtendHeap) grows
+ *  by reserving a new segment of twice the size each time and committing pages
+ *  in it as it needs them. On the console a reservation is address space only;
+ *  here the heap is the address space, so a 16 MB segment with 1 MB in use
+ *  holds 16 MB of the heap for the rest of the session. The title's own code
+ *  already copes with a refused reservation: it halves the size and asks again,
+ *  down to what the allocation needs.
+ *
+ *  `sites` are the guest return addresses of those reservation calls. A pure
+ *  MEM_RESERVE from one of them larger than `floor_bytes` is refused while the
+ *  heap's largest free range is smaller than the request plus `margin_bytes`,
+ *  so the segment the title gets leaves that much room for its other large
+ *  allocations. n = 0 turns it off (the default). Set before the title runs. */
+void xbox_HeapSegmentPolicy(const uint32_t *sites, int n, uint32_t margin_bytes, uint32_t floor_bytes);
+/** 1 when the reservation above should be refused (STATUS_NO_MEMORY). */
+int xbox_HeapRefuseSegment(uint32_t size, uint32_t caller);
 
 /**
  * Bytes remaining in the heap block containing this guest address, or 0 if the

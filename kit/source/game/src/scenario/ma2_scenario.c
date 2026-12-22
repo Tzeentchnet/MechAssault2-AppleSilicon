@@ -51,6 +51,8 @@ void xbox_log_redact(char *text, size_t size);
 #include "recomp/gen/recomp_types.h"
 #include "recomp/gen/recomp_funcs.h"
 #include "ma2_scenario.h"
+#include "../pc_lang.h"   /* 1.2.2: the in-game text in six languages */
+#include "platform/atomic_file.h"   /* written whole: temp + flush + write-through rename */
 
 #define eax g_eax
 #define ecx g_ecx
@@ -131,15 +133,7 @@ static uint8_t *read_file_w(const wchar_t *path, uint32_t *size)
 
 static int write_file_w(const wchar_t *path, const void *data, size_t size)
 {
-    wchar_t tmp[MAX_PATH];
-    swprintf(tmp, MAX_PATH, L"%ls.tmp", path);
-    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    DWORD put = 0; BOOL ok = WriteFile(h, data, (DWORD)size, &put, NULL) && put == (DWORD)size;
-    CloseHandle(h);
-    if (!ok) { DeleteFileW(tmp); return 0; }
-    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(tmp); return 0; }
-    return 1;
+    return atomic_file_write(path, data, size);   /* the old file stays whole on a crash or a full disk */
 }
 
 static int istarts(const char *s, const char *prefix)
@@ -348,6 +342,7 @@ static int mgf_load(Mgf *m, uint8_t *file, uint32_t size)
             pos += (uint32_t)got;
         }
         free(file);
+        if (pos < 44) { free(out); return 0; }   /* the blocks must hold at least the archive header */
         m->raw = out; m->raw_size = pos;
     } else { free(file); return 0; }
     const uint32_t *h = (const uint32_t *)m->raw;
@@ -363,19 +358,21 @@ static int mgf_load(Mgf *m, uint8_t *file, uint32_t size)
         const uint32_t *r = rec + f * 8;
         if (r[0] >= dc || (uint64_t)r[6] + r[3] > m->raw_size) continue;
         /* rebuild the path from the dir rows (root name "\" is skipped) */
-        const char *parts[32]; int np = 0; int32_t i = (int32_t)r[0];
+        const char *parts[32]; size_t plen[32]; int np = 0; int32_t i = (int32_t)r[0];
         while (i > 0 && np < 32) {
             const int32_t *rw = row + i * 6;
             if ((uint32_t)rw[4] >= sl) break;
-            parts[np++] = str + rw[4];
+            parts[np] = str + rw[4];
+            plen[np] = strnlen(parts[np], sl - (uint32_t)rw[4]);   /* a name never runs past the string table */
+            np++;
             i = rw[1];
             if (i >= (int32_t)dc) break;
         }
         MgfEntry *e = &m->e[m->n];
         e->path[0] = 0;
         for (int k = np - 1; k >= 0; k--) {
-            if (strlen(e->path) + strlen(parts[k]) + 2 >= sizeof(e->path)) break;
-            strcat(e->path, parts[k]);
+            if (strlen(e->path) + plen[k] + 2 >= sizeof(e->path)) break;
+            strncat(e->path, parts[k], plen[k]);
             if (k) strcat(e->path, "/");
         }
         e->offset = r[6]; e->size = r[3];
@@ -406,16 +403,18 @@ typedef struct Writer { WEntry *e; int n, cap; } Writer;
 static void w_add(Writer *w, const char *path, const uint8_t *data, uint32_t size)
 {
     while (*path == '/' || *path == '\\') path++;
+    char norm[192];                         /* "a\b" and "a/b" name the same file */
+    snprintf(norm, sizeof(norm), "%s", path);
+    for (char *p = norm; *p; p++) if (*p == '\\') *p = '/';
     for (int i = 0; i < w->n; i++)          /* later adds replace earlier ones */
-        if (!_stricmp(w->e[i].path, path)) { w->e[i].data = data; w->e[i].size = size; return; }
+        if (!_stricmp(w->e[i].path, norm)) { w->e[i].data = data; w->e[i].size = size; return; }
     if (w->n == w->cap) {
         w->cap = w->cap ? w->cap * 2 : 256;
         w->e = (WEntry *)realloc(w->e, (size_t)w->cap * sizeof(WEntry));
         if (!w->e) abort();
     }
     WEntry *e = &w->e[w->n++];
-    snprintf(e->path, sizeof(e->path), "%s", path);
-    for (char *p = e->path; *p; p++) if (*p == '\\') *p = '/';
+    memcpy(e->path, norm, sizeof(e->path));
     e->data = data; e->size = size;
 }
 
@@ -471,14 +470,19 @@ static int w_write(Writer *w, const wchar_t *host_path)
     /* Rows in DFS order so a parent always precedes its children. */
     int *order = (int *)malloc((size_t)nn * sizeof(int)), *row_of = (int *)malloc((size_t)nn * sizeof(int));
     int *stack = (int *)malloc((size_t)nn * sizeof(int));
+    int *file_index = (int *)malloc((size_t)nn * sizeof(int));
+    if (!order || !row_of || !stack || !file_index) {
+        free(order); free(row_of); free(stack); free(file_index); free(nodes);
+        return 0;
+    }
     int no = 0, sp = 0;
     stack[sp++] = 0;
     while (sp) {
         int i = stack[--sp];
         row_of[i] = no; order[no++] = i;
-        int kids[4096], nk = 0;
-        for (int c = nodes[i].first; c >= 0 && nk < 4096; c = nodes[c].next) kids[nk++] = c;
-        for (int k = nk - 1; k >= 0; k--) stack[sp++] = kids[k];
+        int first = sp;   /* children pushed, then reversed so the first child is visited first (each node is pushed once) */
+        for (int c = nodes[i].first; c >= 0; c = nodes[c].next) stack[sp++] = c;
+        for (int a = first, b = sp - 1; a < b; a++, b--) { int t = stack[a]; stack[a] = stack[b]; stack[b] = t; }
     }
     Buf strings = {0};
     buf_str(&strings, "MGI"); buf_put(&strings, "", 1);
@@ -500,7 +504,7 @@ static int w_write(Writer *w, const wchar_t *host_path)
     hdr[6] = (uint32_t)no; hdr[7] = (uint32_t)no * 24; hdr[8] = dir_off;
     hdr[9] = (uint32_t)strings.n; hdr[10] = str_off; hdr[11] = 1; hdr[12] = 0x10000;
     /* file index = order of appearance among rows */
-    int *file_index = (int *)malloc((size_t)nn * sizeof(int)); uint32_t next_file = 0;
+    uint32_t next_file = 0;
     for (int r = 0; r < no; r++) { int i = order[r]; file_index[i] = nodes[i].file >= 0 ? (int)next_file++ : -1; }
     uint32_t now = (uint32_t)time(NULL);
     for (int r = 0; r < no; r++) {
@@ -538,6 +542,8 @@ static int w_write(Writer *w, const wchar_t *host_path)
 /* scenario.ini                                                        */
 /* ------------------------------------------------------------------ */
 typedef struct Str { uint16_t n; wchar_t *text; } Str;
+#define SCN_MAX_ASSETS 16384   /* [Assets] lines kept (the editor writes a few hundred) */
+#define SCN_MAX_FILES  4096    /* files in one .ma2map (the editor writes about a dozen) */
 typedef struct Asset { char archive[64]; char path[192]; } Asset;
 typedef struct Scn {
     char id[9];
@@ -671,8 +677,12 @@ static int parse_ini(Scn *s, const char *text, size_t len)
             else if (!_stricmp(key, "Ready")) s->ready = atoi(val);
         } else if (!_stricmp(section, "Strings")) {
             int n = atoi(key);
-            if (n >= 1 && n <= (int)SCN_TEXT_LOCAL_MAX) {
-                s->strings = (Str *)realloc(s->strings, (size_t)(s->nstrings + 1) * sizeof(Str));
+            if (n >= 1 && n <= (int)SCN_TEXT_LOCAL_MAX && s->nstrings < (int)SCN_TEXT_LOCAL_MAX) {
+                /* doubled at each power of two: one realloc per line copied the list 65,535 times */
+                int pow2 = !(s->nstrings & (s->nstrings - 1));
+                Str *grown = pow2 ? (Str *)realloc(s->strings, (size_t)(s->nstrings ? s->nstrings * 2 : 1) * sizeof(Str)) : s->strings;
+                if (!grown) continue;
+                s->strings = grown;
                 s->strings[s->nstrings].n = (uint16_t)n;
                 s->strings[s->nstrings].text = utf8_to_wide(v0, vlen);
                 if (s->strings[s->nstrings].text) unescape(s->strings[s->nstrings].text);
@@ -695,9 +705,12 @@ static int parse_ini(Scn *s, const char *text, size_t len)
         } else if (!_stricmp(section, "Assets")) {
             if (!_stricmp(key, "File")) {
                 char *bar = strchr(val, '|');
-                if (bar) {
+                int pow2 = !(s->nassets & (s->nassets - 1));
+                Asset *grown = !bar || s->nassets >= SCN_MAX_ASSETS ? NULL :
+                               pow2 ? (Asset *)realloc(s->assets, (size_t)(s->nassets ? s->nassets * 2 : 1) * sizeof(Asset)) : s->assets;
+                if (grown) {
                     *bar = 0;
-                    s->assets = (Asset *)realloc(s->assets, (size_t)(s->nassets + 1) * sizeof(Asset));
+                    s->assets = grown;
                     snprintf(s->assets[s->nassets].archive, 64, "%s", val);
                     snprintf(s->assets[s->nassets].path, 192, "%s", bar + 1);
                     s->nassets++;
@@ -717,25 +730,29 @@ static int parse_ini(Scn *s, const char *text, size_t len)
 static int remap_world(Scn *s, uint8_t *w, uint32_t size)
 {
     if (size < 20 || *(uint32_t *)w != 0xFF002F00u) return 0;
-    uint32_t pos = 20; int texts = 0, cues = 0, missing = 0, objects = 0;
+    uint32_t pos = 20; int texts = 0, cues = 0, missing = 0, objects = 0, rc = 0;
+    /* [Strings] n -> its first entry: a lookup, not a scan of every entry per text property (a crafted file
+     * with many of both stalled the boot) */
+    int *text_of = (int *)malloc((SCN_TEXT_LOCAL_MAX + 1) * sizeof(int));
+    if (!text_of) return 0;
+    for (uint32_t n = 0; n <= SCN_TEXT_LOCAL_MAX; n++) text_of[n] = -1;
+    for (int k = s->nstrings - 1; k >= 0; k--) text_of[s->strings[k].n] = k;
     while (pos + 12 <= size) {
         uint32_t marker = *(uint32_t *)(w + pos), count = *(uint32_t *)(w + pos + 4);
-        if (marker != 0xFF012F01u) return 0;
+        if (marker != 0xFF012F01u) goto done;
         pos += 12;
         if (++objects > SCN_MAX_OBJECTS) {
             logf_("%s: %d+ objects (max %d), skipped", s->id, objects, SCN_MAX_OBJECTS);
-            return -1;
+            rc = -1; goto done;
         }
         for (uint32_t i = 0; i < count; i++) {
-            if (pos + 16 > size) return 0;
+            if (pos + 16 > size) goto done;
             uint32_t pm = *(uint32_t *)(w + pos), type = *(uint32_t *)(w + pos + 4), psize = *(uint32_t *)(w + pos + 12);
-            if (pm != 0xFF022F02u || pos + 16ull + psize > size) return 0;
+            if (pm != 0xFF022F02u || pos + 16ull + psize > size) goto done;
             if ((type == 3 || type == 6) && psize == 4) {
                 uint32_t *v = (uint32_t *)(w + pos + 16);
                 if (*v > SCN_TEXT_LOCAL && *v <= SCN_TEXT_LOCAL + SCN_TEXT_LOCAL_MAX) {
-                    uint32_t n = *v - SCN_TEXT_LOCAL;
-                    int idx = -1;
-                    for (int k = 0; k < s->nstrings; k++) if (s->strings[k].n == n) { idx = k; break; }
+                    int idx = text_of[*v - SCN_TEXT_LOCAL];
                     if (idx >= 0) { *v = SCN_TEXT_GLOBAL + s->text_base + (uint32_t)idx; texts++; }
                     else missing++;
                 } else if (*v > SCN_CUE_LOCAL && *v <= SCN_CUE_LOCAL + SCN_LOCAL_MAX) {
@@ -746,7 +763,10 @@ static int remap_world(Scn *s, uint8_t *w, uint32_t size)
         }
     }
     logf_("%s: %d text ids, %d cue ids made global%s", s->id, texts, cues, missing ? " (some text ids name no [Strings] entry)" : "");
-    return 1;
+    rc = 1;
+done:
+    free(text_of);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -803,6 +823,7 @@ static int by_archive(const void *a, const void *b)
     return c ? c : (x < y ? -1 : x > y);   /* stable: [Assets] order within an archive */
 }
 
+static void scn_free(Scn *s);
 static Scn *load_scenario(const wchar_t *path)
 {
     uint32_t size = 0;
@@ -814,18 +835,30 @@ static Scn *load_scenario(const wchar_t *path)
     if (!mgf_load(&s->mgf, raw, size)) { logf_("%ls: not an archive", path); skipped(path, L"is not a scenario file"); free(s); return NULL; }
     const MgfEntry *ini = mgf_find(&s->mgf, "scenario.ini");
     const MgfEntry *world = mgf_find(&s->mgf, "world.wdf");
-    if (!ini || !world) { logf_("%ls: missing scenario.ini or world.wdf", path); skipped(path, L"is damaged"); mgf_free(&s->mgf); free(s); return NULL; }
+    if (!ini || !world || s->mgf.n > SCN_MAX_FILES) { logf_("%ls: missing scenario.ini or world.wdf, or over %d files", path, SCN_MAX_FILES); skipped(path, L"is damaged"); mgf_free(&s->mgf); free(s); return NULL; }
     s->ready = 1;   /* files from editors before W-15b have no Ready key */
     int version = parse_ini(s, (const char *)s->mgf.raw + ini->offset, ini->size);
+    /* The Id names files (Scn<ID>.wdf, T:\scenarios\Scn<ID>_assets_*.mgf) and Base / [Assets] archives are joined to D:\,
+     * so a shared file must hold the editor's 8 hex digits and bare archive names, never a path. */
+    int id_ok = strlen(s->id) == 8 && strspn(s->id, "0123456789ABCDEF") == 8;
+    int names_ok = !strpbrk(s->base, "/\\:") && !strstr(s->base, "..");
+    for (int i = 0; i < s->nassets && names_ok; i++)
+        names_ok = !strpbrk(s->assets[i].archive, "/\\:") && !strstr(s->assets[i].archive, "..");
+    if (version == 1 && (!id_ok || !names_ok)) {
+        logf_("%ls: Id '%s' is not 8 hex digits or an archive name is a path", path, s->id);
+        skipped(path, L"is damaged");
+        scn_free(s); return NULL;   /* the strings and assets parse_ini read too (rel-124: both rejection paths) */
+    }
     if (version != 1 || strlen(s->id) != 8 || !s->base[0] || !s->name[0]) {
         logf_("%ls: unsupported (FormatVersion %d, Id '%s', Base '%s')", path, version, s->id, s->base);
         skipped(path, version > 1 ? L"was made by a newer editor" : version < 1 || strlen(s->id) != 8 ? L"is damaged" : L"has no name or base level");
-        mgf_free(&s->mgf); free(s); return NULL;
+        scn_free(s); return NULL;   /* also the strings and assets parse_ini read */
     }
     if (s->type == 0 && !s->ngt) snprintf(s->gametypes[s->ngt++], 32, "TeamDestruction");
     s->stamp = file_time(path); s->bytes = size;
     s->world_size = world->size;
-    s->world = (uint8_t *)malloc(world->size);
+    s->world = (uint8_t *)malloc(world->size ? world->size : 1);
+    if (!s->world) { logf_("%ls: out of memory", path); scn_free(s); return NULL; }
     memcpy(s->world, s->mgf.raw + world->offset, world->size);
     return s;
 }
@@ -941,7 +974,10 @@ static int build_index(int from, int rev)
         if (s->deleted && (s->type == 1 || !s->built)) continue;   /* A deleted map stays playable until the game restarts (it is in the map list) */
         if (!build_resource(s)) continue;
         if (!s->remapped) {
-            if (remap_world(s, s->world, s->world_size) < 0) { skipped(s->file, L"has more than 3,000 objects"); continue; }
+            int r = remap_world(s, s->world, s->world_size);
+            if (r < 0) { skipped(s->file, L"has more than 3,000 objects"); continue; }
+            /* not a whole world file: the level loader would read past it */
+            if (r == 0) { logf_("%s: world.wdf is damaged, skipped", s->id); skipped(s->file, L"is damaged"); continue; }
             s->remapped = 1;
         }
         s->built = 1;
@@ -1151,6 +1187,171 @@ static void test_args(void)
     if (argv) LocalFree(argv);
 }
 
+/* 1.2.2 install-time shader seed (kit/installer/shader_seed.py): "--seed-harvest <n> [--harvest-seconds <s>] --mode <m>
+ * --bots <r>v<b> --quick-test" walks the same menus into a local bot match on the n-th stock map of the mode's New Game list
+ * (no scenario file), and closes the game <s> seconds (default 75) into the match. The installer runs it hidden, with its own
+ * save and shader folders, to make the player's shader seed from the player's own disc. A map index past the end of the list
+ * logs "[SEED-HARVEST] no map" and closes. Never set in play. */
+/* "--seed-harvest-mission <n> [--harvest-seconds <s>] --quick-test" does the same for the n-th mission of the retail campaign
+ * (the game's own Campaign Mission Picker, every mission unlocked for this run only: Custom Scenarios mode's save-name swap and
+ * profile snapshot keep the player's campaign untouched). Past the end of the picker: "[SEED-HARVEST] no mission" and close. */
+/* "--seed-harvest-all" (with either of the above as the start): every level in one launch, the boot paid once. A level ends
+ * when its shaders stop coming ("--harvest-min <s>" seconds in play at least, then "--harvest-quiet <s>" with no new source;
+ * "--harvest-seconds <s>" at most); the walk leaves it through pause > Quit to Main Hub > Yes (> the results), goes on with
+ * the next mission or map, then the other list, and closes the game after the last one or after "--harvest-budget <s>".
+ * Cutscenes are skipped the player's way (Space, the game's own skip). A level the campaign loads by itself (after a
+ * cinema) is harvested too, and a level met again is left at once. */
+static struct {
+    int on, map, mission, seconds; char name[96];
+    int all, min, quiet, budget, ffa, maps_done, missions_done, levels, in_level, nseen, cfg_again;
+    int cine;                             /* --harvest-cine: a cutscene plays up to this many s while its shaders still come */
+    int map_min;                          /* --harvest-map-min: in-play floor on multiplayer maps (-1: --harvest-min) */
+    int hop, hopped; DWORD hop_at;        /* level exit: -1 the pause-menu walk, 0 a direct quit, 1 a campaign win hop */
+    int chain, hop_k;                     /* levels loaded since the last front-end visit; direct hops allowed in a row (RECOMP_SEED_HOP_K) */
+    volatile LONG home;                   /* 0 in a level or walking into one; 1 leaving it; 2 it ended by itself */
+    volatile LONG level_seq, level_at;    /* real level loads; tick of this level's first match frame (0: none yet) */
+    DWORD start_at, press_at, hub_at;
+    char world[64], seen[96][40];
+} g_harvest = { 0, -1, -1, 30, "" };
+static void harvest_args(void)
+{
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    g_harvest.min = 6; g_harvest.quiet = 3; g_harvest.budget = 0; g_harvest.map_min = -1; g_harvest.cine = 0;
+    {   /* RECOMP_SEED_HOP=0: leave through the pause menu as a player does; =q: direct quit only */
+        const char *h = getenv("RECOMP_SEED_HOP");
+        g_harvest.hop = h && !strcmp(h, "0") ? -1 : h && (*h == 'q' || *h == 'Q') ? 0 : 1;
+        /* 40 level loads in a row with no front-end visit ran the guest heap out (run_hop3): after K levels the walk goes
+         * through the front end and the picker, which frees it */
+        const char *k = getenv("RECOMP_SEED_HOP_K");
+        g_harvest.hop_k = k && atoi(k) >= 1 && atoi(k) <= 64 ? atoi(k) : 8;
+    }
+    for (int i = 1; argv && i < argc; i++) if (!_wcsicmp(argv[i], L"--seed-harvest-all")) g_harvest.all = 1;
+    for (int i = 1; argv && i + 1 < argc; i++) {
+        if (!_wcsicmp(argv[i], L"--seed-harvest")) { g_harvest.map = _wtoi(argv[i + 1]); g_harvest.on = g_harvest.map >= 0; }
+        else if (!_wcsicmp(argv[i], L"--seed-harvest-mission")) { g_harvest.mission = _wtoi(argv[i + 1]); g_harvest.on = g_harvest.mission >= 0; if (g_harvest.on) g_harvest.map = -1; }
+        else if (!_wcsicmp(argv[i], L"--harvest-seconds")) { int v = _wtoi(argv[i + 1]); if (v >= 5 && v <= 3600) g_harvest.seconds = v; }
+        else if (!_wcsicmp(argv[i], L"--harvest-min")) { int v = _wtoi(argv[i + 1]); if (v >= 0 && v <= 600) g_harvest.min = v; }
+        else if (!_wcsicmp(argv[i], L"--harvest-cine")) { int v = _wtoi(argv[i + 1]); if (v >= 0 && v <= 120) g_harvest.cine = v; }
+        else if (!_wcsicmp(argv[i], L"--harvest-map-min")) { int v = _wtoi(argv[i + 1]); if (v >= 0 && v <= 600) g_harvest.map_min = v; }
+        else if (!_wcsicmp(argv[i], L"--harvest-quiet")) { int v = _wtoi(argv[i + 1]); if (v >= 1 && v <= 600) g_harvest.quiet = v; }
+        else if (!_wcsicmp(argv[i], L"--harvest-budget")) { int v = _wtoi(argv[i + 1]); if (v >= 10 && v <= 36000) g_harvest.budget = v; }
+    }
+    if (argv) LocalFree(argv);
+    g_harvest.start_at = GetTickCount();
+}
+static void quick_close(const char *why);
+static void post_key(unsigned vk);
+LONG nv2a_shader_harvest_count(void);      /* kernel/nv2a_shader_cache.c */
+LONG ma2_bot_seed_tour_ticks(void);        /* bots/ma2_bots_core.c */
+void ma2_bot_seed_tour_hold(int hold);
+/* Draw-all (the gen patch in recomp_0014.c, sub_0008C870/sub_0008C8D0): in a harvest-only run (RECOMP_SHADER_HARVEST_ONLY=1,
+ * nothing is drawn) the scene walk skips its frustum test, so every enabled node of a level asks for its shaders in a frame
+ * or two, and NodeSwitchLod steps through its LOD children (pc_draw_distance.c). RECOMP_SEED_DRAWALL=0 turns it off.
+ * 0 in every normal run: the hook is one load of a static int. */
+int nv2a_shader_harvest_only(void);      /* kernel/nv2a_shader_cache.c */
+int pc_display_cinematic_active(void);   /* platform/pc_frontend.c: a cutscene level is up */
+static int g_drawall;
+int ma2_seed_drawall(void) { return g_drawall; }
+static void harvest_finish(const char *why)
+{
+    fprintf(stderr, "[SEED-HARVEST] all done: %s; %d level(s), %ld source(s), %u s\n", why, g_harvest.levels, nv2a_shader_harvest_count(),
+            (GetTickCount() - g_harvest.start_at) / 1000u); fflush(stderr);
+    quick_close("seed harvest done");
+}
+/* The level is over for the harvest (1: we leave it; 2: it ended by itself): the next entry of the list, or the end. */
+static void harvest_leave(LONG why)
+{
+    ma2_bot_seed_tour_hold(1);
+    g_harvest.levels++;
+    if (g_harvest.mission >= 0) g_harvest.mission++; else g_harvest.map++;
+    g_harvest.name[0] = 0; g_harvest.press_at = 0; g_harvest.hub_at = 0; g_harvest.cfg_again = 0; g_harvest.hopped = 0;
+    InterlockedExchange(&g_harvest.level_at, 0);
+    InterlockedExchange(&g_harvest.home, why);
+    if (!g_harvest.all) { harvest_finish("one level"); return; }
+    if (g_harvest.budget && GetTickCount() - g_harvest.start_at >= (DWORD)g_harvest.budget * 1000u) harvest_finish("the time budget is used up");
+}
+/* End of the mission list (maps = 0) or of the map list (maps = 1): on to the other list (1), or the end (0). */
+static int harvest_next_list(int maps)
+{
+    if (maps) g_harvest.maps_done = 1; else g_harvest.missions_done = 1;
+    if (!g_harvest.all || (g_harvest.maps_done && g_harvest.missions_done)) { harvest_finish(maps ? "past the last map" : "past the last mission"); return 0; }
+    if (maps) { g_harvest.map = -1; g_harvest.mission = 0; } else { g_harvest.mission = -1; g_harvest.map = 0; }
+    g_harvest.name[0] = 0; g_harvest.press_at = 0; g_harvest.hub_at = 0; g_harvest.cfg_again = 0;
+    fprintf(stderr, "[SEED-HARVEST] on to the %s\n", maps ? "campaign missions" : "multiplayer maps"); fflush(stderr);
+    InterlockedExchange(&g_harvest.home, 1);
+    return 1;
+}
+/* One thread for the launch: per level, the cutscene skip until the player is in play, and the stop rule. */
+static DWORD WINAPI harvest_watch(LPVOID unused)
+{
+    (void)unused;
+    LONG seq = -1, count = 0, ticks0 = 0;
+    DWORD at = 0, live = 0, last_new = 0, space = 0;
+    for (;;) {
+        Sleep(100);
+        const DWORD now = GetTickCount();
+        if (g_harvest.home || !g_harvest.level_at) { seq = -1; continue; }
+        LONG s = g_harvest.level_seq, c = nv2a_shader_harvest_count();
+        if (s != seq) { seq = s; at = now; live = 0; last_new = now; count = c; ticks0 = ma2_bot_seed_tour_ticks(); space = 0; }
+        if (c != count) { count = c; last_new = now; }
+        if (!live && ma2_bot_seed_tour_ticks() - ticks0 > 5) {
+            live = now;
+            fprintf(stderr, "[SEED-HARVEST] level '%s': in play %u ms after its first frame, %ld source(s) so far\n", g_harvest.world, now - at, c); fflush(stderr);
+        }
+        /* the player's cutscene skip; with --harvest-cine the cutscene is drawn first while new shaders come (1.5 s quiet ends it) */
+        const int cine_on = g_harvest.cine > 0 && now - at < (DWORD)g_harvest.cine * 1000u && (now - at < 1000u || now - last_new < 1500u);
+        const int cinema = pc_display_cinematic_active();   /* a cutscene level (ma2_cinematic.c): it ends by itself, Space skips it */
+        if ((!live || cinema) && !cine_on && now - space > 400) { space = now; post_key(VK_SPACE); }
+        if (cinema) continue;   /* never left from the outside: a direct exit mid-cutscene crashed the unload (run_hop2) */
+        const int floor_s = g_harvest.mission < 0 && g_harvest.map_min >= 0 ? g_harvest.map_min : g_harvest.min;
+        const int flat = live && now - live >= (DWORD)floor_s * 1000u && now - last_new >= (DWORD)g_harvest.quiet * 1000u;
+        if (flat || now - at >= (DWORD)g_harvest.seconds * 1000u) {
+            fprintf(stderr, "[SEED-HARVEST] level done: '%s' (%s) after %u ms, %u ms in play, %ld source(s) in all, the last new one %u ms before\n",
+                    g_harvest.world, flat ? "no new shaders" : "time limit", now - at, live ? now - live : 0u, c, now - last_new); fflush(stderr);
+            harvest_leave(1);
+        }
+    }
+}
+/* After scan(): arm the walk for a seed harvest (returns 1), whatever scenarios there are. */
+static int harvest_arm(void)
+{
+    static int armed;
+    if (armed) return g_harvest.on;   /* a rescan keeps the walk where it is */
+    armed = 1;
+    harvest_args();
+    if (!g_harvest.on) return 0;
+    {
+        const char *d = getenv("RECOMP_SEED_DRAWALL");
+        g_drawall = nv2a_shader_harvest_only() && !(d && !strcmp(d, "0"));
+        fprintf(stderr, "[SEED-HARVEST] draw-all %s\n", g_drawall ? "on (no frustum test, LOD stepping)" : "off"); fflush(stderr);
+    }
+    g_focus = -1;
+    test_args();   /* the bot rows for the maps (also when the walk starts with the missions) */
+    if (!g_auto.mode[0]) snprintf(g_auto.mode, sizeof g_auto.mode, "%s", "TeamDestruction");
+    g_auto.gametype = mode_number(g_auto.mode);
+    if (g_harvest.mission >= 0) {
+        g_harvest.ffa = g_auto.red < 0 && g_auto.blue < 0 ? -1 : (g_auto.red > 0 ? g_auto.red : 0) + (g_auto.blue > 0 ? g_auto.blue : 0);
+        fprintf(stderr, "[SEED-HARVEST] armed: campaign mission %d%s, at most %d s a level (in play %d s, then %d s without a new shader)\n",
+                g_harvest.mission, g_harvest.all ? " and on" : "", g_harvest.seconds, g_harvest.min, g_harvest.quiet); fflush(stderr);
+        g_auto.state = AUTO_RUN;
+        g_auto.since = GetTickCount();
+        return 1;
+    }
+    if (!g_auto.mode[0]) snprintf(g_auto.mode, sizeof g_auto.mode, "%s", "TeamDestruction");
+    g_auto.gametype = mode_number(g_auto.mode);
+    if (g_auto.gametype < 0) { fprintf(stderr, "[SEED-HARVEST] unknown mode %s\n", g_auto.mode); g_harvest.on = 0; return 1; }
+    int ffa = g_auto.red < 0 && g_auto.blue < 0 ? -1 : (g_auto.red > 0 ? g_auto.red : 0) + (g_auto.blue > 0 ? g_auto.blue : 0);
+    if (g_auto.red >= 0 || g_auto.blue >= 0 || g_auto.skill >= 0)
+        ma2_bots_test_config(g_auto.red, g_auto.blue, ffa, g_auto.skill > 4 ? 4 : g_auto.skill);
+    g_harvest.ffa = ffa;
+    fprintf(stderr, "[SEED-HARVEST] armed: map %d as %s (type %d), bots red %d blue %d, %d s\n",
+            g_harvest.map, g_auto.mode, g_auto.gametype, g_auto.red, g_auto.blue, g_harvest.seconds); fflush(stderr);
+    g_auto.state = AUTO_RUN;
+    g_auto.since = GetTickCount();
+    return 1;
+}
+
 static void auto_arm_body(const Scn *s);
 /* After scan(): arm the walk for the loaded Test file. */
 static void auto_arm(void)
@@ -1249,6 +1450,7 @@ static void scan(void)
         if (g_focus >= 0) logf_("test scenario %ls -> %s '%ls' (slot %d)", test, g_scn[g_focus]->id, g_scn[g_focus]->name, g_focus);
         else logf_("test scenario %ls could not be loaded", test);
     }
+    if (harvest_arm()) return;
     if (!g_nscn) return;
     name_shown();
     build_index(0, 0);
@@ -1385,8 +1587,43 @@ static void drop_level_assets(void)
     g_level_assets[0] = 0; g_level_fs = 0;
 }
 
+/* Seed harvest: a real level (not the front end's 3DLobby) loads or unloads. */
+static void harvest_level_loaded(void)
+{
+    if (!g_harvest.on) return;
+    char path[0x104], low[64];
+    const char *b = level_world(path, sizeof path);
+    size_t k = 0;
+    for (; b && b[k] && k + 1 < sizeof low; k++) low[k] = (char)tolower((unsigned char)b[k]);
+    low[k] = 0;
+    if (!low[0] || strstr(low, "lobby")) return;
+    g_harvest.in_level = 1;
+    snprintf(g_harvest.world, sizeof g_harvest.world, "%s", b);
+    InterlockedExchange(&g_harvest.level_at, 0);
+    InterlockedIncrement(&g_harvest.level_seq);
+    g_harvest.chain++;
+    int again = 0;
+    for (int i = 0; i < g_harvest.nseen; i++) if (!strcmp(g_harvest.seen[i], low)) again = 1;
+    if (!again && g_harvest.nseen < 96) snprintf(g_harvest.seen[g_harvest.nseen++], sizeof g_harvest.seen[0], "%s", low);
+    if (InterlockedCompareExchange(&g_harvest.home, 0, 2) == 2) fprintf(stderr, "[SEED-HARVEST] the campaign went on by itself\n");
+    if (!g_harvest.home) ma2_bot_seed_tour_hold(0);
+    fprintf(stderr, "[SEED-HARVEST] level load %ld: '%s' (%s %d)%s, %u s into the harvest\n", g_harvest.level_seq, b, g_harvest.mission >= 0 ? "mission" : "map",
+            g_harvest.mission >= 0 ? g_harvest.mission : g_harvest.map, again ? ", harvested already: leaving" : "", (GetTickCount() - g_harvest.start_at) / 1000u);
+    fflush(stderr);
+    if (again && !g_harvest.home) harvest_leave(1);
+}
+static void harvest_level_unloaded(void)
+{
+    if (!g_harvest.on || !g_harvest.in_level) return;
+    g_harvest.in_level = 0;
+    if (!g_harvest.home) { fprintf(stderr, "[SEED-HARVEST] level '%s' ended by itself\n", g_harvest.world); fflush(stderr); harvest_leave(2); }
+}
+
+void xbox_HeapReport(const char *what);   /* runtime kernel/xbox_memory_layout.c */
 void ma2_scn_level_unload(void)
 {
+    xbox_HeapReport("level unload");
+    harvest_level_unloaded();
     msg_level_changed();
     end_level_changed();
     quick_level_unloaded();
@@ -1394,10 +1631,24 @@ void ma2_scn_level_unload(void)
     drop_level_assets();
 }
 
+/* 1.2.5: the loaded world is the front end's 3DLobby (the hub and menu backdrop), for ma2_cinematic.c's Field of view. */
+static volatile LONG g_front_end_level;
+int ma2_scn_front_end_level(void) { return InterlockedCompareExchange(&g_front_end_level, 0, 0) != 0; }
 void ma2_scn_level_load(void)
 {
+    {   /* the guest heap at each level (a long campaign session can run it out) */
+        char path[0x104], what[96], low[64];
+        const char *w = level_world(path, sizeof path);
+        snprintf(what, sizeof what, "level load %s", w && *w ? w : "?");
+        xbox_HeapReport(what);
+        size_t k = 0;
+        for (; w && w[k] && k + 1 < sizeof low; k++) low[k] = (char)tolower((unsigned char)w[k]);
+        low[k] = 0;
+        InterlockedExchange(&g_front_end_level, strstr(low, "lobby") != NULL);
+    }
     msg_level_changed();
     end_level_changed();
+    harvest_level_loaded();
     if (!g_ready) return;
     const Scn *s = level_scenario();
     if (s || !level_checkpoint()) g_level_last = s;
@@ -1580,8 +1831,34 @@ int ma2_scn_level_custom(void) { return g_ready && level_scenario_or_checkpoint(
 static int g_empty_prompt;             /* Custom Scenarios with no missions: ask about the editor (editor_frame) */
 
 /* Returns 0 when the hub should not open the mission picker (no missions: the editor prompt instead). */
+/* Seed harvest of a retail mission: the retail campaign (the path format stays), every destination unlocked, the save names
+ * swapped and the profile fields snapshot as in Custom Scenarios mode (ma2_scn_custom_leave restores them), no intro. */
+static int harvest_campaign_enter(void)
+{
+    uint32_t prof = profiles();
+    if (!prof) { fprintf(stderr, "[SEED-HARVEST] no profile table\n"); return 1; }
+    for (uint32_t p = 0; p < 4; p++) {
+        uint32_t rec = prof + p * PROFILE_SIZE;
+        if (!g_custom) for (uint32_t i = 0; i < PROFILE_SNAP_LEN; i++) g_prof_snap[p][i] = MEM8(rec + PROFILE_SNAP_OFF + i);
+        for (uint32_t d = 0; d < 3; d++) { MEM32(rec + 0x60 + d * 12) = 0; MEM32(rec + 0x64 + d * 12) = 200u; }
+        MEM32(rec + 0x90) = 0;
+    }
+    if (!g_custom) {
+        int a = swap_string(VA_SAVE_NAME, "MASave.sav", "MAScns.sav");
+        int b = swap_string(VA_CHECKPOINT_NAME, "MASaveGame.wdf", "MAScnsGame.wdf");
+        g_fmt_saved = MEM32(VA_CAMPAIGN_FMT);
+        g_intro_seen = MEM8(VA_INTRO_SEEN);
+        MEM8(VA_INTRO_SEEN) = 1;
+        g_custom = 1;
+        fprintf(stderr, "[SEED-HARVEST] campaign unlocked for this run, save names %s/%s\n", a ? "swapped" : "UNCHANGED", b ? "swapped" : "UNCHANGED");
+        fflush(stderr);
+    }
+    return 1;
+}
+
 int ma2_scn_custom_enter(void)
 {
+    if (g_harvest.on && g_harvest.mission >= 0) return harvest_campaign_enter();
     skip_notes();
     if (!g_nmission) { g_empty_prompt = 1; logf_("custom mode: no missions, offering the editor"); return 0; }
     /* Still on from the last visit (the hub's form build did not switch it off, e.g. back from the
@@ -1779,8 +2056,9 @@ static int choose_item(uint32_t menu, uint32_t form, uint32_t action)
 
 static void auto_give_up(const char *why)
 {
+    if (g_harvest.on) { fprintf(stderr, "[SEED-HARVEST] the walk stopped: %s\n", why); harvest_finish("the walk stopped"); g_auto.state = AUTO_OFF; return; }
     auto_log("gave up %s; the menus are yours", why);
-    editor_note(L"The test could not start by itself. Pick the scenario from the menu.");
+    editor_note(ma2_text(MA2_T_ED_TEST_NO_START));
     g_auto.state = AUTO_OFF;
     ma2_bots_test_release(1);
 }
@@ -1815,7 +2093,7 @@ static void auto_newgame(uint32_t menu)
 {
     uint32_t mode = MEM32(menu + 0x74), map = MEM32(menu + 0x70);
     if (!valid_widget(mode) || !valid_widget(map) || MEM32(mode) != GUI_BARREL_VT || MEM32(map) != GUI_BARREL_VT) return;
-    const Scn *s = g_scn[g_focus];
+    const Scn *s = g_harvest.on ? NULL : g_scn[g_focus];
     switch (g_auto.ng_phase) {
     case 0: {
         int want = g_auto.gametype, have = barrel_selected(mode);
@@ -1841,6 +2119,25 @@ static void auto_newgame(uint32_t menu)
     }
     case 1: {   /* the map list follows the mode; give it a few frames to be rebuilt */
         uint32_t n = barrel_items(map);
+        if (g_harvest.on) {   /* the n-th map of the list, by position */
+            if (++g_auto.ng_wait < 30) return;
+            if ((uint32_t)g_harvest.map >= n) {
+                fprintf(stderr, "[SEED-HARVEST] no map %d: the %s list has %u maps\n", g_harvest.map, g_auto.mode, n); fflush(stderr);
+                g_auto.state = AUTO_OFF; harvest_next_list(1);
+                return;
+            }
+            uint32_t item = MEM32(map + 0xAC) + (uint32_t)g_harvest.map * 0x1C, value = MEM32(item + 0xC);
+            if (!g_harvest.name[0]) {
+                uint32_t p = MEM32(item), end = MEM32(item + 4); size_t k = 0;
+                if (valid_widget(p) && end >= p && end - p <= 512)
+                    for (; p + 2 <= end && k + 1 < sizeof g_harvest.name; p += 2) { uint16_t c = MEM16(p); if (!c) break; g_harvest.name[k++] = c < 128 ? (char)c : '?'; }
+                g_harvest.name[k] = 0;
+                fprintf(stderr, "[SEED-HARVEST] map %d of %u: '%s' (value %u)\n", g_harvest.map, n, g_harvest.name, value); fflush(stderr);
+            }
+            if ((uint32_t)barrel_selected(map) != value) barrel_pick(map, value, 1);
+            if ((uint32_t)barrel_selected(map) == value) { g_auto.ng_phase = 2; g_auto.ng_wait = 0; g_auto.since = GetTickCount(); }
+            return;
+        }
         for (uint32_t i = 0; i < n; i++) {
             if (!item_named(map, i, s->shown)) continue;
             uint32_t value = MEM32(MEM32(map + 0xAC) + i * 0x1C + 0xC);
@@ -1859,7 +2156,7 @@ static void auto_newgame(uint32_t menu)
     }
     case 2:   /* let the screen (bot rows, side placement) catch up with the choices */
         if (++g_auto.ng_wait < 20) return;
-        if (barrel_selected(map) < 0 || !item_named(map, MEM32(map + 0x154), s->shown)) { g_auto.ng_phase = 0; g_auto.ng_wait = 0; return; }
+        if (barrel_selected(map) < 0 || (g_harvest.on ? MEM32(map + 0x154) != (uint32_t)g_harvest.map : !item_named(map, MEM32(map + 0x154), s->shown))) { g_auto.ng_phase = 0; g_auto.ng_wait = 0; return; }
         post_key(VK_RETURN);
         g_auto.ng_phase = 3;
         pressed(menu, "New Game: start");
@@ -1867,11 +2164,183 @@ static void auto_newgame(uint32_t menu)
     }
 }
 
+/* The first GUI barrel with items under a menu's forms (the Campaign Mission Picker's mission list). */
+static uint32_t harvest_barrel(uint32_t w, int depth, int *budget)
+{
+    for (; valid_widget(w) && --*budget > 0; w = MEM32(w + 0x18)) {
+        if (MEM32(w) == GUI_BARREL_VT && barrel_items(w)) return w;
+        if (depth < 12) { uint32_t r = harvest_barrel(MEM32(w + 0x1C), depth + 1, budget); if (r) return r; }
+    }
+    return 0;
+}
+/* Seed harvest of mission n on the retail Campaign Mission Picker: select item n, then Enter (0 = not yet). */
+static int harvest_picker(uint32_t object)
+{
+    uint32_t begin = MEM32(object + 4), end = MEM32(object + 8), barrel = 0;
+    if (end < begin || end - begin > 1024) return 0;
+    for (uint32_t e = begin; e < end && !barrel; e += 4) {
+        int budget = 2000;
+        barrel = valid_widget(MEM32(e)) ? harvest_barrel(MEM32(MEM32(e) + 0x38), 0, &budget) : 0;
+    }
+    if (!barrel) return 0;
+    uint32_t n = barrel_items(barrel), want = (uint32_t)g_harvest.mission;
+    if (want >= n) {
+        fprintf(stderr, "[SEED-HARVEST] no mission %u: the campaign picker has %u\n", want, n); fflush(stderr);
+        g_auto.state = AUTO_OFF;
+        harvest_next_list(0);
+        return 1;
+    }
+    uint32_t item = MEM32(barrel + 0xAC) + want * 0x1C, value = MEM32(item + 0xC);
+    if (!g_harvest.name[0]) {
+        uint32_t p = MEM32(item), pe = MEM32(item + 4); size_t k = 0;
+        if (valid_widget(p) && pe >= p && pe - p <= 512)
+            for (; p + 2 <= pe && k + 1 < sizeof g_harvest.name; p += 2) { uint16_t c = MEM16(p); if (!c) break; g_harvest.name[k++] = c < 128 ? (char)c : '?'; }
+        g_harvest.name[k] = 0;
+        fprintf(stderr, "[SEED-HARVEST] mission %u of %u: '%s' (value %u)\n", want, n, g_harvest.name, value); fflush(stderr);
+    }
+    if (MEM32(barrel + 0x154) != want) { barrel_pick(barrel, value, 1); return 0; }
+    return 1;
+}
+
+#define PAUSE_VT        0x004827B0u
+#define QUIT_CONFIRM_VT 0x0048BFE8u   /* pause -> Quit (p_quit.ggf) */
+#define LOBBY_QUIT_VT   0x0048C938u   /* Briefing Room -> Esc (Multi_quit_RR_host.ggf): leave the lobby? */
+#define RESULTS_VT      0x00482638u   /* end-of-match results, also after pause -> Quit */
+/* Focus `w` on `menu` and press select, as a mouse click does (any item kind). */
+static void harvest_click(uint32_t menu, uint32_t w)
+{
+    FullRegs f; full_save(&f);
+    edi = menu; esi = w; ebx = 0;
+    PUSH32(esp, 0x001CAEA0u); RECOMP_ABI_CALL(0x001CAD40u, sub_001CAD40);
+    full_restore(&f);
+    pc_input_menu_click();
+}
+/* The confirm box's items with an action, in tree order (Yes and No; which is which is found by trying). */
+static int harvest_items(uint32_t w, int depth, uint32_t *out, int n, int cap, int *budget)
+{
+    for (; valid_widget(w) && --*budget > 0; w = MEM32(w + 0x18)) {
+        if (MEM32(w + 0x70) && MEM32(w + 0x48) != 5 && n < cap) out[n++] = w;
+        if (depth < 8) n = harvest_items(MEM32(w + 0x1C), depth + 1, out, n, cap, budget);
+    }
+    return n;
+}
+static void harvest_rearm(const char *where)
+{
+    InterlockedExchange(&g_harvest.home, 0);
+    g_harvest.chain = 0;   /* back on the front end */
+    g_auto.state = AUTO_RUN; g_auto.object = 0; g_auto.acted = 0; g_auto.tries = 0; g_auto.ng_phase = 0; g_auto.ng_wait = 0;
+    g_auto.since = GetTickCount();
+    if (g_harvest.mission >= 0) fprintf(stderr, "[SEED-HARVEST] next: mission %d (from %s)\n", g_harvest.mission, where);
+    else fprintf(stderr, "[SEED-HARVEST] next: map %d (from %s)\n", g_harvest.map, where);
+    fflush(stderr);
+}
+/* Seed harvest, every menu frame: note the level's first match frame; while leaving a level, one step at a time (1 = done
+ * here). */
+static int harvest_frame(uint32_t object, uint32_t vtable)
+{
+    if (!g_harvest.on) return 0;
+    const DWORD now = GetTickCount();
+    if (!g_harvest.home) {
+        if (vtable == INGAME_VT && !g_harvest.level_at) InterlockedExchange(&g_harvest.level_at, (LONG)(now | 1u));
+        return 0;
+    }
+    if (!g_harvest.cfg_again && g_harvest.mission < 0) {   /* the bot rows again, before the next New Game binds them */
+        g_harvest.cfg_again = 1;
+        if (g_auto.red >= 0 || g_auto.blue >= 0 || g_auto.skill >= 0) ma2_bots_test_config(g_auto.red, g_auto.blue, g_harvest.ffa, g_auto.skill > 4 ? 4 : g_auto.skill);
+    }
+    if (vtable != HUB_MENU_VT) g_harvest.hub_at = 0;
+    const uint32_t form = valid_widget(object) ? ready_form(object) : 0;
+    const int next_map = g_harvest.mission < 0;
+    switch (vtable) {
+    case NEWGAME_VT: case MULTI_MENU_VT:
+        if (next_map && form) { harvest_rearm(vtable == NEWGAME_VT ? "New Game" : "Multiplayer"); return 0; }
+        break;
+    case MISSION_PICKER_VT:
+        if (!next_map && form) { harvest_rearm("the mission picker"); return 0; }
+        break;
+    case HUB_MENU_VT:   /* the game may go on to the picker by itself: a moment on the hub first */
+        if (!form) return 1;
+        if (!g_harvest.hub_at) g_harvest.hub_at = now;
+        if (now - g_harvest.hub_at >= 1200u) harvest_rearm("the hub");
+        return 1;
+    }
+    /* The quick way out, from the HUD frame with the world running, writing what the game's own paths write
+     * (wiki t49 level-result-0x10c-values): in the campaign the quit result (4) with transition 3 (CampaignMgr_ApplyTransition:
+     * the next entry, as after a finished mission), so no menus and no picker; otherwise, or at the campaign's last entry, the pause
+     * menu's Quit (4, and +0x118 = 1 for the front end). The menu walk below takes over whatever screen comes next. */
+    if (vtable == INGAME_VT && g_harvest.hop >= 0 && !g_harvest.hopped && !pc_display_cinematic_active()) {
+        const uint32_t d = MEM32(VA_LEVEL_DESC), cm = MEM32(0x00524A68u);   /* LevelDesc, CampaignMgr */
+        if (d && !MEM32(d + 0x10C)) {
+            g_harvest.hopped = 1; g_harvest.hop_at = now;
+            uint32_t n = 0, cur = 0; int win = 0;
+            if (!next_map && g_harvest.hop > 0 && cm && MEM32(cm + 0x10) == 2u && MEM32(cm + 8) > MEM32(cm + 4)) {
+                n = (MEM32(cm + 8) - MEM32(cm + 4)) / 0x3Cu; cur = MEM32(cm + 0x14);   /* entries of 0x3C bytes; +0x14 current */
+                /* never into the campaign's last entry (it ends on the front end), and at most hop_k levels in a row */
+                win = n <= 256u && cur + 2u < n && g_harvest.chain < g_harvest.hop_k;
+            }
+            if (win) {
+                MEM32(d + 0x10C) = 4; MEM32(d + 0x118) = 3;   /* result 4 ends the level at once (a win, 2, plays ~12 s on); transition 3 = next entry */
+                InterlockedExchange(&g_harvest.home, 2);   /* the next level load goes on from here, as after a cinema */
+                fprintf(stderr, "[SEED-HARVEST] leaving: on to campaign entry %u of %u\n", cur + 1u, n);
+            } else {
+                MEM32(d + 0x10C) = 4; MEM32(d + 0x118) = 1;
+                fprintf(stderr, "[SEED-HARVEST] leaving: quit to the front end (%d level(s) in a row)\n", g_harvest.chain);
+            }
+            fflush(stderr);
+            g_harvest.press_at = now;
+            return 1;
+        }
+    }
+    if (vtable == INGAME_VT && g_harvest.hopped && now - g_harvest.hop_at < 5000u) return 1;   /* the level ends ~0.5 s later */
+    if (!form && vtable != INGAME_VT) return 1;
+    if (g_harvest.press_at && now - g_harvest.press_at < 1200u) return 1;
+    g_harvest.press_at = now;
+    switch (vtable) {
+    case INGAME_VT: post_key(VK_ESCAPE); fprintf(stderr, "[SEED-HARVEST] leaving: Esc\n"); break;
+    case PAUSE_VT: {
+        uint32_t w = ma2_gui_find(form, 600);   /* Quit to Main Hub (offline; text 0xE) */
+        if (valid_widget(w) && MEM32(w + 0x48) != 5) { harvest_click(object, w); fprintf(stderr, "[SEED-HARVEST] leaving: pause > Quit to Main Hub\n"); }
+        else { post_key(VK_ESCAPE); fprintf(stderr, "[SEED-HARVEST] leaving: the pause menu has no Quit item: Esc\n"); }
+        break;
+    }
+    case QUIT_CONFIRM_VT:     /* Yes: each item in turn until the box goes (a wrong one puts the pause menu back) */
+    case LOBBY_QUIT_VT: {     /* after a match that ended by itself: Esc in the Briefing Room asks this; Esc here only put the
+                               * Briefing Room back, ~80 times, until the title heap ran out (soak-124 soak-td) */
+        static int attempt;
+        int budget = 400; uint32_t items[8];
+        int n = harvest_items(MEM32(form + 0x38), 0, items, 0, 8, &budget);
+        if (n) {
+            int pick = attempt++ % n;
+            if (attempt % 4 != 0) for (int i = 0; i < n; i++) if (MEM32(items[i] + 0x70) == 1u) pick = i;   /* Yes is action 1 (No is 10); now and then another */
+            uint32_t w = items[pick];
+            harvest_click(object, w);
+            fprintf(stderr, "[SEED-HARVEST] leaving: confirm item %d of %d (action %u, text %X)\n", (attempt - 1) % n + 1, n, MEM32(w + 0x70), MEM32(w + 0xE8));
+        } else post_key(VK_RETURN);
+        break;
+    }
+    case RESULTS_VT: case HUB_START_VT: post_key(VK_RETURN); fprintf(stderr, "[SEED-HARVEST] leaving: menu %08X: Enter\n", vtable); break;
+    default: post_key(VK_ESCAPE); fprintf(stderr, "[SEED-HARVEST] leaving: menu %08X: Esc\n", vtable); break;
+    }
+    fflush(stderr);
+    return 1;
+}
+
 /* One step per menu frame while a Test launch is being walked in. */
 static void auto_frame(uint32_t object, uint32_t vtable)
 {
+    if (harvest_frame(object, vtable)) return;
     if (g_auto.state == AUTO_OFF) return;
     if (vtable == INGAME_VT) {
+        if (g_harvest.on) {
+            if (g_harvest.mission >= 0) fprintf(stderr, "[SEED-HARVEST] in the mission %d '%s' (%u ms after the last step)\n", g_harvest.mission, g_harvest.name, GetTickCount() - g_auto.since);
+            else fprintf(stderr, "[SEED-HARVEST] in the match on map %d '%s' (%u ms after the last step)\n", g_harvest.map, g_harvest.name, GetTickCount() - g_auto.since);
+            fflush(stderr);
+            static int watching;
+            if (!watching) { HANDLE t = CreateThread(NULL, 0, harvest_watch, NULL, 0, NULL); if (t) { CloseHandle(t); watching = 1; } }
+            g_auto.state = AUTO_OFF;
+            ma2_bots_test_release(0);
+            return;
+        }
         auto_log("in the %s (%u ms after the last step)", g_scn[g_focus]->type ? "mission" : "match", GetTickCount() - g_auto.since);
         g_auto.state = AUTO_OFF;
         ma2_bots_test_release(0);
@@ -1913,7 +2382,7 @@ static void auto_frame(uint32_t object, uint32_t vtable)
         if (stall < 0) { const char *v = getenv("RECOMP_SCENARIO_AUTOSTART_STALL"); stall = v ? (long)strtoul(v, NULL, 16) : 0; }
         if (stall && (uint32_t)stall == vtable) return;
     }
-    const int mp = g_scn[g_focus]->type == 0;
+    const int mp = g_harvest.on ? g_harvest.mission < 0 : g_scn[g_focus]->type == 0;
     switch (vtable) {
     case HUB_START_VT:
         if (!may_press(object, AUTO_RETRY_MS)) return;
@@ -1943,6 +2412,12 @@ static void auto_frame(uint32_t object, uint32_t vtable)
         return;
     case MISSION_PICKER_VT:
         /* ma2_scn_menu_frame below selects the Test file first */
+        if (g_harvest.on && !mp) {
+            if (g_auto.frames < 10 || !harvest_picker(object) || g_auto.state == AUTO_OFF || !may_press(object, AUTO_RETRY_MS)) return;
+            post_key(VK_RETURN); pressed(object, "mission picker: Enter");
+            g_auto.state = AUTO_WAIT_MATCH;
+            return;
+        }
         if (mp || g_auto.frames < 10 || (uint32_t)g_focus_mission >= (uint32_t)g_nmission || !may_press(object, AUTO_RETRY_MS)) return;
         if (g_auto.browse) { auto_log("browse: stopped at Custom Scenarios"); g_auto.state = AUTO_OFF; return; }
         post_key(VK_RETURN); pressed(object, "mission picker: Enter");
@@ -1964,9 +2439,6 @@ static void auto_frame(uint32_t object, uint32_t vtable)
  *     Main Hub, mission complete/failed) closes the game the way Exit Game does (WM_CLOSE). After
  *     pause -> Quit the results screen is confirmed for the player: they already chose to leave.
  * The window's close button exits as always. Without the flag nothing here runs. */
-#define PAUSE_VT        0x004827B0u
-#define QUIT_CONFIRM_VT 0x0048BFE8u   /* pause -> Quit (p_quit.ggf) */
-#define RESULTS_VT      0x00482638u   /* end-of-match results, also after pause -> Quit */
 #define CREDITS_VT      0x0048BD88u
 int pc_display_movie_active(void);   /* platform/pc_frontend.c */
 void pc_input_movie_skip(void);
@@ -1981,7 +2453,7 @@ static DWORD WINAPI quick_movies(LPVOID unused)
 {
     (void)unused;
     int was = 0; DWORD since = 0, pressed = 0;
-    while (!g_quick_in_game && !g_intro_done) {
+    while (g_harvest.on || (!g_quick_in_game && !g_intro_done)) {
         int on = pc_display_movie_active();
         if (on) {
             if (!was) { logf_("quick test: movie skipped"); since = GetTickCount(); }
@@ -2056,6 +2528,7 @@ static void quick_level_loaded(int scenario)
 
 static void quick_level_unloaded(void)
 {
+    if (g_harvest.on) return;
     if (!g_quick || !InterlockedExchange(&g_quick_level_scn, 0)) return;
     if (g_quick_level_frames) { InterlockedExchange(&g_quick_bare_unloads, 0); InterlockedExchange(&g_quick_in_game, 1); return; }
     LONG n = InterlockedIncrement(&g_quick_bare_unloads);
@@ -2075,7 +2548,7 @@ static void quick_frame(uint32_t object, uint32_t vtable)
     static uint32_t last_vt, seen, unknown;
     static int quit_chosen, closing, presses;
     static DWORD seen_at, pressed_at;
-    if (!g_quick || closing) return;
+    if (!g_quick || closing || g_harvest.on) return;
     uint32_t prev = last_vt; last_vt = vtable;
     if (vtable == INGAME_VT) {
         if (!g_quick_in_game) logf_("quick test: in the match/mission");
@@ -2944,8 +3417,8 @@ static void editor_back_live(DWORD code)
     if (code != 0) {
         wchar_t note[200];
         if (on == LIVE_EDITOR || !testing)
-            swprintf(note, 200, L"The editor closed unexpectedly (code 0x%08lX).\nIt offers your last autosave next time you open it.", code);
-        else swprintf(note, 200, L"The Scenario Editor closed unexpectedly (code 0x%08lX). This test goes on; leaving it returns to the menus.", code);
+            swprintf(note, 200, ma2_text(MA2_T_ED_CRASHED_AUTOSAVE), code);
+        else swprintf(note, 200, ma2_text(MA2_T_ED_CRASHED_TEST), code);
         editor_note(note);
     }
     g_editor_from_hub = 0;
@@ -2954,7 +3427,7 @@ static void editor_back_live(DWORD code)
 static void editor_start(uint32_t object)
 {
     wchar_t exe[MAX_PATH];
-    if (!editor_exe(exe, MAX_PATH)) { editor_note(L"The Scenario Editor is not installed next to the game."); return; }
+    if (!editor_exe(exe, MAX_PATH)) { editor_note(ma2_text(MA2_T_ED_NOT_INSTALLED)); return; }
     const Scn *s = object ? picker_scenario(object) : NULL;   /* 0: from the hub, the editor's start page */
     wchar_t tmp[MAX_PATH];
     if (!GetTempPathW(MAX_PATH, tmp)) tmp[0] = 0;
@@ -2981,7 +3454,7 @@ static void editor_start(uint32_t object)
     wchar_t *slash = wcsrchr(dir, L'\\'); if (slash) *slash = 0;
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
         logf_("editor: could not start %ls (error %lu)", exe, GetLastError());
-        editor_note(L"The Scenario Editor could not be started.");
+        editor_note(ma2_text(MA2_T_ED_NOT_STARTED));
         live_close();
         return;
     }
@@ -2990,7 +3463,7 @@ static void editor_start(uint32_t object)
     g_editor_hid_game = 0;
     if (!game_hidden()) AllowSetForegroundWindow(pi.dwProcessId);
     if (!g_live) ma2_scn_audio_mute_process(1);   /* live: the sound goes with the window (live_thread) */
-    else editor_note_for(L"Opening the Scenario Editor...", 4000u);
+    else editor_note_for(ma2_text(MA2_T_ED_OPENING), 4000u);
     { static char shown[4 * MAX_PATH * 2]; fprintf(stderr, "[SCN] editor pid %lu: %s\n", pi.dwProcessId, xbox_log_pathw(cmd, shown, sizeof shown)); fflush(stderr); }
     logf_("editor: started pid %lu on %ls", pi.dwProcessId, s ? s->file : L"(start page)");
 }
@@ -2998,6 +3471,7 @@ static void editor_start(uint32_t object)
 /* Start this game again on `file` (the editor's Test, or a changed scenario: --browse) and end
  * this copy: a scenario the game has loaded cannot be swapped in place. */
 void ma2_single_instance_release(void);   /* main.c */
+int ma2_log_flush(unsigned long max_ms);   /* pc_log_async.c (in main.c) */
 static void restart_game(const wchar_t *file, int browse)
 {
     wchar_t self[MAX_PATH], dir[MAX_PATH];
@@ -3013,7 +3487,7 @@ static void restart_game(const wchar_t *file, int browse)
     ma2_single_instance_release();
     if (!CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
         logf_("editor: could not restart the game (error %lu)", GetLastError());
-        editor_note(L"Restart the game to load your changes.");
+        editor_note(ma2_text(MA2_T_ED_RESTART));
         return;
     }
     AllowSetForegroundWindow(pi.dwProcessId);
@@ -3022,6 +3496,7 @@ static void restart_game(const wchar_t *file, int browse)
     logf_("editor: restarting the game (%ls)", browse ? L"Custom Scenarios" : L"play");
     /* nothing of a custom session is written on the way out (the profile is the player's own) */
     ma2_pc_sticky_keys(0); /* W-02: TerminateProcess runs no restore path */
+    ma2_log_flush(2000);   /* 1.2.4: nor the log thread's exit write */
     TerminateProcess(GetCurrentProcess(), 0);
 }
 
@@ -3067,7 +3542,7 @@ static void editor_back(void)
     }
     if (code != 0 && code != 2) {
         wchar_t note[200];
-        swprintf(note, 200, L"The editor closed unexpectedly (code 0x%08lX).\nIt offers your last autosave next time you open it.", code);
+        swprintf(note, 200, ma2_text(MA2_T_ED_CRASHED_AUTOSAVE), code);
         editor_note(note);
     }
     if (code == 2 && play[0]) { restart_game(play, 0); return; }
@@ -3115,16 +3590,16 @@ static int editor_frame(uint32_t object, uint32_t vtable)
     }
     if (g_empty_prompt && vtable == HUB_MENU_VT) {   /* Custom Scenarios with no missions (ma2_scn_custom_enter) */
         g_empty_prompt = 0;
-        if (!ma2_scn_editor_available()) editor_note(L"No custom missions yet, and the Scenario Editor is not installed next to the game.");
+        if (!ma2_scn_editor_available()) editor_note(ma2_text(MA2_T_SCN_NO_EDITOR_NONE));
         else if (!g_empty_dialog) {
-            g_empty_dialog = ma2_gui_dialog(ma2_pc_wide(L"CUSTOM SCENARIOS"),
-                ma2_pc_wide(L"No custom missions yet. Open the Scenario Editor to make one?"));
+            g_empty_dialog = ma2_gui_dialog(ma2_pc_wide(ma2_text(MA2_T_SCN_EMPTY_TITLE)),
+                ma2_pc_wide(ma2_text(MA2_T_SCN_EMPTY_QUESTION)));
             /* ma2_gui_dialog labels its confirm button (action 0x466) "Exit game" for the exit prompt;
              * this dialog is the newest on the modal stack (pc_gui_bridge.c dialog_form(0)) */
             uint32_t begin = MEM32(0x5240D0u), end = MEM32(0x5240D4u);
             uint32_t form = end > begin && end - begin <= 4096 ? MEM32(MEM32(end - 4) + 4) : 0;
             uint32_t button = form ? ma2_gui_find(form, 0x466) : 0;
-            if (button) ma2_gui_text(button, ma2_pc_wide(L"Open editor"));
+            if (button) ma2_gui_text(button, ma2_pc_wide(ma2_text(MA2_T_SCN_OPEN_EDITOR)));
         }
     }
     if (g_empty_dialog) {   /* 1 or 3 = confirmed, as the exit dialog (pc_native_settings.cpp) */
@@ -3207,9 +3682,8 @@ void ma2_scn_hub_action(uint32_t action)
 static const wchar_t *ui_text(uint32_t id)
 {
     switch (id - SCN_UI_BASE) {
-    case 0: return L"Custom Scenarios";
-    case 1: return g_nmission ? L"Play missions made with the MechAssault 2 Scenario Editor."
-                              : L"No custom missions yet. Make one with the MechAssault 2 Scenario Editor.";
+    case 0: return ma2_text(MA2_T_SCN_TITLE);
+    case 1: return ma2_text(g_nmission ? MA2_T_SCN_DESC : MA2_T_SCN_DESC_NONE);
     default: return NULL;
     }
 }
@@ -3490,13 +3964,13 @@ static void end_frame(void)
     if (g_end.state == END_HELD) {
         const int won = g_end.held == 2;
         const wchar_t *own = won ? g_end.scn->win_text : g_end.scn->lose_text;
-        const wchar_t *line = own[0] ? own : won ? L"All objectives complete." :
-                              g_end.death ? L"Your 'Mech was destroyed." : L"The mission was lost.";
+        const wchar_t *line = own[0] ? own : won ? ma2_text(MA2_T_SCN_WON) :
+                              g_end.death ? ma2_text(MA2_T_SCN_DESTROYED) : ma2_text(MA2_T_SCN_LOST);
         MEM32(VA_PAUSE_REQ) = 1;
-        g_end.dialog = ma2_gui_dialog(ma2_pc_wide(won ? L"MISSION COMPLETE" : L"MISSION FAILED"), ma2_pc_wide(line));
+        g_end.dialog = ma2_gui_dialog(ma2_pc_wide(ma2_text(won ? MA2_T_SCN_COMPLETE : MA2_T_SCN_FAILED)), ma2_pc_wide(line));
         uint32_t form = end_modal_form();
-        ma2_gui_text(ma2_gui_find(form, 0x466), ma2_pc_wide(won ? L"Continue" : L"Retry"));
-        ma2_gui_text(ma2_gui_find(form, 0x465), ma2_pc_wide(won ? L"Replay" : L"Quit"));   /* the Esc button */
+        ma2_gui_text(ma2_gui_find(form, 0x466), ma2_pc_wide(ma2_text(won ? MA2_T_SCN_CONTINUE : MA2_T_SCN_RETRY)));
+        ma2_gui_text(ma2_gui_find(form, 0x465), ma2_pc_wide(ma2_text(won ? MA2_T_SCN_REPLAY : MA2_T_SCN_QUIT)));   /* the Esc button */
         g_end.shown_at = GetTickCount();
         g_end.state = END_SHOWN;
         logf_("result screen: %s shown (dialog %08X, form %08X)", won ? "MISSION COMPLETE" : "MISSION FAILED", g_end.dialog, form);

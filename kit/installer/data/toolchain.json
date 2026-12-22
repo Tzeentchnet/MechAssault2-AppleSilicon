@@ -1,0 +1,97 @@
+{
+ "_about": "The C++ toolchain the installer uses under Wine/Proton (Linux), where Microsoft's C++ Build Tools do not install. toolchain_fetch.py downloads each part from where it is published and checks the archive's SHA-256 before anything is taken out of it. A part whose sha256 is null would never be downloaded; all four are pinned (official GitHub release assets, hashed 2026-11-24). MA2_TOOLCHAIN_SOURCE (a folder holding the same archives, or the parts already laid out) is used instead of the internet when set.",
+ "llvm": {
+  "version": "18.1.8",
+  "licence": "Apache-2.0 WITH LLVM-exception",
+  "archive": "clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz",
+  "urls": [
+   "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
+  ],
+  "sha256": "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8",
+  "bytes": 981666720,
+  "root": "clang+llvm-18.1.8-x86_64-pc-windows-msvc",
+  "take": [
+   "bin/clang-cl.exe",
+   "bin/clang.exe",
+   "bin/lld-link.exe",
+   "bin/llvm-rc.exe",
+   "bin/llvm-mt.exe",
+   "bin/llvm-lib.exe",
+   "lib/clang/18/include/",
+   "LICENSE.TXT"
+  ],
+  "dest": "llvm"
+ },
+ "cmake": {
+  "version": "3.31.6",
+  "licence": "BSD-3-Clause",
+  "archive": "cmake-3.31.6-windows-x86_64.zip",
+  "urls": [
+   "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip"
+  ],
+  "sha256": "d163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836",
+  "bytes": 46473549,
+  "root": "cmake-3.31.6-windows-x86_64",
+  "take": [
+   "bin/cmake.exe",
+   "share/"
+  ],
+  "dest": "cmake"
+ },
+ "ninja": {
+  "version": "1.12.1",
+  "licence": "Apache-2.0",
+  "archive": "ninja-win.zip",
+  "urls": [
+   "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip"
+  ],
+  "sha256": "f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a",
+  "bytes": 275425,
+  "root": "",
+  "take": [
+   "ninja.exe"
+  ],
+  "loose": {
+   "ninja.exe": "68865c3276d449d746cea5065fdec2baf755d7813e161ab04205b0907b2629b8"
+  },
+  "_loose_about": "loose: the SHA-256 of each file the part takes, as it is inside the pinned archive (hashed 2026-11-30 from the archive above, whose SHA-256 matched). A player who puts ninja.exe itself in the Toolchain folder (or Downloads) gets it used when it matches (MA2-7JSHIA).",
+  "dest": "ninja"
+ },
+ "xwin": {
+  "_about": "xwin downloads the Microsoft C runtime and Windows SDK from Microsoft's own Visual Studio package feed (each package checked against the SHA-256 in Microsoft's manifest) and lays them out for clang. It runs only after the player accepted Microsoft's licence terms. splat --disable-symlinks: no case-variant symlinks (Windows and Wine look names up without case).",
+  "version": "0.10.0",
+  "licence": "MIT OR Apache-2.0",
+  "archive": "xwin-0.10.0-x86_64-pc-windows-msvc.tar.gz",
+  "urls": [
+   "https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-pc-windows-msvc.tar.gz"
+  ],
+  "sha256": "96e83665ef5c1406aabd0be603a8d08e67e604f36fda630b6807ee948a614e26",
+  "bytes": 3074443,
+  "root": "xwin-0.10.0-x86_64-pc-windows-msvc",
+  "take": [
+   "xwin.exe"
+  ],
+  "loose": {
+   "xwin.exe": "1e611e167e4cd79478c523229e49f97dbeb0f5f9e2ae373cc360c5075a48690a"
+  },
+  "dest": "xwin-tool",
+  "args": [
+   "--accept-license",
+   "--arch",
+   "x86_64",
+   "--manifest-version",
+   "17",
+   "--sdk-version",
+   "10.0.26100",
+   "splat",
+   "--disable-symlinks"
+  ],
+  "licence_url": "https://go.microsoft.com/fwlink/?LinkId=2086102",
+  "splat_bytes": 649077952,
+  "splat_files": 5614,
+  "_splat_about": "splat_bytes: the CRT and Windows SDK that xwin lays out (x86_64, SDK 10.0.26100, manifest 17, release libraries, --disable-symlinks), measured 2026-11-24: 5,614 files, 649,077,952 bytes. toolchain_fetch.download_bytes() adds it to the four pinned archives' bytes for the size the player is told."
+ },
+ "d3dcompiler": {
+  "_about": "Owner decision 11-24: NO Microsoft DLL in the kit, ever. Under Wine/Proton the installer probes the prefix's own d3dcompiler on the game's base shaders (wine_host.probe_d3dcompiler; no version threshold, only GE-Proton 11 is confirmed). It compiles them: nothing is needed. It does not: the player is asked to put d3dcompiler_47.dll in the game folder, which is checked afterwards (install.py wine_d3dcompiler). Never anything on Windows."
+ }
+}

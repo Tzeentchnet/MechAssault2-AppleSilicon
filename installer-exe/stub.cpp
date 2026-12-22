@@ -1,10 +1,10 @@
-// MechAssault 2 Recomp Installer: the single-file installer's native shell.
+// MechAssault 2 Expanded Installer: the single-file installer's native shell.
 //
 // The kit (a Python runtime, the xboxrecomp toolkit, the PC release source and patch set, assets,
 // the Enhancer scripts and the installer itself) is appended to this exe by pack_installer.py:
 //
 //   [stub exe][payload: "MA2KIT01", u32 count, count x {u16 len, path utf-8, u64 size, u64 packed,
-//    u8 method (0 stored, 1 LZMS)}, data...][trailer: u64 offset, u64 size, char id[16], "MA2KEND1"]
+//    u8 method (0 stored, 1 LZMS, 2 LZMA)}, data...][trailer: u64 offset, u64 size, char id[16], "MA2KEND1"]
 //
 // Run without arguments it unpacks the kit to %TEMP%\MA2RecompInstaller-<id> (a small themed splash with
 // progress; a stock TaskDialog if the splash can't be created),
@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <share.h>
 #include <cmath>
+#include "lzma_dec.h"        // method 2 (LZMA): unpacks without the Compression API (Wine/Proton have none)
 
 #pragma comment(lib, "cabinet.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -37,7 +38,7 @@
 
 namespace fs = std::filesystem;
 
-static const wchar_t *TITLE = L"MechAssault 2 Recomp Installer";
+static const wchar_t *TITLE = L"MechAssault 2 Expanded Installer";
 
 struct Trailer { uint64_t offset, size; char id[16]; char magic[8]; };
 
@@ -46,6 +47,13 @@ static std::wstring widen(const std::string &s) {
     std::wstring w(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
     return w;
+}
+
+static std::string utf8(const std::wstring &w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
 }
 
 static std::wstring self_path() {
@@ -80,11 +88,45 @@ static FILE *g_log = nullptr;
 static std::wstring g_profile;
 static std::wstring g_log_path;            // this run's stub log (the start-up report copies it)
 
+// 1.1.6: the profile folder (any case) becomes %USERPROFILE%, and the user, machine and domain names (whole words, 3 characters or
+// more, any case) become %USERNAME% / %COMPUTERNAME% / %USERDOMAIN%, as the installer's redact() does for everything else.
+static void replace_ci(std::wstring &text, const std::wstring &value, const wchar_t *repl, bool word) {
+    if (value.size() < (word ? 3u : 4u)) return;
+    std::wstring low = text, v = value;
+    for (auto &c : low) c = towlower(c);
+    for (auto &c : v) c = towlower(c);
+    std::wstring out; size_t from = 0;
+    for (size_t at; (at = low.find(v, from)) != std::wstring::npos;) {
+        bool edge = !word || ((at == 0 || !(iswalnum(low[at - 1]) || low[at - 1] == L'_' || low[at - 1] == L'%')) &&
+                              (at + v.size() >= low.size() || !(iswalnum(low[at + v.size()]) || low[at + v.size()] == L'_' || low[at + v.size()] == L'%')));
+        out.append(text, from, at - from);
+        if (edge) out += repl; else out.append(text, at, v.size());
+        from = at + v.size();
+    }
+    out.append(text, from, std::wstring::npos);
+    text.swap(out);
+}
+
+static std::wstring env_value(const wchar_t *name) {
+    wchar_t buf[512]; DWORD n = GetEnvironmentVariableW(name, buf, 512);
+    return (n && n < 512) ? std::wstring(buf, n) : std::wstring();
+}
+
+static void hide_private(std::wstring &text) {
+    replace_ci(text, g_profile, L"%USERPROFILE%", false);
+    static const wchar_t *names[] = {L"USERNAME", L"COMPUTERNAME", L"USERDOMAIN"};
+    static const wchar_t *repls[] = {L"%USERNAME%", L"%COMPUTERNAME%", L"%USERDOMAIN%"};
+    for (int i = 0; i < 3; i++) replace_ci(text, env_value(names[i]), repls[i], true);
+}
+
 static void slog(std::wstring line) {
     if (!g_log) return;
-    for (size_t at; !g_profile.empty() && (at = line.find(g_profile)) != std::wstring::npos;) line.replace(at, g_profile.size(), L"%USERPROFILE%");
+    hide_private(line);
     SYSTEMTIME st; GetLocalTime(&st);
-    fwprintf(g_log, L"%02d:%02d:%02d %ls\n", st.wHour, st.wMinute, st.wSecond, line.c_str()); fflush(g_log);
+    // 1.2.0: plain UTF-8 bytes, no byte-order mark (MA2-H3DVVH: a reader that kept the mark failed on a cp1252 console)
+    wchar_t stamp[16]; swprintf(stamp, 16, L"%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
+    std::string out = utf8(stamp + line + L"\r\n");                // CRLF, as the text mode wrote before
+    fwrite(out.data(), 1, out.size(), g_log); fflush(g_log);
 }
 
 static void open_stub_log() {
@@ -103,7 +145,7 @@ static void open_stub_log() {
     for (size_t i = 0; i + 9 < old.size(); i++) fs::remove(old[i], ec);
     SYSTEMTIME st; GetLocalTime(&st); wchar_t name[64];
     swprintf(name, 64, L"stub-%04d%02d%02d-%02d%02d%02d.log", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    g_log = _wfsopen((d / name).c_str(), L"a, ccs=UTF-8", _SH_DENYWR);
+    g_log = _wfsopen((d / name).c_str(), L"ab", _SH_DENYWR);       // bytes: UTF-8 written by slog, no byte-order mark
     if (g_log) g_log_path = (d / name).wstring();
 }
 
@@ -143,7 +185,7 @@ static std::wstring export_startup_logs(const std::wstring &why) {
         fs::path base = fs::path(std::wstring(buf.data(), n)) / L"MechAssault2";
         std::error_code ec; fs::create_directories(base / L"Diagnostics", ec);
         if (g_log) fflush(g_log);
-        std::wstring text = L"MechAssault 2 Recomp Installer: start-up report\nReason: " + why + L"\n\n--- installer start log ---\n";
+        std::wstring text = L"MechAssault 2 Expanded Installer: start-up report\nReason: " + why + L"\n\n--- installer start log ---\n";
         if (!g_log_path.empty()) text += read_tail_utf8(g_log_path, 64 * 1024);
         fs::path newest; fs::file_time_type best{};
         for (fs::directory_iterator it(base / L"Logs", ec), end; !ec && it != end; it.increment(ec)) {
@@ -154,7 +196,7 @@ static std::wstring export_startup_logs(const std::wstring &why) {
             }
         }
         if (!newest.empty()) text += L"\n--- " + newest.filename().wstring() + L" (end) ---\n" + read_tail_utf8(newest, 64 * 1024);
-        for (size_t at; !g_profile.empty() && (at = text.find(g_profile)) != std::wstring::npos;) text.replace(at, g_profile.size(), L"%USERPROFILE%");
+        hide_private(text);
         SYSTEMTIME st; GetLocalTime(&st); wchar_t name[64];
         swprintf(name, 64, L"MA2-startup-%04d%02d%02d-%02d%02d%02d.txt", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         fs::path out = base / L"Diagnostics" / name;
@@ -218,7 +260,26 @@ static bool read_trailer(const std::wstring &exe, Trailer &t) {
     return ok;
 }
 
-static void unpack(Unpack *u, Trailer t) {
+// Wine and Proton export wine_get_version from ntdll; Windows does not.
+static bool running_under_wine() {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version") != nullptr;
+}
+
+// A kit path must stay inside the unpack folder: relative, no drive or stream colon, no empty, '.' or '..' part.
+static bool kit_path_ok(const std::string &p) {
+    if (p.empty() || p.find(':') != std::string::npos || p.find('\0') != std::string::npos) return false;
+    for (size_t s = 0;;) {
+        size_t e = p.find_first_of("/\\", s);
+        std::string part = p.substr(s, e == std::string::npos ? std::string::npos : e - s);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (e == std::string::npos) return true;
+        s = e + 1;
+    }
+}
+static const uint64_t kMaxKitFile = 1ull << 30;   // the largest kit file is about 8 MB; a bigger size is a damaged index
+
+static void unpack_files(Unpack *u, Trailer t) {
     HANDLE f = CreateFileW(u->exe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     DECOMPRESSOR_HANDLE dec = nullptr;
     auto finish = [&](const wchar_t *err) {
@@ -228,11 +289,11 @@ static void unpack(Unpack *u, Trailer t) {
         u->finished = true;
     };
     if (f == INVALID_HANDLE_VALUE) return finish(L"Cannot read the installer file.");
-    if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dec)) return finish(L"Windows decompression is unavailable.");
     std::vector<uint8_t> payload_head(12);
     if (!read_at(f, t.offset, payload_head.data(), 12) || memcmp(payload_head.data(), "MA2KIT01", 8))
         return finish(L"The installer file is damaged (no kit). Download it again.");
     uint32_t count; memcpy(&count, payload_head.data() + 8, 4);
+    if (t.size < 12 || count > (t.size - 12) / 19) return finish(L"The installer file is damaged (index).");
     struct Entry { std::string path; uint64_t size, packed; uint8_t method; };
     std::vector<Entry> entries; entries.reserve(count);
     uint64_t pos = t.offset + 12, total = 0;
@@ -243,9 +304,24 @@ static void unpack(Unpack *u, Trailer t) {
         if (!read_at(f, pos + 2, e.path.data(), len) || !read_at(f, pos + 2 + len, &e.size, 8) ||
             !read_at(f, pos + 10 + len, &e.packed, 8) || !read_at(f, pos + 18 + len, &e.method, 1))
             return finish(L"The installer file is damaged (index).");
+        if (!kit_path_ok(e.path) || e.size > kMaxKitFile || (e.method == 0 && e.size != e.packed))
+            return finish(L"The installer file is damaged (index).");
         pos += 19 + len; total += e.size; entries.push_back(std::move(e));
     }
+    uint64_t end = t.offset + t.size, data_bytes = 0;   // every file's packed bytes lie inside the payload
+    for (auto &e : entries) {
+        if (pos > end || e.packed > end - pos - data_bytes) return finish(L"The installer file is damaged (index).");
+        data_bytes += e.packed;
+    }
     u->total = total ? total : 1;
+    // The Windows Compression API (LZMS, method 1) is opened only when the kit has an LZMS file. Wine and Proton do not
+    // implement it: calling it there aborts the process with no message, so under Wine an LZMS kit stops here, with a message.
+    if (std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return e.method == 1; })) {
+        if (running_under_wine())
+            return finish(L"This installer can't unpack itself under Wine or Proton (it needs a Windows feature Wine does not have). "
+                          L"To play on Linux or Steam Deck, add MechAssault 2 in RecompLauncher, or see the Linux section of the README.");
+        if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dec)) return finish(L"Windows decompression is unavailable.");
+    }
     std::vector<uint8_t> packed, data;
     for (auto &e : entries) {
         if (u->cancel) return finish(L"Cancelled.");
@@ -259,6 +335,13 @@ static void unpack(Unpack *u, Trailer t) {
             if (!Decompress(dec, packed.data(), (SIZE_T)e.packed, data.data(), (SIZE_T)e.size, &out) || out != e.size)
                 return finish(L"The installer file is damaged (a file did not unpack).");
             bytes = data.data();
+        } else if (e.method == 2) {                // LZMA (lzma_dec.h): the same result on Windows, Wine and Proton
+            data.resize((size_t)e.size);
+            if (!lzma_dec::lzma_decode(packed.data(), (size_t)e.packed, data.data(), (size_t)e.size))
+                return finish(L"The installer file is damaged (a file did not unpack).");
+            bytes = data.data();
+        } else if (e.method != 0) {
+            return finish(L"The installer file is damaged (unknown packing).");
         }
         fs::path target = fs::path(u->dest) / fs::path(widen(e.path));
         std::error_code ec; fs::create_directories(target.parent_path(), ec);
@@ -278,6 +361,15 @@ static void unpack(Unpack *u, Trailer t) {
     HANDLE m = CreateFileW((fs::path(u->dest) / L".unpacked").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (m != INVALID_HANDLE_VALUE) CloseHandle(m);
     finish(nullptr);
+}
+
+static void unpack(Unpack *u, Trailer t) {
+    try {
+        unpack_files(u, t);
+    } catch (...) {                                // a file too big for the memory left (std::bad_alloc): a message, not a silent exit
+        if (u->error.empty()) u->error = L"Not enough memory to unpack the installer. Close other programs and run it again.";
+        u->finished = true;
+    }
 }
 
 static HRESULT CALLBACK progress_cb(HWND hwnd, UINT msg, WPARAM, LPARAM, LONG_PTR ref) {
@@ -335,7 +427,7 @@ static void splash_draw(HWND h, Splash *s, HDC dc) {
         SelectObject(mem, f); SetTextColor(mem, c); RECT r2 = {x, y, W - S(90), y + S(40)}; DrawTextW(mem, str, -1, &r2, fmt | DT_NOPREFIX | DT_SINGLELINE);
     };
     text(s->kicker, K_AMBER, L"UNPACKING", S(24), S(18));
-    text(s->title, K_TEXT, L"MechAssault 2 Recomp Installer", S(24), S(34));
+    text(s->title, K_TEXT, L"MechAssault 2 Expanded Installer", S(24), S(34));
     wchar_t line[64]; swprintf(line, 64, L"Preparing... %d %%", pct);
     text(s->body, K_MUTED, line, S(24), S(72));
     // progress bar
@@ -543,14 +635,37 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         fwprintf(stderr, L"payload: ok, %llu bytes at %llu, id %.16hs\n", (unsigned long long)t.size, (unsigned long long)t.offset, t.id);
         return 0;
     }
+    if (argc == 3 && !wcscmp(argv[1], L"--unpack-to")) {     // tests: unpack the kit into an empty folder with no window, run nothing
+        Trailer t; Unpack u; u.exe = self_path(); u.dest = argv[2];
+        if (!read_trailer(u.exe, t)) { fwprintf(stderr, L"payload: not found\n"); return 1; }
+        std::error_code ec; fs::create_directories(u.dest, ec);
+        if (!fs::is_empty(u.dest, ec) || ec) { fwprintf(stderr, L"unpack: %s is not an empty folder\n", u.dest.c_str()); return 1; }
+        ULONGLONG t0 = GetTickCount64();
+        unpack(&u, t);
+        if (!u.error.empty()) { fwprintf(stderr, L"unpack: failed: %s (Win32 error %lu)\n", u.error.c_str(), u.code); return 1; }
+        fwprintf(stderr, L"unpack: ok, %llu bytes in %llu ms%s\n", (unsigned long long)u.done, (unsigned long long)(GetTickCount64() - t0),
+                 running_under_wine() ? L" (Wine)" : L"");
+        return 0;
+    }
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_PROGRESS_CLASS}; InitCommonControlsEx(&icc);
     open_stub_log();
-    slog(std::wstring(L"MechAssault 2 Recomp Installer starting (") + (console ? L"command line" : L"window") + L"), session " + session_id());
+    slog(std::wstring(L"MechAssault 2 Expanded Installer starting (") + (console ? L"command line" : L"window") + L"), session " + session_id());
 
     std::wstring caller_cwd(32768, L'\0');        // console runs keep the folder they were started in: relative paths mean what the user meant
     caller_cwd.resize(GetCurrentDirectoryW((DWORD)caller_cwd.size(), caller_cwd.data()));
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\MechAssault2RecompInstaller");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) { fail(L"The MechAssault 2 Recomp Installer is already running.", console); return 1; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // 1.1.7 self-update: an older installer downloaded and started this one and is closing now (MA2_HANDOFF_WAIT=1).
+        // Wait for it (at most 2 minutes) instead of saying "already running"; anything else is the 1.1.6 behaviour.
+        wchar_t w[4] = {};
+        DWORD r = WAIT_TIMEOUT;
+        if (single && GetEnvironmentVariableW(L"MA2_HANDOFF_WAIT", w, 4) == 1 && w[0] == L'1') {
+            slog(L"waiting for the installer that started this one to close");
+            r = WaitForSingleObject(single, 120000);
+        }
+        if (r != WAIT_OBJECT_0 && r != WAIT_ABANDONED) { fail(L"The MechAssault 2 Expanded Installer is already running.", console); return 1; }
+    }
+    SetEnvironmentVariableW(L"MA2_HANDOFF_WAIT", nullptr);
 
     Unpack u; u.exe = self_path();
     Trailer t;
@@ -563,6 +678,25 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return 1;
     }
     temp.resize(tn);
+    {   // 1.2.4: GetTempPathW names the TEMP folder even when it is gone. A deleted folder is made again; one on a drive that is not
+        // there any more (a RAM disk, a USB stick) is replaced by %LOCALAPPDATA%\Temp for this run and everything it starts (the
+        // compiler stops at its first file without a usable TMP). 1.2.3: "Cannot write to the temporary folder ... antivirus".
+        std::error_code ec; fs::create_directories(fs::path(temp), ec);
+        if (!fs::is_directory(fs::path(temp), ec)) {
+            std::vector<wchar_t> buf(32768);
+            DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf.data(), (DWORD)buf.size());
+            fs::path alt = n && n < buf.size() ? fs::path(std::wstring(buf.data(), n)) / L"Temp" : fs::path();
+            if (!alt.empty()) fs::create_directories(alt, ec);
+            if (alt.empty() || !fs::is_directory(alt, ec)) {
+                slog(L"no usable temporary folder: " + temp);
+                fail(L"Windows' temporary folder (" + temp + L") can't be used: it or its drive is gone. Check the TEMP setting, then try again.", console);
+                return 1;
+            }
+            slog(L"the temporary folder " + temp + L" can't be used (it or its drive is gone); using " + alt.wstring());
+            temp = alt.wstring() + L"\\";
+            SetEnvironmentVariableW(L"TEMP", alt.c_str()); SetEnvironmentVariableW(L"TMP", alt.c_str());
+        }
+    }
     u.dest = std::wstring(temp) + L"MA2RecompInstaller-" + widen(std::string(t.id, 16));
     {   // The mutex above proves no other installer is running, so unpacked kits of other versions (left by killed runs, several hundred MB each) are dead weight.
         std::error_code ec; const wchar_t *prefix = L"MA2RecompInstaller-";

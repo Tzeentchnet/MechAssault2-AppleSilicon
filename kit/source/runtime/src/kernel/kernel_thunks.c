@@ -70,7 +70,19 @@ static const char* xbox_log_level_str(int level)
 static size_t log_replace(wchar_t *s, size_t cap, size_t at, size_t old_len, const wchar_t *with)
 {
     size_t n = wcslen(s), w = wcslen(with);
-    if (n - old_len + w + 1 > cap) return 0;            /* no room: leave this occurrence */
+    if (n - old_len + w + 1 > cap) {
+        /* No room to grow (a full line, a short name): the name must still go. Drop the end of the line to make
+         * room; if the replacement itself does not fit, end the line with as much of it as fits. */
+        size_t over = n - old_len + w + 1 - cap, tail = n - at - old_len;
+        if (over > tail) {
+            size_t fit = cap - 1 - at;
+            memcpy(s + at, with, fit * sizeof(wchar_t));
+            s[at + fit] = 0;
+            return fit;
+        }
+        n -= over;
+        s[n] = 0;
+    }
     memmove(s + at + w, s + at + old_len, (n - at - old_len + 1) * sizeof(wchar_t));
     memcpy(s + at, with, w * sizeof(wchar_t));
     return w;

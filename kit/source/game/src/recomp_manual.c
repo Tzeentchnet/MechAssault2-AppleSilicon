@@ -22,12 +22,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <intrin.h>
 #include <xbox/xboxrecomp.h>
 #include "recomp/gen/recomp_bringup.h"
 #include "usb/usb_gamepad.h"
 #include "kernel/kernel.h"
 #include "pc_settings.h"
 #include "platform/pc_frontend.h"
+#include "platform/pc_switch.h"
 
 /* getenv() once per diagnostic switch: the hooks below run on every input read
  * and audio callback. The values never change after startup. */
@@ -284,6 +286,9 @@ void ma2_cpuid_pin_note(uint32_t site, uint32_t stale_edx)
  * Switch: [Display] FrameClockCarry=1 (default); RECOMP_MS_CARRY=0/1 overrides.
  * RECOMP_MS_CARRY_STATS=1 logs truncated vs carried ms against wall time. */
 static double g_ma2_ms_rem;
+extern void nv2a_pace_trace(char kind, double value, unsigned aux);
+extern void nv2a_pace_game_step(double elapsed_s);
+extern double nv2a_pace_display_elapsed(double real_s);
 static int ma2_ms_carry_enabled(void)
 {
     static int on = -1;
@@ -346,6 +351,7 @@ uint32_t ma2_ms_step_carry(uint32_t truncated)
         g_ma2_ms_rem = 0.0;
     }
     ma2_ms_stats(dt, truncated, carried);
+    nv2a_pace_trace('M', dt, ma2_ms_carry_enabled() ? carried : truncated);
     return ma2_ms_carry_enabled() ? carried : truncated;
 }
 
@@ -485,9 +491,40 @@ static void th2_hash(uint32_t frame)
             (unsigned long long)th2_calls[2], (unsigned long long)th2_calls[3],
             (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart);
 }
+/* Test only (RECOMP_TEST_FRAMECPU=<ms>, off by default): a game frame slower than <ms> logs its wall time and the
+ * game thread's own CPU time in it (QueryThreadCycleTime, TSC units), so a hitch reads as work (cpu ~ wall) or as
+ * the thread not running (blocked or pre-empted). */
+static void test_frame_cpu(void)
+{
+    static int ms = -1;
+    static LARGE_INTEGER f, prev_q;
+    static ULONG64 prev_c, prev_tsc;
+    static double tsc_per_ms;
+    LARGE_INTEGER q;
+    ULONG64 c, tsc;
+    if (ms < 0) { const char *e = getenv("RECOMP_TEST_FRAMECPU"); ms = e ? atoi(e) : 0; QueryPerformanceFrequency(&f); }
+    if (ms <= 0) return;
+    QueryPerformanceCounter(&q);
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    tsc = __rdtsc();
+    if (prev_q.QuadPart) {
+        double wall = (double)(q.QuadPart - prev_q.QuadPart) * 1000.0 / (double)f.QuadPart;
+        if (wall > 0.5) tsc_per_ms = tsc_per_ms ? tsc_per_ms * 0.99 + 0.01 * ((double)(tsc - prev_tsc) / wall) : (double)(tsc - prev_tsc) / wall;
+        if (wall > ms && tsc_per_ms > 0)
+            fprintf(stderr, "[TEST-FCPU] frame=%u wall=%.1fms cpu=%.1fms\n", GUEST32(0x004E2420u), wall,
+                    (double)(c - prev_c) / tsc_per_ms);
+    }
+    prev_q = q; prev_c = c; prev_tsc = tsc;
+}
 double ma2_frame_elapsed(int producer, double elapsed)
 {
+    nv2a_pace_trace('S', elapsed, ((unsigned)producer << 28) | (GUEST32(0x004E2420u) & 0x0FFFFFFFu));
     if (th2_mode < 0) th2_init();
+    if (producer == 0 && GetCurrentThreadId() == th2_tid) {
+        test_frame_cpu();
+        elapsed = nv2a_pace_display_elapsed(elapsed);   /* RECOMP_PRESENT_PACING=3/4; unchanged otherwise */
+        nv2a_pace_game_step(elapsed);                   /* [PACING] */
+    }
     if (!th2_mode) return elapsed;
     if (GetCurrentThreadId() != th2_tid) { th2_calls[3]++; return elapsed; }
     th2_calls[producer & 3]++;
@@ -625,6 +662,106 @@ void ma2_gpu_software_method(uint32_t value)
     sub_004152E0();
 }
 
+/* Bink memory kept out of the title heap ([Memory] BinkArena / RECOMP_BINK_ARENA, default 1; 0 = 1.2.3).
+ *
+ * Every Briefing Room build opens the 256x32 banner movie, and BinkOpen takes three blocks through
+ * MovieManager_BinkAllocCallback (000B0B80 -> Memory_AllocTracked 0001CD20), one of them 285,488 bytes,
+ * and gives them back through 000B0BA0 (Memory_Free) when the form closes. Those land in the title's
+ * own process heap. Between rounds the Briefing Room's small long-lived data scatters over the free
+ * space they leave, so after a few rounds no 285 KB gap is left and the heap reserves a new segment.
+ * The segment takes the hole the 2 MB movie stream buffer just left, the next stream buffer moves on,
+ * and the largest free range shrinks about 2 MB every 5 rounds until a stream buffer no longer fits
+ * (a permanent freeze after 80-100 rounds).
+ *
+ * On: those blocks come from the runtime heap instead, and a freed one is kept (up to 1 MB in all, least
+ * recently freed dropped first) and handed back for the next request of the same size, so the banner
+ * reuses the same memory every round and the title heap no longer sees it. A block is zeroed when
+ * handed out. A request the table cannot take falls back to the original callback, and a free of a
+ * block not in the table goes to the original. */
+#define BINK_ARENA_SLOTS 32
+#define BINK_ARENA_KEEP (1024u * 1024u)
+static struct { uint32_t va, size, busy, stamp; } g_bink_arena[BINK_ARENA_SLOTS];
+static volatile LONG g_bink_arena_lock;
+static uint32_t g_bink_arena_kept, g_bink_arena_clock;
+void sub_000B0B80(void);
+void sub_000B0BA0(void);
+static int ma2_bink_arena_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = xbox_HeapReclaimEnabled() && pc_switch("RECOMP_BINK_ARENA", "Memory", "BinkArena", 1);
+    return on;
+}
+static void bink_arena_enter(void) { while (InterlockedExchange(&g_bink_arena_lock, 1)) YieldProcessor(); }
+static void bink_arena_leave(void) { InterlockedExchange(&g_bink_arena_lock, 0); }
+/* Under the lock: the least recently freed kept block, taken out of the table (0 if none). */
+static uint32_t bink_arena_evict_locked(void)
+{
+    int oldest = -1;
+    for (int i = 0; i < BINK_ARENA_SLOTS; i++)
+        if (g_bink_arena[i].va && !g_bink_arena[i].busy &&
+            (oldest < 0 || g_bink_arena[i].stamp - g_bink_arena[oldest].stamp > 0x80000000u))
+            oldest = i;
+    if (oldest < 0) return 0;
+    uint32_t va = g_bink_arena[oldest].va;
+    g_bink_arena_kept -= g_bink_arena[oldest].size;
+    g_bink_arena[oldest].va = 0; g_bink_arena[oldest].size = 0;
+    return va;
+}
+static void ma2_bink_arena_alloc(void)          /* void *__stdcall (uint32_t size) */
+{
+    uint32_t size = GUEST32(g_esp + 4), va = 0, drop = 0, fresh = 0;
+    int slot = -1;
+    bink_arena_enter();
+    for (int i = 0; i < BINK_ARENA_SLOTS && !va; i++)
+        if (g_bink_arena[i].va && !g_bink_arena[i].busy && g_bink_arena[i].size == size) {
+            g_bink_arena[i].busy = 1; va = g_bink_arena[i].va; g_bink_arena_kept -= size;
+        }
+    bink_arena_leave();
+    if (!va && size && size < 0x01000000u)
+        fresh = xbox_HeapAlloc((size + 31u) & ~31u, 32);
+    if (fresh) {
+        bink_arena_enter();
+        for (int i = 0; i < BINK_ARENA_SLOTS && slot < 0; i++)
+            if (!g_bink_arena[i].va) slot = i;
+        if (slot < 0 && (drop = bink_arena_evict_locked()) != 0)
+            for (int i = 0; i < BINK_ARENA_SLOTS && slot < 0; i++)
+                if (!g_bink_arena[i].va) slot = i;
+        if (slot >= 0) {
+            g_bink_arena[slot].va = fresh; g_bink_arena[slot].size = size; g_bink_arena[slot].busy = 1;
+            va = fresh;
+        }
+        bink_arena_leave();
+        if (drop) xbox_HeapFree(drop);
+        if (!va) xbox_HeapFree(fresh);           /* every slot is in use: the original path */
+    }
+    if (!va) { sub_000B0B80(); return; }
+    memset((uint8_t *)(g_xbox_mem_offset + va), 0, size);
+    g_eax = va;
+    g_esp += 8;   /* ret 4 */
+}
+static void ma2_bink_arena_free(void)           /* void __stdcall (void *ptr) */
+{
+    uint32_t va = GUEST32(g_esp + 4), drop[BINK_ARENA_SLOTS];
+    int found = 0, ndrop = 0;
+    if (va) {
+        bink_arena_enter();
+        for (int i = 0; i < BINK_ARENA_SLOTS && !found; i++)
+            if (g_bink_arena[i].va == va && g_bink_arena[i].busy) {
+                found = 1; g_bink_arena[i].busy = 0; g_bink_arena[i].stamp = ++g_bink_arena_clock;
+                g_bink_arena_kept += g_bink_arena[i].size;
+            }
+        while (found && g_bink_arena_kept > BINK_ARENA_KEEP && ndrop < BINK_ARENA_SLOTS) {
+            uint32_t old = bink_arena_evict_locked();
+            if (!old) break;
+            drop[ndrop++] = old;
+        }
+        bink_arena_leave();
+    }
+    if (!found) { sub_000B0BA0(); return; }
+    for (int i = 0; i < ndrop; i++) xbox_HeapFree(drop[i]);
+    g_esp += 8;   /* ret 4 */
+}
+
 /* ── Manual function overrides ─────────────────────────────── */
 
 /*
@@ -682,6 +819,8 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     if(xbox_va==0x0014E259u)return ma2_scn_gamecond_execute;   /* MAActionGameCondition Execute */
     if(xbox_va==0x000C80DBu)return ma2_scn_player_update;      /* player entity update (death -> lose) */
     if(xbox_va==0x000D75C7u)return ma2_scn_corporeal_build;    /* MACorporeal slot-113 model build (resized water, cut walls) */
+    if((xbox_va==0x000B0B80u||xbox_va==0x000B0BA0u)&&ma2_bink_arena_on())   /* Bink alloc/free callbacks */
+        return xbox_va==0x000B0B80u?ma2_bink_arena_alloc:ma2_bink_arena_free;
     recomp_func_t recovered = recomp_lookup_bringup(xbox_va);
     if (recovered)
         return recovered;
@@ -1076,7 +1215,9 @@ static void ma2_aim_command_trace(uint32_t object, uint32_t history)
 
 void ma2_input_context(uint32_t controller)
 {
-    ma2_mouse_primary_context=controller && GUEST32(controller)==ma2_primary_input_slot;
+    {   extern int xbox_SplitP1Keyboard(void);   /* split screen: no mouse aim while player 1 is locked to a pad */
+        ma2_mouse_primary_context=controller && GUEST32(controller)==ma2_primary_input_slot && xbox_SplitP1Keyboard();
+    }
     if(ma2_diag(DIAG_BOT)&&controller){
         static DWORD last;DWORD now=GetTickCount();
         if(now-last>=1000){last=now;
@@ -1421,6 +1562,267 @@ int ma2_vtol_snap_keep(uint32_t body)
     return tx * tx + tz * tz >= gate;
 }
 
+/* DotCarry (RECOMP_DOT_CARRY, default on; 0 = up to 1.1.7): continuous damage as at 30 fps at any frame rate (BUG-001,
+ * ma2_dot_carry.h). The hit resolver sub_000DC60D calls these with its own _ftol(dt * dps) result; source = the damaging
+ * entity (edi), victim = the MACorporeal being hit ([ebp-4]). RECOMP_DOT_TRACE=1 logs every continuous hit ([DOT]). */
+#include "ma2_dot_carry.h"
+#define DOT_U32(a) (*(volatile uint32_t *)(g_xbox_mem_offset + (uint32_t)(a)))
+#define DOT_U8(a)  (*(volatile uint8_t *)(g_xbox_mem_offset + (uint32_t)(a)))
+#define DOT_F(a)   (*(volatile float *)(g_xbox_mem_offset + (uint32_t)(a)))
+#define DOT_D(a)   (*(volatile double *)(g_xbox_mem_offset + (uint32_t)(a)))
+static int dot_env(const char *name, int dflt)
+{
+    const char *e = getenv(name);
+    return e && *e ? *e != '0' : dflt;
+}
+static int32_t dot_apply(int32_t orig, uint32_t src, uint32_t victim, double dps, char path)
+{
+    static int on = -1, trace = -1;
+    static ma2_dot_slot tab[MA2_DOT_SLOTS];
+    if (on < 0) { on = dot_env("RECOMP_DOT_CARRY", 1); trace = dot_env("RECOMP_DOT_TRACE", 0); }
+    int32_t r = on ? ma2_dot_carry_step(tab, src, victim, DOT_D(0x4E2440), DOT_D(0x4E2428), dps, orig) : orig;
+    if (trace)
+        fprintf(stderr, "[DOT] t=%.4f dt=%.5f path=%c src=%08X victim=%08X dps=%.1f orig=%d dmg=%d carry=%d\n",
+                DOT_D(0x4E2440), DOT_D(0x4E2428), path, src, victim, dps, orig, r, on);
+    return r;
+}
+static int dot_addr_ok(uint32_t a) { return a >= 0x10000u && a < 0x3FFF000u; }
+/* paths A and B: dps = the float at src+off (MABuildingDestroyed +0x1B8, MACorporealDestroyed +0x1B0) */
+int32_t ma2_dot_rate(int32_t orig, uint32_t src, uint32_t victim, uint32_t off)
+{
+    if (!dot_addr_ok(src) || !dot_addr_ok(victim)) return orig;
+    return dot_apply(orig, src, victim, (double)DOT_F(src + off), off == 0x1B8u ? 'A' : 'B');
+}
+/* path C and the beam record: a beam MABarrel (class [0x4EAF08], BeamBarrel +0x7A bit 0) does BarrelDamage (+0x148) a
+ * second; anything else keeps the game's own value */
+int32_t ma2_dot_beam(int32_t orig, uint32_t src, uint32_t victim)
+{
+    if (!dot_addr_ok(src) || !dot_addr_ok(victim)) return orig;
+    if (DOT_U32(src + 0x28) != DOT_U32(0x4EAF08u) || !(DOT_U8(src + 0x7A) & 1)) return orig;
+    return dot_apply(orig, src, victim, (double)DOT_U32(src + 0x148), 'C');
+}
+
+/* RaySortGuard (RECOMP_RAY_SORT_GUARD, default on; 0 = up to 1.2.2): sub_0008E250, the nearest-first sort of a collision
+ * ray's colliders, never sorts a collider whose distance key is NaN (ma2_ray_sort_guard.h, crash report EWLMNY). Hooked
+ * at its entry: esi = ma2_ray_sort_guard(edi = first, esi = last, esp; the functor = the ray origin at esp+4). Each time it
+ * moves colliders it logs one [RAY-SORT] line (the first 8, then every 256th). RECOMP_TEST_RAY_SORT_NAN=<n> (test hook,
+ * off by default): at the n-th sort, the game's own sort code also sorts a made-up array of 33 colliders, one with a NaN
+ * centre, in an order that makes the unguarded insertion pass run off the front (into a word 0xED5BE8A0, the one in the
+ * player's dump): with the guard off that faults in sub_0008EA20 as the report did; with it on the sort finishes. */
+#include "ma2_ray_sort_guard.h"
+void sub_0008E250(void);
+static int rsg_ok(void *ctx, uint32_t va, uint32_t len)
+{
+    (void)ctx;
+    return va >= 0x10000u && va < 0x3FFF000u && len < 0x100000u && va + len <= 0x3FFF000u;
+}
+static uint32_t rsg_rd(void *ctx, uint32_t va) { (void)ctx; return *(volatile uint32_t *)(g_xbox_mem_offset + va); }
+static void rsg_wr(void *ctx, uint32_t va, uint32_t v) { (void)ctx; *(volatile uint32_t *)(g_xbox_mem_offset + va) = v; }
+static const ma2_rsg_mem g_rsg_mem = { 0, rsg_ok, rsg_rd, rsg_wr };
+static int g_rsg_in_test;
+static void rsg_test(uint32_t sp, int guard_on)
+{
+    /* collider distances from the ray origin, -1 = the NaN one (found with a model of sub_0008E250; 33 is the fewest) */
+    static const int d[33] = { 31, 1, 11, 19, 2, 21, 24, 32, 14, 10, 13, 25, 16, 4, 17, 12, -1, 6, 29, 20, 15, 28, 27, 18,
+                               9, 7, 3, 30, 23, 8, 5, 26, 22 };
+    const uint32_t n = 33, sentinel = 0xED5BE8A0u;
+    float o[3];
+    uint32_t r_eax = g_eax, r_ecx = g_ecx, r_edx = g_edx, r_ebx = g_ebx, r_esi = g_esi, r_edi = g_edi;
+    uint32_t r_esp = g_esp, r_ebp = g_ebp, r_seh = g_seh_ebp, base, arr, cen, i, k, ok = 1;
+    for (k = 0; k < 3; k++) { uint32_t b = rsg_rd(0, sp + 4 + 4 * k); memcpy(&o[k], &b, 4); }
+    base = ((sp - 0x1000u) & ~15u);            /* below the live frame: [sentinel][33 pointers] ... [33 centres] */
+    arr = base + 4; cen = base + 0x200;
+    rsg_wr(0, base, sentinel);
+    for (i = 0; i < n; i++) {
+        float c[3] = { o[0] + (float)(d[i] < 0 ? 0 : d[i]), o[1], o[2] };
+        uint32_t b;
+        if (d[i] < 0) { b = 0x7FC00000u; memcpy(&c[2], &b, 4); }
+        for (k = 0; k < 3; k++) { memcpy(&b, &c[k], 4); rsg_wr(0, cen + 16 * i + 4 * k, b); }
+        rsg_wr(0, arr + 4 * i, cen + 16 * i - 0xF0u);          /* "collider" whose +0xF0 is centre i */
+    }
+    fprintf(stderr, "[RAY-SORT] test: the game's sort on 33 colliders, one with a NaN centre, guard %s\n", guard_on ? "on" : "off");
+    fflush(stderr);
+    g_esp = base - 0x40u;
+    g_esp -= 12;
+    for (k = 0; k < 3; k++) { uint32_t b; memcpy(&b, &o[k], 4); rsg_wr(0, g_esp + 4 * k, b); }
+    g_esp -= 4; rsg_wr(0, g_esp, 0x0008DFC6u);                 /* the return address of the game's own call */
+    g_edi = arr; g_esi = arr + 4 * n; g_ebx = 0; g_ebp = g_seh_ebp = base - 0x40u;
+    g_rsg_in_test = 1;
+    sub_0008E250();
+    g_rsg_in_test = 0;
+    for (i = 1; i < n; i++) {                                  /* the finite ones in order, the NaN one last */
+        uint32_t a = rsg_rd(0, arr + 4 * (i - 1)), b = rsg_rd(0, arr + 4 * i);
+        float fa, fb;
+        uint32_t ba = rsg_rd(0, a + 0xF0u), bb = rsg_rd(0, b + 0xF0u);
+        memcpy(&fa, &ba, 4); memcpy(&fb, &bb, 4);
+        if (i < n - 1 && !(fa < fb)) ok = 0;
+    }
+    if (!ma2_rsg_nan_key(&g_rsg_mem, rsg_rd(0, arr + 4 * (n - 1)), o[0], o[1], o[2])) ok = 0;
+    fprintf(stderr, "[RAY-SORT] test: sort finished, sentinel %s, order %s\n",
+            rsg_rd(0, base) == sentinel ? "intact" : "OVERWRITTEN", ok ? "ok (nearest first, NaN last)" : "WRONG");
+    fflush(stderr);
+    g_eax = r_eax; g_ecx = r_ecx; g_edx = r_edx; g_ebx = r_ebx; g_esi = r_esi; g_edi = r_edi;
+    g_esp = r_esp; g_ebp = r_ebp; g_seh_ebp = r_seh;   /* xmm: the sort the game is about to run clobbers them too */
+}
+/* CloneGuard (RECOMP_CLONE_GUARD, default on; 0 = up to 1.2.3): MoeEntitySet_CloneProps (sub_000B7000) runs only on a real
+ * entity set with a source whose member list can be one (ma2_clone_guard.h, soak 1.2.4 Finding 3: Rush Hour Base War
+ * froze on HeapAlloc of -5064384 bytes when a destroyed unit's health read ran past MoeEntity's vtable into it). Hooked
+ * at its entry: `if (ma2_clone_guard(ecx = this, [esp+4] = src, esp))` returns 0 at once (ret 8). Each skip logs one
+ * [CLONE-GUARD] line (the first 8, then every 256th) naming both objects, their vtables, the source range and the
+ * caller (the return address at esp). */
+#include "ma2_clone_guard.h"
+static int cg_ok(void *ctx, uint32_t va, uint32_t len)
+{
+    (void)ctx;
+    return va >= 0x10000u && va < 0x3FFF000u && len <= 0x3FFF000u - va;
+}
+static uint32_t cg_rd(void *ctx, uint32_t va) { (void)ctx; return *(volatile uint32_t *)(g_xbox_mem_offset + va); }
+static const ma2_cg_mem g_cg_mem = { 0, cg_ok, cg_rd };
+int ma2_clone_guard(uint32_t self, uint32_t src, uint32_t sp)
+{
+    static int on = -1;
+    static long hits = 0;
+    uint32_t b, e;
+    int why;
+    if (on < 0) on = dot_env("RECOMP_CLONE_GUARD", 1);
+    if (!on) return 0;
+    why = ma2_clone_guard_check(&g_cg_mem, self, src, &b, &e);
+    if (why == MA2_CG_COPY) return 0;
+    if (++hits <= 8 || !(hits & 255)) {
+        fprintf(stderr, "[CLONE-GUARD] skipped an entity-set copy (#%ld, %s): set %08X vt %08X from %08X vt %08X "
+                "begin %08X end %08X, called from %08X\n", hits, ma2_clone_guard_why(why),
+                self, cg_ok(0, self, 4) ? cg_rd(0, self) : 0, src, cg_ok(0, src, 4) ? cg_rd(0, src) : 0, b, e,
+                cg_ok(0, sp, 4) ? cg_rd(0, sp) : 0);
+        fflush(stderr);
+    }
+    return 1;
+}
+/* DeadThisGuard (RECOMP_DEAD_THIS_GUARD, default on; 0 = up to 1.2.3): the indirect-call macros (RECOMP_ICALL_SAFE*,
+ * recomp_types.h) refuse a virtual call made through a destroyed entity. MoeEntity_Dtor (sub_000B29C0) leaves vtable
+ * 0x004643A4 in it; that vtable has 10 slots and a call past them lands in MoeEntitySet's (0x004643D0): CloneProps (the
+ * Rush Hour freeze), a second delete, _purecall (R6025). The macro tests [ecx] == 0x004643A4 (one load of the line the
+ * caller just read the vtable from) and only then calls here; a refused call returns 0 in eax and leaves the stack as
+ * the target itself would have: its return address and the bytes its `ret N` pops (k_dead_vt_pop, read from the
+ * generated code), so a site whose argument span holds a saved register gets it back (review 124d CG-1). For _purecall,
+ * which never returns, the macro's own restore is used (`fallback_esp`: the esp before the pushes, or esp + 4 at a
+ * caller-cleanup site). Only targets in that dead vtable's code list are refused (a call that is not one of them goes
+ * on as before). Logs one [DEAD-THIS] line per refusal (the first 8, then every 256th) with the call site, the target
+ * and the entity's class. */
+static const uint32_t k_dead_vt_code[] = {   /* the code dwords at 0x004643A4..0x00464424 (MoeEntity, then MoeEntitySet) */
+    0x000B2790u, 0x00307F0Eu, 0x000B67A0u, 0x000B67D0u, 0x000B5A00u, 0x000B2870u, 0x000B6920u, 0x000B6C40u, 0x000B68A0u,
+    0x002B26D0u, 0x000B6ED0u, 0x000B6F10u, 0x00073660u, 0x000B27E0u, 0x000B61C0u, 0x00030440u, 0x000B6900u, 0x000B27F0u,
+    0x000B6F20u, 0x000B7000u, 0x000B2860u, 0x000B2A60u, 0x000B2A70u, 0x0005F0C0u, 0x000B6840u };
+#define DEAD_POP_NEVER 0xFFu                 /* _purecall (00307F0E): never returns */
+static const uint8_t k_dead_vt_pop[] = {     /* bytes each target's ret pops after the return address, same order */
+    4, DEAD_POP_NEVER, 4, 0, 4, 0, 4, 4, 4,
+    8, 4, 0, 4, 4, 0, 0, 0, 0,
+    8, 8, 4, 8, 12, 4, 0 };
+int ma2_dead_this_call(uint32_t self, uint32_t va, uint32_t site, uint32_t fallback_esp)
+{
+    static int on = -1;
+    static long hits = 0;
+    size_t i, n = sizeof k_dead_vt_code / sizeof k_dead_vt_code[0];
+    typedef char pop_table_matches[(sizeof k_dead_vt_pop == sizeof k_dead_vt_code / sizeof k_dead_vt_code[0]) ? 1 : -1];
+    (void)sizeof(pop_table_matches);
+    if (on < 0) on = dot_env("RECOMP_DEAD_THIS_GUARD", 1);
+    if (!on) return 0;
+    for (i = 0; i < n && k_dead_vt_code[i] != va; i++) {}
+    if (i == n) return 0;
+    g_esp = k_dead_vt_pop[i] == DEAD_POP_NEVER ? fallback_esp : g_esp + 4u + k_dead_vt_pop[i];
+    if (++hits <= 8 || !(hits & 255)) {
+        fprintf(stderr, "[DEAD-THIS] refused call #%ld at %08X to %08X on destroyed entity %08X (class %08X)\n",
+                hits, site, va, self, cg_ok(0, self + 0x28u, 4) ? cg_rd(0, self + 0x28u) : 0);
+        fflush(stderr);
+    }
+    return 1;
+}
+/* DeadUnitGuard (RECOMP_DEAD_UNIT_GUARD, default on; 0 = up to 1.2.3): sub_000C8E6A, the player's controlled-unit lookup,
+ * stops at an attached entity that was destroyed (MoeEntity_Dtor left vtable 0x004643A4 in it) and reports no unit, so
+ * the health read never calls past MoeEntity's vtable (ma2_clone_guard.h). Hooked in its walk: `if (ma2_dead_unit(edi))
+ * goto` its end with no unit. Logs one [DEAD-UNIT] line per entity (the first 8 entities). */
+int ma2_dead_unit(uint32_t ent)
+{
+    static int on = -1;
+    static uint32_t seen[8];
+    static int nseen;
+    int i;
+    if (on < 0) on = dot_env("RECOMP_DEAD_UNIT_GUARD", 1);
+    if (!on || !ma2_dead_unit_check(&g_cg_mem, ent)) return 0;
+    for (i = 0; i < nseen && seen[i] != ent; i++) {}
+    if (i == nseen && nseen < 8) {
+        seen[nseen++] = ent;
+        fprintf(stderr, "[DEAD-UNIT] a destroyed entity %08X is still attached to a player; it is not the controlled unit\n", ent);
+        fflush(stderr);
+    }
+    return 1;
+}
+
+uint32_t ma2_ray_sort_guard(uint32_t first, uint32_t last, uint32_t sp)
+{
+    static int on = -1;
+    static long test_at = 0, calls = 0, hits = 0;
+    uint32_t moved = 0, which = 0, end, b[3];
+    float o[3];
+    int k;
+    if (on < 0) {
+        const char *t = getenv("RECOMP_TEST_RAY_SORT_NAN");
+        on = dot_env("RECOMP_RAY_SORT_GUARD", 1);
+        test_at = t && *t ? atol(t) : 0;
+    }
+    if (test_at > 0 && !g_rsg_in_test && ++calls == test_at) rsg_test(sp, on);
+    if (!on || !rsg_ok(0, sp + 4, 12)) return last;
+    for (k = 0; k < 3; k++) { b[k] = rsg_rd(0, sp + 4 + 4 * k); memcpy(&o[k], &b[k], 4); }
+    end = ma2_rsg_partition(&g_rsg_mem, first, last, o[0], o[1], o[2], &moved, &which);
+    if (moved && (++hits <= 8 || !(hits & 255))) {
+        uint32_t vt = rsg_ok(0, which, 0x130) ? rsg_rd(0, which) : 0, owner = vt ? rsg_rd(0, which + 0x128u) : 0;
+        fprintf(stderr, "[RAY-SORT] %u of %u colliders have a NaN distance; sorted the rest (#%ld): collider %08X vt %08X "
+                "centre %08X %08X %08X owner %08X vt %08X ray from %08X %08X %08X, ray cast from %08X\n",
+                moved, (last - first) / 4u, hits, which, vt,
+                vt ? rsg_rd(0, which + 0xF0u) : 0, vt ? rsg_rd(0, which + 0xF4u) : 0, vt ? rsg_rd(0, which + 0xF8u) : 0,
+                owner, rsg_ok(0, owner, 4) ? rsg_rd(0, owner) : 0, b[0], b[1], b[2], rsg_ok(0, sp + 0x98u, 4) ? rsg_rd(0, sp + 0x98u) : 0);
+        fflush(stderr);
+    }
+    return end;
+}
+
+/* ProjectileNanGuard (RECOMP_PROJECTILE_NAN_GUARD, default on; 0 = up to 1.2.5): MAProjectile_Update (sub_000EE7FD)
+ * deletes a projectile whose world position is not a finite number, by the game's own end-of-range path without the
+ * impact effect (ma2_projectile_guard.h, report 194407: one NaN shot cast rays at every collider each frame and the bot
+ * match fell to 5 fps). Hooked after its position read: `if (ma2_projectile_nan(edi = this, esi = position)) goto`
+ * the SetDeferredDeleteFlag call. Logs one [PROJ-NAN] line per deletion (the first 8, then every 256th).
+ * RECOMP_TEST_PROJECTILE_NAN=<n> (test hook, off by default): the n-th projectile update finds a NaN position. */
+#include "ma2_projectile_guard.h"
+int ma2_projectile_nan(uint32_t proj, uint32_t pos)
+{
+    static int on = -1;
+    static long test_at = 0, calls = 0, hits = 0;
+    uint32_t b[3];
+    int k, test = 0;
+    if (on < 0) {
+        const char *t = getenv("RECOMP_TEST_PROJECTILE_NAN");
+        on = dot_env("RECOMP_PROJECTILE_NAN_GUARD", 1);
+        test_at = t && *t ? atol(t) : 0;
+    }
+    if (test_at > 0 && ++calls == test_at) test = 1;
+    if (!on || !cg_ok(0, pos, 12) || !cg_ok(0, proj, 0x2C4)) return 0;
+    for (k = 0; k < 3; k++) b[k] = cg_rd(0, pos + 4u * k);
+    if (test) {
+        b[1] = 0x7FC00000u;
+        fprintf(stderr, "[PROJ-NAN] test: update %ld of projectile %08X sees a NaN position\n", calls, proj);
+    }
+    if (!ma2_pg_bad_pos(b)) return 0;
+    if (++hits <= 8 || !(hits & 255)) {
+        double age = *(volatile double *)(g_xbox_mem_offset + 0x4E2440u) - (double)*(volatile float *)(g_xbox_mem_offset + proj + 0x2B4u);
+        fprintf(stderr, "[PROJ-NAN] deleted a projectile whose position is not a number (#%ld): projectile %08X vt %08X "
+                "class %08X kind %u flags %08X barrel %08X range %08X start %08X %08X %08X age %.2f s, position %08X %08X %08X\n",
+                hits, proj, cg_rd(0, proj), cg_rd(0, proj + 0x28u), cg_rd(0, proj + 0x264u), cg_rd(0, proj + 0x260u),
+                cg_rd(0, proj + 0x2BCu), cg_rd(0, proj + 0x2C0u), cg_rd(0, proj + 0x2A8u), cg_rd(0, proj + 0x2ACu),
+                cg_rd(0, proj + 0x2B0u), age, b[0], b[1], b[2]);
+        fflush(stderr);
+    }
+    return 1;
+}
+
 /* RECOMP_LENS_TRACE=1 (diagnostic, off by default): MAModSubObjectLensFilter updates (sub_0013FC88) and lens
  * filter draws (sub_000AFCB0) with the game clock, to see whether a drawn screen flash is still being faded. */
 static int lens_trace_on(void)
@@ -1612,4 +2014,48 @@ int ma2_lens_test_skip(uint32_t lf)
     frozen_lf = lf; until = now + secs;
     fprintf(stderr, "[LENS] TEST freeze lf=%08X filt=%08X a=%.3f for %.1fs at t=%.3f\n", lf, f, LT_F(f + 0x18), secs, now);
     return 1;
+}
+
+/* F6 (split screen, 1.2.0): CameraManager_RestoreAllPlayerSlots (sub_0016B3FC) runs slots 1..min(players, 12)
+ * after a fullscreen (slot 0) camera exits, and a slot with no default camera falls back to sub_0016B7CE,
+ * which reads +0x88 of the (slot-1)-th local player from sub_000C98E7 with no NULL check. With bots the
+ * player count passes the local players, so a bot's slot read guest address 0x88 (decomp MAP.md P0#3;
+ * committed memory on PC, so no crash was seen, but it is a wild read). Bots never own a camera slot
+ * (ma2_bot_cam_set), so the loop is bounded to the local players (sub_000C98E7's own test: +0x244 bit 2)
+ * and the read is NULL-checked. RECOMP_FIX_CAM_SLOT_RESTORE=0 restores the retail behaviour. */
+static int cam_slot_fix_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = dot_env("RECOMP_FIX_CAM_SLOT_RESTORE", 1);
+    return on;
+}
+static uint32_t cam_local_players(void)
+{
+    uint32_t begin = GUEST32(0x50E280), end = GUEST32(0x50E284), n = 0;
+    if (end < begin || end - begin > 64 * 4 || begin < 0x10000 || end > 0x03FFF000) return 0;
+    for (uint32_t e = begin; e < end; e += 4) {
+        uint32_t p = GUEST32(e);
+        if (p >= 0x10000 && p < 0x03FFF000 && (GUEST32(p + 0x244) & 4)) n++;
+    }
+    return n;
+}
+int ma2_cam_slot_restore_ok(uint32_t slot)
+{
+    {   static int seen;   /* proof the path ran, and with which switch */
+        if (!seen) { seen = 1; fprintf(stderr, "[PC-CAM] slot restore-all reached (slot %u, %u local players, F6 %s)\n", slot,
+                                       cam_local_players(), cam_slot_fix_on() ? "on" : "off: RECOMP_FIX_CAM_SLOT_RESTORE=0"); } }
+    if (!cam_slot_fix_on()) return 1;
+    if (slot >= 1 && slot <= cam_local_players()) return 1;
+    {   static int logged;
+        if (logged < 4) { logged++; fprintf(stderr, "[PC-CAM] slot restore: slot %u has no local player, skipped (F6)\n", slot); } }
+    return 0;
+}
+uint32_t ma2_cam_slot_uid(uint32_t player)
+{
+    if (!player && cam_slot_fix_on()) {
+        static int logged;
+        if (logged < 4) { logged++; fprintf(stderr, "[PC-CAM] slot restore: no local player for the slot, uid 0 (F6)\n"); }
+        return 0;
+    }
+    return GUEST32(player + 0x88);
 }

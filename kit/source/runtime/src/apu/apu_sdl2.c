@@ -35,8 +35,10 @@ static Uint32 pending_bytes;
 static Uint32 stall_start;
 static int stall_pending;
 static unsigned submitted;
-/* RECOMP_AUDIO_STATS counters, as the XAudio2 backend reports them. */
-static unsigned underruns, backpressure, dropped;
+/* Session totals ([HEALTH], RECOMP_AUDIO_STATS), as the XAudio2 backend reports them:
+ * xa2_init does not reset them. */
+static unsigned underruns, backpressure, dropped, stalls;
+static int idle_noted;   /* xa2_note_idle: the next empty queue is expected */
 static Uint32 stats_last;
 
 static int read_option(const char *name, int fallback, int min, int max,
@@ -105,7 +107,8 @@ int xa2_init(void)
     initialized = 1;
     failed = started = stall_pending = 0;
     pending_bytes = 0;
-    submitted = underruns = backpressure = dropped = 0;
+    submitted = 0;
+    idle_noted = 0;
     stats_last = SDL_GetTicks();
     fprintf(stderr, "[SDL2] audio initialized: %s, 48000 Hz stereo s16, "
                     "%d x %d frames\n",
@@ -174,8 +177,9 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     }
     /* Once playing, an empty queue means the device has taken every block:
      * it plays silence unless this one reaches it before its next pull. */
-    if (started && !queued)
+    if (started && !queued && !idle_noted)
         underruns++;
+    idle_noted = 0;
     if (SDL_QueueAudio(device, samples, bytes) != 0) {
         fprintf(stderr, "[SDL2] audio queue failed: %s\n", SDL_GetError());
         failed = 1;
@@ -220,6 +224,7 @@ int xa2_wait_for_space(int milliseconds)
             stall_pending = 1;
         } else if (now - stall_start >= STALL_MS) {
             fprintf(stderr, "[SDL2] audio queue stalled; dropping block\n");
+            stalls++;
             dropped++;
             return -1;
         }
@@ -227,6 +232,26 @@ int xa2_wait_for_space(int milliseconds)
             return 0;
         SDL_Delay(1);
     }
+}
+
+void xa2_health_counters(unsigned *under, unsigned *bp, unsigned *drop,
+                         unsigned *stall, unsigned *reopens)
+{
+    if (under) *under = underruns;
+    if (bp) *bp = backpressure;
+    if (drop) *drop = dropped;
+    if (stall) *stall = stalls;
+    if (reopens) *reopens = 0;      /* this backend never reopens the device */
+}
+
+void xa2_note_idle(void)
+{
+    idle_noted = 1;
+}
+
+/* Windows volume-mixer levels: SDL has no equivalent. */
+void xa2_log_levels(void)
+{
 }
 
 #endif

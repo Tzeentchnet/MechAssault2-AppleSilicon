@@ -1,0 +1,17 @@
+{
+  "about": "relay replies (report helper lines) + Messages inbox file + Changelog sections, shown in six languages",
+  "kind": "cpp",
+  "src": "relay_json.cpp",
+  "slices": [["kit/source/game/src/pc_native_settings.cpp",
+              ["msg_text_update_title", "msg_text_no_notes", "msg_text_updated", "msg_text_whats_new",
+               "InboxMsg", "reply_lock", "ReplyLock", "inbox", "msg_esc", "msg_reflow", "msg_unesc", "msg_utf8", "msg_wide",
+               "msg_format", "msg_date_wide", "msg_date_shown", "msg_body_shown", "msg_title_shown", "msg_kept", "msg_sort",
+               "msg_load_locked", "msg_save_locked", "msg_find_locked", "msg_read_text", "reply_temp_base",
+               "reply_check_thread"]]],
+  "sources": ["kit/source/game/src/pc_lang.cpp"],
+  "include": ["kit/source/game/src", "kit/source/runtime/src"],
+  "libs": ["user32.lib"],
+  "max_len": 65536,
+  "timeout": 20,
+  "seed_globs": ["**/*.txt"]
+}

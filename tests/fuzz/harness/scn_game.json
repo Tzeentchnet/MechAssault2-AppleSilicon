@@ -1,0 +1,19 @@
+{
+  "about": "game .ma2map reader: MGF + inflate, scenario.ini, world remap, index archive write-back",
+  "kind": "c",
+  "src": "scn_game.c",
+  "slices": [["kit/source/game/src/scenario/ma2_scenario.c",
+              ["SCN_MAX", "SCN_TEXT_LOCAL", "SCN_TEXT_GLOBAL", "SCN_NAME_BASE", "SCN_CUE_LOCAL", "SCN_CUE_GLOBAL",
+               "SCN_LOCAL_MAX", "SCN_TEXT_LOCAL_MAX", "logf_", "crc_table", "crc_init", "crc32_of", "path_key", "istarts",
+               "Buf", "buf_reserve", "buf_put", "buf_u32", "buf_str", "buf_pad",
+               "Inf", "Huff", "inf_bits", "huff_build", "huff_decode", "k_lbase", "k_lext", "k_dbase", "k_dext",
+               "inf_codes", "inf_block_stored", "inf_block_fixed", "inf_block_dynamic", "zlib_inflate",
+               "MgfEntry", "Mgf", "mgf_free", "mgf_load", "mgf_find", "WEntry", "Writer", "w_add", "Node", "node_child",
+               "node_path", "w_write", "Str", "SCN_MAX_ASSETS", "SCN_MAX_FILES", "Asset", "Scn", "utf8_to_wide", "unescape", "parse_ini",
+               "SCN_MAX_OBJECTS", "remap_world", "scn_free", "load_scenario"]]],
+  "libs": ["user32.lib"],
+  "max_len": 4194304,
+  "max_seed_bytes": 8388608,
+  "timeout": 30,
+  "seed_globs": ["**/*.ma2map"]
+}

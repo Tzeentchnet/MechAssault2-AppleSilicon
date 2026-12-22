@@ -141,6 +141,7 @@ class DiscValidationStages(unittest.TestCase):
             self.assertIn('not supported', str(result.exception))
         inst.until = 'extract'
         with mock.patch.object(install.sys, 'platform', 'win32'), \
+                mock.patch.object(install.precheck, 'long_paths_enabled', return_value=True), \
                 mock.patch.object(install, 'find_visual_studio', side_effect=install.Stop('compiler required', 'compiler')) as find:
             with self.assertRaises(install.Stop) as result:
                 inst.check()

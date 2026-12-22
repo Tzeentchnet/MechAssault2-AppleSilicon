@@ -68,6 +68,23 @@
    "xcore_const.py": "34367710ee0501621fb8b325890cae740ff38075d3ef66b36de9b8b4dcec227f"
   }
  },
+ "sdl3": {
+  "version": "3.4.20 (the official Windows x64 release build)",
+  "licence": "Zlib",
+  "source": "https://github.com/libsdl-org/SDL",
+  "note": "1.2.2: SDL3.dll reads controllers that XInput does not see (PlayStation, Switch, generic). Packed into the installer, placed beside the game; the game loads it at run time and falls back to XInput alone without it.",
+  "urls": [
+   "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip"
+  ],
+  "archive": "SDL3-3.4.20-win32-x64.zip",
+  "archive_sha256": "368bed8b24e44ad9ea372990814f2343fcfb9e468abb7f8f4a3bc146c7304752",
+  "archive_root": "",
+  "dest": "kit/defaults/SDL3",
+  "files": {
+   "SDL3.dll": "66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40",
+   "LICENSE.txt": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd"
+  }
+ },
  "python": {
   "version": "3.13.5",
   "note": "The installer bundles the python.org Python 3.13 that runs tools/build_release.py (with Tcl/Tk for the installer GUI). build_release.py refuses any other version. Bump to the newest 3.13.x before a release.",

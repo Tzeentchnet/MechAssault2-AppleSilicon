@@ -52,7 +52,7 @@ inline SnapPrefs snap_prefs_from_ini(const ma2::IniFile& ini) {
     const std::string gs = ini.get("Snap", "GridSize"), as = ini.get("Snap", "AngleStep"), rp = ini.get("Snap", "ReachPx");
     if (!gs.empty() && snap_grid_index(float(atof(gs.c_str()))) >= 0) p.grid_m = float(atof(gs.c_str()));
     if (!as.empty() && snap_angle_index(float(atof(as.c_str()))) >= 0) p.angle_deg = float(atof(as.c_str()));
-    if (!rp.empty()) p.reach_px = std::clamp(float(atof(rp.c_str())), 8.f, 32.f);
+    if (!rp.empty() && std::isfinite(float(atof(rp.c_str())))) p.reach_px = std::clamp(float(atof(rp.c_str())), 8.f, 32.f);
     return p;
 }
 
