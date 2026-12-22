@@ -100,6 +100,18 @@ int main(void)
         sleep_ms(5);
     }
     CHECK(apple_stall_watch_reports() == 1);
+
+    /* Intervals that end just past the limit are all reported; ones that are sampled but end within
+     * it are not. */
+    for (int i = 0; i < 16; ++i) {
+        sleep_ms(i & 1 ? 30 : 45);   /* 5 ms have passed since the last flip */
+        for (int flip = 0; flip < 4; ++flip) {
+            apple_stall_watch_flip();
+            sleep_ms(5);
+        }
+    }
+    fprintf(stderr, "reports after 8 intervals just over the limit: %u\n", apple_stall_watch_reports() - 1);
+    CHECK(apple_stall_watch_reports() == 9);
     puts("stall_watch: ok");
     return 0;
 }

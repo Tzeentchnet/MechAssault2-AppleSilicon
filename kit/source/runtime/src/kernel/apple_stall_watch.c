@@ -6,15 +6,18 @@
  * stacks; this is the macOS counterpart, on by default under RECOMP_PERF (RECOMP_STALL_WATCH=0 off).
  *
  * A watcher thread (user-interactive QoS, so it keeps running when the game's threads do not) wakes
- * every 5 ms. Every other wake it records each thread's CPU time in a short ring. Once a flip is
- * 50 ms overdue it samples every thread's run state on each wake and the stacks of the named threads
- * (the first and the latest sample). When the late flip lands it writes
+ * every 5 ms. Every other wake it records each thread's CPU time in a short ring. Once 60% of the
+ * limit has passed without a flip it samples every thread's run state on each wake and the stacks of
+ * the named threads (the first and the latest sample); waiting for the whole limit missed intervals
+ * that ended within one poll of it. When a flip lands after the limit it writes
  *   [STALL] interval=ms ... process and system counters over the interval
  *   [STALL-T] name tid cpu=ms states R/W/U/S=... first: pc lr frames... last: ...
  * CPU time is measured from the last snapshot before the stall began to the first after it ended.
  * A thread that used no CPU and sat in W (waiting) was blocked; R with little CPU means it was
  * runnable but not scheduled; a watcher gap near the interval means the whole system stalled.
  * Addresses are image+offset (resolve with atos -o <image> -l <base>; the bases are printed once).
+ *
+ * The limit is 50 ms (the acceptance bar); RECOMP_STALL_WATCH=<ms>, 10 or more, sets another one.
  *
  * Thread names: the role hook (pc_cpu_topo.h) is not installed on Apple (no pc_cpu_topo_init), so
  * this file installs one that names each registered thread "ma2.<role>". */
@@ -74,7 +77,8 @@ typedef struct {
 static struct {
     _Atomic uint64_t last_flip_ns;
     _Atomic uint64_t flips;
-    _Atomic uint64_t slow_ns;   /* the latest flip interval of SW_STALL_MS or more */
+    uint64_t limit_ns;          /* the shortest interval to report; set by the first flip */
+    _Atomic uint64_t slow_ns;   /* the latest flip interval of limit_ns or more */
     _Atomic unsigned reports;
     int started;
     thread_t self;
@@ -386,9 +390,9 @@ static void *sw_main(void *unused)
             if (landed || too_long) {
                 sw_pass(&s_sw.end, 0);
                 uint64_t slow = atomic_exchange(&s_sw.slow_ns, 0);
-                double interval = landed ? (double)(slow ? slow : last - capture_flip_ns) / 1e6
-                                         : (double)(now - capture_flip_ns) / 1e6;
-                if (atomic_load(&s_sw.reports) < SW_MAX_REPORTS)
+                double interval = landed ? (double)slow / 1e6 : (double)(now - capture_flip_ns) / 1e6;
+                /* No slow interval: the flip landed after sampling began but within the limit. */
+                if ((slow || !landed) && atomic_load(&s_sw.reports) < SW_MAX_REPORTS)
                     sw_report(before, &s_sw.end, interval, (double)(capture_flip_ns - start_ns) / 1e9, polls,
                               watcher_gap, !landed);
                 capturing = 0;
@@ -402,11 +406,12 @@ static void *sw_main(void *unused)
             polls++;
             continue;
         }
-        if ((now - last) / 1000000ull >= SW_STALL_MS) {
+        if (now > last && now - last >= s_sw.limit_ns / 10 * 6) {
             before = sw_snapshot_before(last);
             if (!before) continue;   /* no snapshot from before the stall (just started) */
-            capturing = 1;
             atomic_store(&s_sw.slow_ns, 0);
+            if (atomic_load(&s_sw.flips) != flips) continue;   /* it landed just now */
+            capturing = 1;
             capture_flips = flips;
             capture_flip_ns = last;
             capture_since = now;
@@ -429,7 +434,7 @@ void apple_stall_watch_flip(void)
 {
     uint64_t now = sw_now_ns();
     uint64_t previous = atomic_exchange(&s_sw.last_flip_ns, now);
-    if (previous && now - previous >= SW_STALL_MS * 1000000ull) atomic_store(&s_sw.slow_ns, now - previous);
+    if (previous && s_sw.limit_ns && now - previous >= s_sw.limit_ns) atomic_store(&s_sw.slow_ns, now - previous);
     atomic_fetch_add(&s_sw.flips, 1);
     if (!s_sw.started) {
         s_sw.started = 1;
@@ -438,10 +443,13 @@ void apple_stall_watch_flip(void)
             fprintf(stderr, "[STALL] watch off (RECOMP_STALL_WATCH=0)\n");
             return;
         }
+        int limit_ms = setting ? atoi(setting) : 0;
+        if (limit_ms < 2 * SW_POLL_MS) limit_ms = SW_STALL_MS;
+        s_sw.limit_ns = (uint64_t)limit_ms * 1000000ull;
         pthread_t thread;
         if (pthread_create(&thread, NULL, sw_main, NULL) == 0) {
             pthread_detach(thread);
-            fprintf(stderr, "[STALL] watching for frame intervals over %d ms\n", SW_STALL_MS);
+            fprintf(stderr, "[STALL] watching for frame intervals over %d ms\n", limit_ms);
         }
     }
 }
