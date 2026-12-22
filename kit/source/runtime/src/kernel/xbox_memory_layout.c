@@ -25,6 +25,9 @@
 #include "../platform/pc_cpu_topo.h"
 #include "../platform/pc_switch.h"   /* T2-2: [Render] ExecWake */
 #include "../platform/host_cpu.h"
+#if defined(__APPLE__)
+#include "apple_frame_qos.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1195,6 +1198,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
     pc_thread_role_enter(PC_ROLE_EXECUTOR);
+#if defined(__APPLE__)
+    apple_frame_thread_qos("pushbuffer");
+#endif
     QueryPerformanceFrequency(&s_nv2a_prof.freq);
     g_nv2a_prof = getenv("RECOMP_PERF") != NULL;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {

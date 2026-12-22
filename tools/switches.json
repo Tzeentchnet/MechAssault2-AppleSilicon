@@ -5,8 +5,8 @@
       "files": [
         "kit/source/game/src/main.c:1295",
         "kit/source/game/src/main.c:367",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2306",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3156"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2312",
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3162"
       ],
       "default": "1",
       "purpose": "Override [Audio] Enabled setting from environment.",
@@ -29,7 +29,7 @@
       "name": "RECOMP_ALLOC_TRACE",
       "files": [
         "kit/source/runtime/src/kernel/kernel_bridge.c:1155",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:4329"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:4335"
       ],
       "default": "0",
       "purpose": "Control alloc trace in kernel_bridge.c.",
@@ -107,6 +107,7 @@
     {
       "name": "RECOMP_APU_DSP_PARAMS",
       "files": [
+        "kit/source/game/src/apple/guest/guest_bootstrap.c:219",
         "kit/source/game/src/main.c:1191",
         "kit/source/runtime/src/apu/native/dsp_native.c:56"
       ],
@@ -7513,7 +7514,7 @@
     {
       "name": "RECOMP_DSP_ACK",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:573"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:576"
       ],
       "default": "unknown",
       "purpose": "Control dsp ack in xbox_memory_layout.c.",
@@ -7843,7 +7844,7 @@
     {
       "name": "RECOMP_FORCE_RETURN",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2311"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2317"
       ],
       "default": "0",
       "purpose": "Control force return in xbox_memory_layout.c.",
@@ -7875,6 +7876,17 @@
       "area": "timing",
       "kind": "setting",
       "review": false
+    },
+    {
+      "name": "RECOMP_FRAME_QOS",
+      "files": [
+        "kit/source/runtime/src/kernel/apple_frame_qos.c:15"
+      ],
+      "default": "1",
+      "purpose": "Control frame qos in apple_frame_qos.c.",
+      "area": "kernel",
+      "kind": "setting",
+      "review": true
     },
     {
       "name": "RECOMP_FRAME_TRACE",
@@ -8046,7 +8058,7 @@
       "name": "RECOMP_GPU_GET_WAKE",
       "files": [
         "kit/source/runtime/src/kernel/nv2a_pb_scan.c:36",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:305"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:308"
       ],
       "default": "1",
       "purpose": "Control gpu get wake in nv2a_pb_scan.c.",
@@ -8193,7 +8205,7 @@
     {
       "name": "RECOMP_HEAP_CHECK",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3903"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3909"
       ],
       "default": "0",
       "purpose": "Control heap check in xbox_memory_layout.c.",
@@ -8205,7 +8217,7 @@
       "name": "RECOMP_HEAP_RECLAIM",
       "files": [
         "kit/source/game/src/main.c:282",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3851"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3857"
       ],
       "default": "1",
       "purpose": "Control heap reclaim in main.c.",
@@ -8239,7 +8251,7 @@
       "name": "RECOMP_HEAP_TRACE",
       "files": [
         "kit/source/runtime/src/kernel/kernel_bridge.c:1239",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3803"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3809"
       ],
       "default": "0",
       "purpose": "Control heap trace in kernel_bridge.c.",
@@ -8818,7 +8830,7 @@
     {
       "name": "RECOMP_NV2A_ACTIVE_US",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1054"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1057"
       ],
       "default": "20",
       "purpose": "Override [Render] ExecActiveUs pipeline switch.",
@@ -8829,7 +8841,7 @@
     {
       "name": "RECOMP_NV2A_SPIN",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1139"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1142"
       ],
       "default": "unknown",
       "purpose": "Control nv2a spin in xbox_memory_layout.c.",
@@ -8840,7 +8852,7 @@
     {
       "name": "RECOMP_NV2A_TRACE",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3049"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3055"
       ],
       "default": "0",
       "purpose": "Control nv2a trace in xbox_memory_layout.c.",
@@ -8851,7 +8863,7 @@
     {
       "name": "RECOMP_NV2A_WAKE",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1048"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1051"
       ],
       "default": "2",
       "purpose": "Override [Render] ExecWake pipeline switch.",
@@ -8862,7 +8874,7 @@
     {
       "name": "RECOMP_NV2A_WINDOW_US",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1057"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1060"
       ],
       "default": "100",
       "purpose": "Override [Render] ExecWindowUs pipeline switch.",
@@ -8995,7 +9007,7 @@
     {
       "name": "RECOMP_PB_BACKEND",
       "files": [
-        "kit/source/game/src/apple/guest/guest_bootstrap.c:402"
+        "kit/source/game/src/apple/guest/guest_bootstrap.c:416"
       ],
       "default": "unknown",
       "purpose": "Control pb backend in guest_bootstrap.c.",
@@ -9053,7 +9065,7 @@
         "kit/source/game/src/main.c:277",
         "kit/source/runtime/src/kernel/nv2a_pb_scan.c:246",
         "kit/source/runtime/src/kernel/nv2a_pb_scan.c:283",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1234"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1240"
       ],
       "default": "1",
       "purpose": "Control pb exec in main.c.",
@@ -9077,7 +9089,7 @@
     {
       "name": "RECOMP_PB_REPORT_MS",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1321"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1327"
       ],
       "default": "unknown",
       "purpose": "Control pb report ms in xbox_memory_layout.c.",
@@ -9091,7 +9103,7 @@
         "kit/source/runtime/src/kernel/nv2a_pb_scan.c:157",
         "kit/source/runtime/src/kernel/nv2a_pb_scan.c:248",
         "kit/source/runtime/src/kernel/nv2a_pb_scan.c:284",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3050"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3056"
       ],
       "default": "0",
       "purpose": "Control pb scan in nv2a_pb_scan.c.",
@@ -9175,7 +9187,7 @@
       "name": "RECOMP_PEEK",
       "files": [
         "kit/source/runtime/src/kernel/nv2a_pb_exec.c:5580",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1909"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1915"
       ],
       "default": "unknown",
       "purpose": "Control peek in nv2a_pb_exec.c.",
@@ -9203,7 +9215,7 @@
         "kit/source/runtime/src/kernel/kernel_bridge.c:10611",
         "kit/source/runtime/src/kernel/nv2a_gpu_d3d11.c:38",
         "kit/source/runtime/src/kernel/nv2a_pb_exec.c:441",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1199"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1205"
       ],
       "default": "0",
       "purpose": "Control perf in apu_core.c.",
@@ -9237,7 +9249,7 @@
     {
       "name": "RECOMP_POKE",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:610"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:613"
       ],
       "default": "unknown",
       "purpose": "Control poke in xbox_memory_layout.c.",
@@ -9525,7 +9537,7 @@
         "kit/source/game/src/pc_update_check.h:326",
         "kit/source/game/src/recomp_manual.c:1422",
         "kit/source/runtime/src/kernel/nv2a_shader_cache.c:169",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2259"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2265"
       ],
       "default": "unset",
       "purpose": "no box in harness runs (hidden window, nobody to click it)",
@@ -9938,7 +9950,7 @@
     {
       "name": "RECOMP_STACK_RECLAIM",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3967"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3973"
       ],
       "default": "unknown",
       "purpose": "Control stack reclaim in xbox_memory_layout.c.",
@@ -9972,7 +9984,7 @@
     {
       "name": "RECOMP_STALL_WATCH",
       "files": [
-        "kit/source/runtime/src/kernel/apple_stall_watch.c:436"
+        "kit/source/runtime/src/kernel/apple_stall_watch.c:441"
       ],
       "default": "1",
       "purpose": "Control stall watch in apple_stall_watch.c.",
@@ -10550,7 +10562,7 @@
     {
       "name": "RECOMP_TEST_LAYOUT_FAIL",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3487"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:3493"
       ],
       "default": "unknown",
       "purpose": "Control test layout fail in xbox_memory_layout.c.",
@@ -10561,7 +10573,7 @@
     {
       "name": "RECOMP_TEST_LAYOUT_LEGACY",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2274"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2280"
       ],
       "default": "0",
       "purpose": "Control test layout legacy in xbox_memory_layout.c.",
@@ -10572,7 +10584,7 @@
     {
       "name": "RECOMP_TEST_LAYOUT_OCCUPY",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2245"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2251"
       ],
       "default": "unknown",
       "purpose": "Control test layout occupy in xbox_memory_layout.c.",
@@ -10583,7 +10595,7 @@
     {
       "name": "RECOMP_TEST_LAYOUT_OCCUPY_DLL",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2258"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2264"
       ],
       "default": "unknown",
       "purpose": "Control test layout occupy dll in xbox_memory_layout.c.",
@@ -11169,7 +11181,7 @@
     {
       "name": "RECOMP_TRAP_NULL",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2556"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2562"
       ],
       "default": "0",
       "purpose": "Control trap null in xbox_memory_layout.c.",
@@ -11476,8 +11488,8 @@
     {
       "name": "RECOMP_WATCH",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1813",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1888"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1819",
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1894"
       ],
       "default": "unknown",
       "purpose": "Control watch in xbox_memory_layout.c.",
@@ -11489,7 +11501,7 @@
       "name": "RECOMP_WATCHDOG_SECS",
       "files": [
         "kit/source/game/src/recomp_manual.c:1422",
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2032"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:2038"
       ],
       "default": "unknown",
       "purpose": "Control watchdog secs in recomp_manual.c.",
@@ -11500,7 +11512,7 @@
     {
       "name": "RECOMP_WATCH_RAW",
       "files": [
-        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1709"
+        "kit/source/runtime/src/kernel/xbox_memory_layout.c:1715"
       ],
       "default": "0",
       "purpose": "Control watch raw in xbox_memory_layout.c.",

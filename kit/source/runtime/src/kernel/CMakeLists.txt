@@ -41,6 +41,8 @@ add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
 if(APPLE)
     # macOS stall watch under RECOMP_PERF ([STALL] lines); also names role threads.
     target_sources(xbox_kernel PRIVATE apple_stall_watch.c)
+    # QoS for the game and pushbuffer threads.
+    target_sources(xbox_kernel PRIVATE apple_frame_qos.c)
 endif()
 
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via

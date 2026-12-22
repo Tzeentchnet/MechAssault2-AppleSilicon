@@ -2,6 +2,7 @@
 #include "guest_signals.h"
 
 #include "kernel.h"
+#include "apple_frame_qos.h"
 #include "xbox_memory_layout.h"
 #include "apu.h"
 #include "ohci.h"
@@ -524,6 +525,7 @@ int ma2_guest_run(Ma2HostWorker *worker, void *argument)
         (void)guest_shutdown(guest);
         return -7;
     }
+    apple_frame_thread_qos("game");
     int requested_exit = setjmp(guest->exit_jump);
     if (!requested_exit) {
         guest->exit_scope = 1;
