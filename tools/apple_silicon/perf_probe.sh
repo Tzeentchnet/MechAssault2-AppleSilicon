@@ -97,6 +97,7 @@ typeset -a extra_env
 start=$EPOCHSECONDS
 env HOME="$out/home" MA2_GAME_DIR="$game_dir" MA2_PRIVATE_DIAGNOSTICS=1 RECOMP_PERF=1 \
     RECOMP_AUDIO_STATS=1 \
+    RECOMP_PAUSE_ON_FOCUS_LOSS="${RECOMP_PAUSE_ON_FOCUS_LOSS:-0}" \
     "${extra_env[@]}" "$guest" --safe-start > "$out/stdout.log" 2>&1 &
 pid=$!
 print "guest pid $pid"
@@ -151,19 +152,34 @@ press() {
     print "$2 at +$(( EPOCHSECONDS - start ))s" >> "$out/keys.log"
 }
 
+# How long the picture has now been still, in whole ms (the newest frame
+# content line).
+still_ms() {
+    tail -n 2000 "$log" | awk '/frame content:/ { ms = $0; sub(/.*\//, "", ms) } END { print int(ms) }'
+}
+
 # Until $1 distinct look components have been seen, for at most $2 s,
-# tapping Return every --tap-every s if $3 is 1. Prints the seconds since
-# launch when they have been seen; prints nothing otherwise.
+# tapping Return every --tap-every s if $3 is 1 or 2. Return is START: in
+# the mission's opening scene it pauses the game. With 2, the first picture
+# still for 3 s (loading, or paused by a tap) ends the regular taps; from
+# then on Return is tapped only while the picture stays still, so a tap that
+# paused the scene is undone by the next one.
+# Prints the seconds since launch when they have been seen; prints nothing
+# otherwise.
 await_components() {
     local want=$1 limit=$2 tap=$3 since=$EPOCHSECONDS next_tap=$EPOCHSECONDS
+    local last_tap=0 scene=0
     while kill -0 $pid 2>/dev/null; do
         if (( $(look_components) >= want )); then
             print $(( EPOCHSECONDS - start )); return 0
         fi
         (( EPOCHSECONDS - since > limit )) && return 1
-        if (( tap && EPOCHSECONDS >= next_tap )); then
+        if (( tap == 2 && last_tap && EPOCHSECONDS - last_tap >= 4 && $(still_ms) >= 3000 )); then
+            press 13 "Return (picture still)"
+            (( scene = 1, last_tap = EPOCHSECONDS ))
+        elif (( tap && !scene && EPOCHSECONDS >= next_tap )); then
             press 13 Return
-            (( next_tap = EPOCHSECONDS + tap_every ))
+            (( last_tap = EPOCHSECONDS, next_tap = EPOCHSECONDS + tap_every ))
         fi
         sleep 0.5
     done
@@ -224,7 +240,7 @@ if [[ -n $first_perf ]]; then
         print 'key=13' >> "$live" && print "Return at +${at}s" >> "$out/keys.log"
     done
     if (( mission )); then
-        control=$(await_components 2 $control_limit 1)
+        control=$(await_components 2 $control_limit 2)
         [[ -z $control ]] && print "no player control after ${control_limit}s"
         print "player control: ${control:-none} (s after launch)"
         [[ -n $control ]] && sleep $settle
