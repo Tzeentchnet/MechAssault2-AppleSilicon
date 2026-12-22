@@ -424,6 +424,23 @@ per-frame sync, uploads and vertex work (Phase 3).
   `USER_INTERACTIVE` to, the guest CPU thread and the pushbuffer thread so they
   stay on P-cores. Leave audio and raster workers to the scheduler. Check
   whether `RECOMP_GUEST_CPUS` / `pc_cpu_topo.c` understand P/E clusters.
+  - [x] QoS (2026-12-22): both threads ask for `USER_INTERACTIVE`
+    (`apple_frame_qos.c`); `RECOMP_FRAME_QOS=0` keeps host default
+    scheduling. `[STALL]` reports of 37-54 ms frames showed both threads
+    runnable with only 7-17 ms of CPU, so other work had the cores. Upstream
+    1.2.7 merged, first mission, 180 s active, cold home, one run each:
+
+    | Run | Unique FPS | Over 36 ms | Max | Underruns | Verdict |
+    |---|---|---|---|---|---|
+    | QoS | 197.6 | 0 | 19.9 ms | 0 | PASS |
+    | Default QoS | 172.7 | 1 | 53.7 ms | 0 | FAIL (over 50 ms) |
+
+    Two earlier default-QoS runs of the merge failed as well: 54.8 ms max,
+    and 42.7 ms max with 1 underrun. The stalls are rare, so one QoS run
+    supports the change but does not show they are gone.
+  - [ ] More QoS samples, a warm one included, and a 1.1.5 baseline. The
+    1.1.5 run of 2026-12-22 does not count: the game paused itself when its
+    window lost focus (the probe now prevents that).
 - [ ] **Raster worker pool** for whatever still falls back. Upstream reports
   "110 → 278 Mpx/s on four threads on an M4" with `RECOMP_RASTER_THREADS`.
   Confirm this build turns it on for macOS.
@@ -479,7 +496,8 @@ per-frame sync, uploads and vertex work (Phase 3).
     `[STALL]` report (process CPU, faults, page-ins, compression) and one
     `[STALL-T]` line per named `ma2.<role>` thread, with first and last
     stacks. The probe summary lists the reports; `RECOMP_STALL_WATCH=0`
-    turns it off. Next: catch the ~90 ms stall again and read its report.
+    turns it off and a number of ms (10 or more) sets another limit. Until
+    2026-12-22 it missed most stalls of 50-55 ms. Next: catch the ~90 ms stall again and read its report.
   - App Nap (a34acb9): while the window is open the host holds a
     user-initiated, latency-critical `NSProcessInfo` activity, so a hidden
     or background window no longer lets macOS coalesce timers and throttle
@@ -543,6 +561,11 @@ per-frame sync, uploads and vertex work (Phase 3).
   cost). Texture-cache misses now stay under 4 ms (Phase 4): the cold
   sample with row decoding (2026-12-14) passed at 260.2 unique FPS, max
   27.9 ms, worst 5 s p99 9.1 ms, with no slow work logged.
+
+  With upstream 1.2.7 merged (2026-12-22) the cold sample passes with the
+  game and pushbuffer threads at user-interactive QoS (Phase 6, Thread
+  placement): 197.6 unique FPS, max 19.9 ms, worst 5 s p99 13.2 ms, 0
+  underruns. The warm sample has not been repeated on 1.2.7.
 
   Frame contents are checked too (2026-12-14), without frame dumps or
   waits. With `RECOMP_PERF` (or `RECOMP_METAL_FINGERPRINT=1`; `=0` turns it
