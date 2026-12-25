@@ -660,6 +660,28 @@ int xbox_cs_waiters_dump(char *out, int cap)
     return o;
 }
 
+#if !defined(_WIN32)
+/* For a guest thread that is stopped rather than returning (kernel_bridge.c): the threads queued on its
+ * locks could otherwise never reach their own stop. */
+int xbox_RtlReleaseOwnedCriticalSections(void)
+{
+    DWORD self = GetCurrentThreadId();
+    int released = 0;
+    AcquireSRWLockShared(&g_cs_table_lock);
+    for (size_t i = 0; i < g_cs_slot_count; i++) {
+        XBOX_CS_SLOT* slot = &g_cs_chunks[i / XBOX_CS_CHUNK][i % XBOX_CS_CHUNK];
+        if (slot->owner_tid != self) continue;   /* only this thread writes its own id here */
+        released++;
+        for (long depth = slot->depth; depth > 0; depth--) {
+            xbox_cs_clear_owner(&slot->cs);
+            LeaveCriticalSection(&slot->cs);
+        }
+    }
+    ReleaseSRWLockShared(&g_cs_table_lock);
+    return released;
+}
+#endif
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
     int waiter;

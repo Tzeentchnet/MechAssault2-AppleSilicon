@@ -386,6 +386,7 @@ typedef struct w32_object {
     int             fd;
     SIZE_T          map_size;
     char           *file_path;
+    void          (*file_closed)(void);
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -427,6 +428,7 @@ static void obj_release(w32_object *o)
     if (o->kind == K_FILE) {
         if (o->fd >= 0) close(o->fd);
         free(o->file_path);
+        if (o->file_closed) o->file_closed();
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
     } else if (o->kind == K_WAITABLE_TIMER) {
@@ -457,6 +459,12 @@ const char *w32_handle_path(HANDLE h)
 {
     w32_object *o = (w32_object *)h;
     return (o && o->kind == K_FILE) ? o->file_path : NULL;
+}
+
+void w32_handle_on_close(HANDLE h, void (*closed)(void))
+{
+    w32_object *o = (w32_object *)h;
+    if (o && o->kind == K_FILE) o->file_closed = closed;
 }
 
 BOOL CloseHandle(HANDLE h)
@@ -492,6 +500,12 @@ static void deadline_from_ms(DWORD ms, struct timespec *ts)
     ts->tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
 }
+
+/* How long a thread with a stop callback blocks before it asks again. */
+#define STOP_POLL_MS 50
+static __thread int (*t_stop_due)(void);
+
+VOID Win32CompatSetThreadStop(int (*due)(void)) { t_stop_due = due; }
 
 /* Run any pending user-APCs for the calling thread. Returns count run. */
 static int drain_apcs(void)
@@ -559,6 +573,7 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         default:       ready = 1; break;
         }
         if (ready) break;
+        if (t_stop_due && ms && t_stop_due()) { result = WAIT_FAILED; break; }
 
         /* An armed timer has its own deadline. Waiting on the caller's alone
          * would sleep straight past the due time, so take whichever comes
@@ -569,6 +584,11 @@ static DWORD wait_single(w32_object *o, DWORD ms)
             (!timed || timespec_before(&o->waitable_due_time, &ts))) {
             until = o->waitable_due_time;
             bounded = 1;
+        }
+        if (t_stop_due) {
+            struct timespec poll;
+            deadline_from_ms(STOP_POLL_MS, &poll);
+            if (!bounded || timespec_before(&poll, &until)) { until = poll; bounded = 1; }
         }
         int rc = bounded ? pthread_cond_timedwait(&o->cond, &o->lock, &until)
                          : pthread_cond_wait(&o->cond, &o->lock);
@@ -644,6 +664,7 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                 (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
                 return WAIT_TIMEOUT;
         }
+        if (t_stop_due && ms && t_stop_due()) return WAIT_FAILED;
         usleep(1000);
     }
 }
@@ -952,6 +973,14 @@ DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
 VOID Sleep(DWORD ms)
 {
     if (ms == 0) { sched_yield(); return; }
+    if (t_stop_due && ms > STOP_POLL_MS) {
+        ULONGLONG end = GetTickCount64() + ms, now;
+        while (!t_stop_due() && (now = GetTickCount64()) < end) {
+            ULONGLONG left = end - now;
+            usleep((useconds_t)(left < STOP_POLL_MS ? left : STOP_POLL_MS) * 1000u);
+        }
+        return;
+    }
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) { }
 }

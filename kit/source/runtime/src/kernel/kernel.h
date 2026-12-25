@@ -531,6 +531,14 @@ void xbox_kernel_bridge_init(void);
 /* Stop and join bridge-owned workers that can execute generated code or touch
  * guest memory. Call before sealing POSIX MMIO producers. */
 int xbox_kernel_bridge_quiesce(void);
+#if !defined(_WIN32)
+/* Marks the calling thread as the guest's game thread (on = 1) so a requested stop (platform/guest_stop.h)
+ * ends it: at the edge of an outermost kernel call it calls ExitProcess(0), whose handler must not return.
+ * Pass 0 on the same thread once the guest has ended. */
+void xbox_kernel_set_game_thread_stop(int on);
+/* Leaves every guest critical section the calling thread still holds; returns how many. */
+int xbox_RtlReleaseOwnedCriticalSections(void);
+#endif
 
 /**
  * Per-title kernel ordinal remap.
@@ -581,6 +589,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 /* Read the exact host path of an open guest file token without consuming it. */
 BOOL xbox_bridge_file_path(uint32_t token,xbox_host_char *path,DWORD capacity);
 BOOL xbox_path_is_partition_device(const char* xbox_path);
+#if !defined(_WIN32)
+/* TRUE for a host path inside the title's or the user's saved data (not the cache partitions). */
+BOOL xbox_path_is_save(const char* host_path);
+#endif
 
 /* Optional: a project sets this to see the guest paths the kernel translates
  * (for example to print who opened a file). NULL by default; called before the

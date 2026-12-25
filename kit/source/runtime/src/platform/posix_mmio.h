@@ -42,6 +42,9 @@ int xbox_PosixMmioFault(void *context, const void *fault_address);
  * to tear down until all registrations are gone. Only after Stop succeeds may
  * the caller destroy the APU and release guest memory. */
 int xbox_PosixMmioSealProducers(void);
+/* After sealing: waits up to timeout_ms for the registrations that are left, usually a device interrupt that
+ * was already running guest code. Returns 1 when none is left and the devices may be torn down. */
+int xbox_PosixMmioWaitProducers(unsigned timeout_ms);
 int xbox_PosixMmioBeginShutdown(void);
 int xbox_PosixMmioStop(void);
 

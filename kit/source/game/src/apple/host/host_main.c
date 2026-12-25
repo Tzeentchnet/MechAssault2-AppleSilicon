@@ -236,11 +236,20 @@ int main(int argc, char **argv)
 cleanup:
     if (worker_started) {
         ma2_host_log_event(&log, MA2_LOG_STOP_REQUESTED);
+#if MA2_GUEST_ENABLED
+        if (guest_mode) ma2_guest_request_stop();
+#endif
         if (!ma2_host_worker_stop(&worker) || !ma2_host_worker_join(&worker)) {
             ma2_host_log_event(&log, MA2_LOG_WORKER_FAILURE);
             /* The worker may still touch the window or other resources. */
             _Exit(1);
         }
+#if MA2_GUEST_ENABLED
+        if (guest_mode && !ma2_guest_is_down(guest)) {
+            ma2_host_log_event(&log, MA2_LOG_WORKER_FAILURE);
+            _Exit(1);   /* as above: guest threads still run */
+        }
+#endif
         Ma2HostWorkerSnapshot snapshot;
         if (!ma2_host_worker_snapshot(&worker, &snapshot) ||
             snapshot.state != MA2_WORKER_JOINED || snapshot.initialization_result != 0 ||

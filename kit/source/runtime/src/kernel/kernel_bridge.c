@@ -35,6 +35,9 @@
 #if defined(__aarch64__) && !defined(_WIN32)
 #include "../platform/posix_mmio.h"
 #endif
+#if !defined(_WIN32)
+#include "../platform/guest_stop.h"
+#endif
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -455,6 +458,7 @@ static volatile LONG g_thread_call_count = 0;
 /* Set on threads this bridge spawned; see PsTerminateSystemThread. */
 static RECOMP_TLS int g_is_spawned_thread = 0;
 static RECOMP_TLS int g_thread_mmio_registered = 0;
+static RECOMP_TLS int t_dispatch_depth;   /* kernel calls this thread is inside */
 
 /* This thread's simulated stack, so both exits can give it back. Thread-local
  * for the obvious reason, and needed at all because the common exit is
@@ -468,6 +472,16 @@ struct bridge_thread_start {
 };
 
 static void bridge_write_handle(uint32_t handle_va, HANDLE h);
+
+/* The dispatch depth at which this thread's own guest code runs. Not always 0: the title's first
+ * PsCreateSystemThreadEx runs the whole game inside that call. Returns the depth it replaces. */
+static RECOMP_TLS int t_guest_depth;
+static int guest_stop_nest(int depth)
+{
+    int outer = t_guest_depth;
+    t_guest_depth = depth;
+    return outer;
+}
 
 static void bridge_run_thread_inline(recomp_func_t fn, uint32_t ctx1,
                                      uint32_t ctx2)
@@ -492,6 +506,12 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     recomp_func_t fn = s->fn;
     uint32_t ctx1 = s->ctx1, ctx2 = s->ctx2;
 
+#if !defined(_WIN32)
+    if (!xbox_GuestWorkerEnter()) {   /* the guest is gone, and its memory may be too */
+        free(s);
+        return STATUS_UNSUCCESSFUL;
+    }
+#endif
     pc_thread_role_enter(PC_ROLE_GUEST);   /* T1-0: registry only (no-op policy until T1-5) */
 
     /* Own register set (RECOMP_TLS), own simulated stack -- and own TIB.
@@ -516,13 +536,20 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
         xbox_HeapFree(g_fs_base);
         g_fs_base = XBOX_TIB_MAIN;
         pc_thread_role_leave();
+        xbox_GuestWorkerLeave();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     g_thread_mmio_registered = mmio_started;
 #endif
 
     guest_cpu_join();
+#if !defined(_WIN32)
+    Win32CompatSetThreadStop(xbox_GuestStopDue);
+#endif
     bridge_run_thread_inline(fn, ctx1, ctx2);
+#if !defined(_WIN32)
+    Win32CompatSetThreadStop(NULL);
+#endif
     guest_cpu_part();
 
     fprintf(stderr, "  [KERNEL] worker thread returned (eax=0x%08X)\n", g_eax);
@@ -538,8 +565,61 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     xbox_HeapFree(g_fs_base);
     g_fs_base = XBOX_TIB_MAIN;
     pc_thread_role_leave();   /* T1-0 registry */
+#if !defined(_WIN32)
+    xbox_GuestWorkerLeave();
+#endif
     return 0;
 }
+
+/* Ends a spawned guest thread from inside a kernel call, giving back what bridge_thread_main would have
+ * on a return. */
+static void bridge_exit_worker(uint32_t exit_status)
+{
+#if defined(__aarch64__) && !defined(_WIN32)
+    if (g_thread_mmio_registered && !xbox_PosixMmioUnregisterThread()) abort();
+    g_thread_mmio_registered = 0;
+#endif
+    xbox_FreeThreadStack(g_thread_stack_top);
+    g_thread_stack_top = 0;
+    xbox_HeapFree(g_fs_base);
+    g_fs_base = XBOX_TIB_MAIN;
+    guest_cpu_part();
+    pc_thread_role_leave();   /* T1-0 registry */
+#if !defined(_WIN32)
+    xbox_GuestWorkerLeave();
+#endif
+    ExitThread(exit_status);
+}
+
+#if !defined(_WIN32)
+static RECOMP_TLS int t_game_thread;   /* xbox_kernel_set_game_thread_stop */
+
+void xbox_kernel_set_game_thread_stop(int on)
+{
+    t_game_thread = on;
+    t_dispatch_depth = 0;              /* ExitProcess may have left from inside a kernel call */
+    t_guest_depth = 0;
+    Win32CompatSetThreadStop(on ? xbox_GuestStopDue : NULL);
+}
+
+/* Either side of every kernel call: a guest thread leaves here once a stop is due. Only between the
+ * thread's own guest code and its outermost kernel call, where no bridge or runtime lock is held, and not
+ * at raised IRQL, where it may own the dispatch lock. Does not return if it stops the thread. */
+static void guest_stop_point(void)
+{
+    if (!g_is_spawned_thread && !t_game_thread) return;
+    if (t_dispatch_depth != t_guest_depth || xbox_KeGetCurrentIrql() >= DISPATCH_LEVEL) return;
+    if (!xbox_GuestStopDue()) return;
+    Win32CompatSetThreadStop(NULL);
+    int locks = xbox_RtlReleaseOwnedCriticalSections();
+    fprintf(stderr, "  [KERNEL] %s thread stopped (guest locks released: %d)\n",
+            g_is_spawned_thread ? "worker" : "game", locks);
+    fflush(stderr);
+    if (g_is_spawned_thread) bridge_exit_worker(0);
+    guest_cpu_part();
+    ExitProcess(0);
+}
+#endif
 
 static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
                                   uint32_t ctx2, uint32_t stack_top,
@@ -635,7 +715,9 @@ static void bridge_PsCreateSystemThreadEx(void)
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context2;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context1;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
+                int outer = guest_stop_nest(t_dispatch_depth);
                 fn();
+                guest_stop_nest(outer);
                 g_esp = saved_esp;
                 fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: main thread returned (g_eax=0x%08X)\n", g_eax);
                 fflush(stderr);
@@ -2380,17 +2462,7 @@ static void bridge_PsTerminateSystemThread(void)
         /* The normal exit for a worker, and therefore the one that has to
          * return the stack -- ExitThread never comes back to bridge_thread_main
          * to do it. */
-#if defined(__aarch64__) && !defined(_WIN32)
-        if (g_thread_mmio_registered && !xbox_PosixMmioUnregisterThread()) abort();
-        g_thread_mmio_registered = 0;
-#endif
-        xbox_FreeThreadStack(g_thread_stack_top);
-        g_thread_stack_top = 0;
-        xbox_HeapFree(g_fs_base);
-        g_fs_base = XBOX_TIB_MAIN;
-        guest_cpu_part();
-        pc_thread_role_leave();   /* T1-0 registry */
-        ExitThread(exit_status);
+        bridge_exit_worker(exit_status);
     }
 }
 
@@ -8938,7 +9010,9 @@ static void bridge_PsCreateSystemThread(void)
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context2;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = start_context1;
                 g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
+                int outer = guest_stop_nest(t_dispatch_depth);
                 fn();
+                guest_stop_nest(outer);
                 g_esp = saved_esp;
             } else {
                 const char *inline_workers = getenv("RECOMP_WORKERS");
@@ -10506,7 +10580,6 @@ static CRITICAL_SECTION g_guest_cpu;
 static int g_guest_cpu_on = -1;
 static RECOMP_TLS int t_guest_thread;     /* this host thread runs a guest thread */
 static RECOMP_TLS int t_guest_held;       /* and holds the guest CPU */
-static RECOMP_TLS int t_dispatch_depth;
 
 static int guest_cpu_enabled(void)
 {
@@ -10544,6 +10617,9 @@ void guest_cpu_part(void)
  * call. */
 static void kernel_thunk_dispatch(void)
 {
+#if !defined(_WIN32)
+    if (xbox_GuestStopRequested()) guest_stop_point();
+#endif
     int held = t_guest_held;
     if (held) {                        /* let other guest threads run meanwhile */
         t_guest_held = 0;
@@ -10552,6 +10628,9 @@ static void kernel_thunk_dispatch(void)
     t_dispatch_depth++;
     kernel_thunk_dispatch_body();
     t_dispatch_depth--;
+#if !defined(_WIN32)
+    if (xbox_GuestStopRequested()) guest_stop_point();   /* also ends a wait the stop cut short */
+#endif
     /* Back to guest code: take the CPU again. Only at the outermost call --
      * a guest callback a bridge runs (an APC) returns into the bridge, not to
      * the thread's own code -- and only if the thread still exists as one. */

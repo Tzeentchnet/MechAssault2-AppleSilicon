@@ -157,6 +157,8 @@ BOOL  DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc,
 HANDLE      w32_open_handle(int fd, const char *host_path);
 int         w32_handle_fd(HANDLE h);
 const char *w32_handle_path(HANDLE h);
+/* Called once, when the last handle on this file is closed. */
+void        w32_handle_on_close(HANDLE h, void (*closed)(void));
 
 /* ---- Events ----------------------------------------------------------- */
 HANDLE CreateEventA(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, BOOL initialState, LPCSTR name);
@@ -255,6 +257,9 @@ typedef VOID (*WIN32_COMPAT_EXIT_HANDLER)(UINT exitCode, PVOID context);
  * return; pass NULL to clear it before the thread exits. */
 VOID  Win32CompatSetExitProcessHandler(WIN32_COMPAT_EXIT_HANDLER handler,
                                        PVOID context);
+/* While `due` returns nonzero, waits and sleeps on the calling thread end early: a wait returns
+ * WAIT_FAILED. Polls (a zero timeout) are not affected. NULL, the default, turns it off. */
+VOID  Win32CompatSetThreadStop(int (*due)(void));
 VOID  ExitProcess(UINT exitCode);
 BOOL  IsDebuggerPresent(void);
 VOID  DebugBreak(void);

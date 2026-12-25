@@ -27,6 +27,7 @@ const char *xbox_log_pathw(const wchar_t *path, char *out, size_t size);
 void xbox_log_redact(char *text, size_t size);
 
 #if !defined(_WIN32)
+#include "../platform/guest_stop.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -2082,17 +2083,22 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         }
     }
 
-    int fd;
+    int fd, saving = 0;
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             mkdir(host_path, 0755);   /* EEXIST is fine */
         fd = open(host_path, O_RDONLY | O_DIRECTORY);
     } else {
-        fd = open(host_path, posix_open_flags(DesiredAccess, CreateDisposition), 0644);
+        int flags = posix_open_flags(DesiredAccess, CreateDisposition);
+        /* Before the open, which may truncate it: closing the game waits for this save (guest_stop.h). */
+        saving = (flags & O_ACCMODE) != O_RDONLY && xbox_path_is_save(host_path);
+        if (saving) xbox_GuestSaveOpened();
+        fd = open(host_path, flags, 0644);
     }
 
     if (fd < 0) {
         int e = errno;
+        if (saving) xbox_GuestSaveClosed();
         XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile FAILED: %s (errno=%d)", host_path, e);
         if (IoStatusBlock) {
             IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
@@ -2102,6 +2108,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
+    if (saving) w32_handle_on_close(*FileHandle, xbox_GuestSaveClosed);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;

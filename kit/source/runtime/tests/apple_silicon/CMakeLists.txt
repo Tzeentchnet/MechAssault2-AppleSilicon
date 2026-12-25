@@ -151,6 +151,15 @@ set_tests_properties(memory_dispatch PROPERTIES
     ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;RECOMP_HEADLESS=1"
     SKIP_RETURN_CODE 77)
 
+add_executable(guest_stop_test guest_stop_test.c)
+target_link_libraries(guest_stop_test PRIVATE xboxrecomp)
+foreach(_mode threads saves stuck-save)
+    add_test(NAME guest_stop_${_mode} COMMAND guest_stop_test ${_mode})
+    set_tests_properties(guest_stop_${_mode} PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;RECOMP_HEADLESS=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 30)
+endforeach()
+
 add_executable(framebuffer_host_test framebuffer_host_test.c generated_stubs.c)
 target_link_libraries(framebuffer_host_test PRIVATE xboxrecomp SDL2::SDL2)
 add_test(NAME framebuffer_host COMMAND framebuffer_host_test)

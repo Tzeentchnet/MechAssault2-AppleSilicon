@@ -842,4 +842,13 @@ translate:
     }
 }
 
+BOOL xbox_path_is_save(const char* host_path)
+{
+    size_t root = strlen(s_save_dir);
+    if (!s_initialized || !root || strncmp(host_path, s_save_dir, root) != 0)
+        return FALSE;
+    return strncmp(host_path + root, "/UserData/", 10) == 0 ||
+           strncmp(host_path + root, "/TitleData/", 11) == 0;
+}
+
 #endif /* _WIN32 */

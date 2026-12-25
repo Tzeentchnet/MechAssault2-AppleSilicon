@@ -7,6 +7,7 @@
 #include "apu.h"
 #include "ohci.h"
 #include "posix_mmio.h"
+#include "platform/guest_stop.h"
 #include "platform/win32_compat.h"
 #include "nv2a_metal.h"
 #include "platform/pc_frontend.h"
@@ -285,7 +286,14 @@ static int guest_shutdown(Ma2Guest *guest)
 {
     int safe = 1;
     int ok = 1;
-    if (guest->kernel_initialized && !xbox_kernel_bridge_quiesce()) {
+    /* The threads the game started outlive its main one, also when the game ended by itself. */
+    xbox_GuestStopRequest();
+    if (guest->kernel_initialized && !xbox_GuestStopJoinWorkers(2500)) {
+        fprintf(stderr, "[GUEST] game threads still running; guest memory stays mapped\n");
+        safe = 0;
+        ok = 0;
+    }
+    if (guest->kernel_initialized && safe && !xbox_kernel_bridge_quiesce()) {
         safe = 0;
         ok = 0;
     }
@@ -305,6 +313,16 @@ static int guest_shutdown(Ma2Guest *guest)
         !xbox_PosixMmioSealProducers()) {
         safe = 0;
         ok = 0;
+    }
+    if (guest->broker_started && safe && !xbox_PosixMmioDevicesMayTeardown()) {
+        /* A device interrupt was already running guest code when the producers were sealed. */
+        int finished = xbox_PosixMmioWaitProducers(500);
+        fprintf(stderr, "[GUEST] a device interrupt was running at the seal: %s\n",
+                finished ? "finished" : "still running");
+        if (!finished) {
+            safe = 0;
+            ok = 0;
+        }
     }
     if (guest->ohci_initialized) {
         if (!safe || !xbox_OhciShutdown()) {
@@ -356,7 +374,8 @@ static int guest_shutdown(Ma2Guest *guest)
         if (!ma2_metal_destroy(guest->metal)) ok = 0;
         guest->metal = NULL;
     }
-    if (guest->signals_installed) {
+    /* Guest threads that still run fault on every MMIO access: they need the handlers until the host exits. */
+    if (guest->signals_installed && safe) {
         if (!ma2_guest_signals_restore()) ok = 0;
         else guest->signals_installed = 0;
     }
@@ -385,6 +404,16 @@ void ma2_guest_destroy(Ma2Guest *guest)
     if (!guest) return;
     free(guest->xbe_data);
     free(guest);
+}
+
+void ma2_guest_request_stop(void)
+{
+    xbox_GuestStopRequest();
+}
+
+int ma2_guest_is_down(const Ma2Guest *guest)
+{
+    return !guest->memory_initialized && !guest->metal;
 }
 
 void ma2_guest_release_entry(Ma2Guest *guest)
@@ -530,13 +559,16 @@ int ma2_guest_run(Ma2HostWorker *worker, void *argument)
     if (!requested_exit) {
         guest->exit_scope = 1;
         Win32CompatSetExitProcessHandler(guest_exit_process, guest);
+        xbox_kernel_set_game_thread_stop(1);
         xbe_entry_point();
     }
+    int stopped = xbox_GuestStopRequested();
+    xbox_kernel_set_game_thread_stop(0);
     Win32CompatSetExitProcessHandler(NULL, NULL);
     guest->exit_scope = 0;
-    if (requested_exit)
+    if (requested_exit && !stopped)
         guest_log(guest, MA2_LOG_GUEST_REQUESTED_EXIT);
-    else
+    else if (!requested_exit)
         guest_log(guest, MA2_LOG_GUEST_RETURNED);
     int shutdown_ok = guest_shutdown(guest);
     if (!shutdown_ok) return -8;

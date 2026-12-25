@@ -234,6 +234,19 @@ typedef struct OverflowResult {
     uint32_t value;
 } OverflowResult;
 
+/* Registers, reports 1, and leaves a while after it is told to with a 2. */
+static void *late_producer(void *opaque)
+{
+    atomic_uint *step = opaque;
+    if (!xbox_PosixMmioRegisterThread()) return NULL;
+    atomic_store(step, 1);
+    if (!wait_at_least(step, 2)) return NULL;
+    sleep_ms(20);
+    atomic_store(step, 3);
+    xbox_PosixMmioUnregisterThread();
+    return NULL;
+}
+
 static void *overflow_thread(void *opaque)
 {
     OverflowResult *result = opaque;
@@ -748,6 +761,20 @@ int main(int argc, char **argv)
     CHECK(xbox_PosixMmioDevicesMayTeardown() && xbox_PosixMmioStop());
     CHECK(atomic_load(&device.publications) == 1 && atomic_load(&device.unpublications) == 1);
 
+    /* A producer still registered at the seal, as a device interrupt can be, holds the teardown until it leaves. */
+    CHECK(xbox_PosixMmioBrokerStart(fake_device, publish, unpublish, UINT64_C(20000000000)));
+    CHECK(xbox_PosixMmioBrokerBind((uintptr_t)window, window_size, &device));
+    atomic_uint late = 0;
+    pthread_t late_thread;
+    CHECK(!pthread_create(&late_thread, NULL, late_producer, &late));
+    CHECK(wait_at_least(&late, 1));
+    CHECK(xbox_PosixMmioSealProducers() && !xbox_PosixMmioWaitProducers(5));
+    atomic_store(&late, 2);
+    CHECK(xbox_PosixMmioWaitProducers(5000) && xbox_PosixMmioDevicesMayTeardown());
+    CHECK(!pthread_join(late_thread, NULL) && atomic_load(&late) == 3);
+    CHECK(xbox_PosixMmioBeginShutdown() && xbox_PosixMmioStop());
+    CHECK(xbox_PosixMmioWaitProducers(0));
+
     atomic_store(&allow_chain, 0);
     for (unsigned i = 0; i < 20; ++i) {
         CHECK(xbox_PosixMmioBrokerStart(fake_device, publish, unpublish, UINT64_C(20000000000)));
@@ -758,7 +785,7 @@ int main(int argc, char **argv)
         CHECK(xbox_PosixMmioUnregisterThread() && xbox_PosixMmioSealProducers());
         CHECK(xbox_PosixMmioBeginShutdown() && xbox_PosixMmioStop());
     }
-    CHECK(atomic_load(&device.publications) == 21 && atomic_load(&device.unpublications) == 21);
+    CHECK(atomic_load(&device.publications) == 22 && atomic_load(&device.unpublications) == 22);
     CHECK(!atomic_load(&device.wrong_thread) && !atomic_load(&context_errors));
     CHECK(fail_fast_test(&device));
     CHECK(munmap(window, window_size) == 0);

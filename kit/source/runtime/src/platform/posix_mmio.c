@@ -387,6 +387,15 @@ int xbox_PosixMmioDevicesMayTeardown(void)
     return ok;
 }
 
+int xbox_PosixMmioWaitProducers(unsigned timeout_ms)
+{
+    for (unsigned waited = 0; !xbox_PosixMmioDevicesMayTeardown(); ++waited) {
+        if (waited >= timeout_ms) return 0;
+        usleep(1000);
+    }
+    return 1;
+}
+
 int xbox_PosixMmioStop(void)
 {
     pthread_mutex_lock(&s_lifecycle);
@@ -697,6 +706,7 @@ int xbox_PosixMmioDevicesMayTeardown(void) { return 1; }
 int xbox_PosixMmioRegisterThread(void) { return 0; }
 int xbox_PosixMmioUnregisterThread(void) { return 0; }
 int xbox_PosixMmioSealProducers(void) { return 0; }
+int xbox_PosixMmioWaitProducers(unsigned timeout_ms) { (void)timeout_ms; return 1; }
 int xbox_PosixMmioBeginShutdown(void) { return 0; }
 int xbox_PosixMmioStop(void) { return 0; }
 int xbox_PosixMmioFault(void *context, const void *address)
