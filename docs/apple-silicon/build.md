@@ -259,9 +259,7 @@ x86-reference checks with CTest.
 
 On 2026-12-22, on upstream 1.2.7, the private guest built in Release and the
 runtime test project passed 43 of 43. The test project passed 43 of 43 again on
-2026-12-24, in a Debug build and without Metal's validation layers. Three of
-those tests cover the [clean quit](host.md#quitting), which isn't in this
-repository yet, so expect 40 here.
+2026-12-24, in a Debug build and without Metal's validation layers.
 
 The table below is the original record from the first complete build. On
 2026-11-21, using native arm64 macOS, Apple Clang, Release, SDL2 and OpenSSL:

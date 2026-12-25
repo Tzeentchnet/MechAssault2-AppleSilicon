@@ -395,13 +395,14 @@ performance-qualified.
    callbacks adopt this contract. Synthetic saturation tests and play in the
    real game exercise it.
 5. Prevent new guest threads and stop/join guest and executor producers. The
-   Apple guest's code for this isn't in the repository yet
-   ([host.md](host.md#quitting)). If a thread can't be stopped, keep the fault
-   handlers installed too, because it still needs them. Then require `mcpx_apu_quiesce(apu)` to park the APU frame/IRQ producer.
+   Apple guest does this with `xbox_GuestStopRequest` and
+   `xbox_GuestStopJoinWorkers` ([host.md](host.md#quitting)). If a thread can't be stopped, keep the fault
+   handlers installed too, because it still needs them. Then require
+   `mcpx_apu_quiesce(apu)` to park the APU frame/IRQ producer.
    Then call `xbox_PosixMmioSealProducers()` to prevent new registrations
-   while any already-registered interrupt finishes. Retry
-   `xbox_OhciShutdown()` until it succeeds; it refuses to stop or restore
-   pages while producers remain. A failed quiesce or shutdown requires
+   while any already-registered interrupt finishes, and wait for that with
+   `xbox_PosixMmioWaitProducers()`. Then call `xbox_OhciShutdown()`; it refuses
+   to stop or restore pages while producers remain. A failed quiesce or shutdown requires
    retaining the devices and memory, not resuming the guest.
 6. Call `xbox_PosixMmioBeginShutdown()` and `xbox_PosixMmioStop()`. Stop
    refuses while a producer remains, joins the broker, and unpublishes the
@@ -442,8 +443,8 @@ A CPU diagnostic replay that missed the 60-second policy reached
 ## Native synthetic validation
 
 The suite has grown since this record: on 2026-12-22 it passed **43/43**,
-including the Metal renderer, stall watcher and thread priority tests, and
-three guest-stop tests that aren't in the repository yet.
+including the Metal renderer, stall watcher, thread priority and guest-stop
+tests.
 [build.md](build.md#runtime-and-renderer-tests) has the current commands.
 What follows describes the original device and memory tests from November 2026.
 

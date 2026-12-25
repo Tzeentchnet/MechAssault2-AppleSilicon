@@ -164,11 +164,7 @@ worker. Kernel-created guest threads register independently.
 
 ### Quitting
 
-**Status:** written and unit-tested on 2026-12-22, but not yet tried in the real
-game and not in this repository yet. Until it is, closing the window during play
-exits with status 1 and logs `worker_failed`.
-
-With the change, closing the window, SIGINT and SIGTERM all follow the same
+Closing the window, a macOS Quit request, SIGINT and SIGTERM all follow the same
 path:
 
 1. The host calls `ma2_guest_request_stop`, then waits up to five seconds for
@@ -179,14 +175,24 @@ path:
    guest locks it holds. Blocked waits and sleeps on guest threads end early.
 3. Save files are written in place on macOS, so the stop waits for open ones to
    close, plus a quarter of a second for the next file of the same save. It
-   never waits longer than two seconds.
-4. The worker waits up to 2.5 seconds for the other guest threads, tears down
-   the devices, memory and renderer, and logs `guest_cleanup_passed`. The
-   process exits with status 0.
+   never waits longer than two seconds
+   ([guest_stop.c](../../kit/source/runtime/src/platform/guest_stop.c)).
+4. The worker waits up to 2.5 seconds for the other guest threads, and up to
+   half a second for a device interrupt that is still running guest code. It
+   then tears down the devices, memory and renderer, and logs
+   `guest_cleanup_passed`. The process exits with status 0.
 
 A thread that loops without making a kernel call can't be stopped this way.
 Guest memory and the fault handlers then stay in place, and the process ends
 with `worker_failed` and status 1.
+
+**Tested in the real game on 2026-12-24.** The first round quit during startup,
+the title menu, movies, a mission load, a fight, the pause menu, the Main Hub
+and a save. It ended cleanly in 35 of 36 runs, usually within 0.3 seconds. The
+one failure was a device interrupt running at the moment of teardown, which is
+why step 4 waits for it. After that fix 45 of 45 runs were clean: 44 at boot,
+the title menu or a movie, and one in the mission. The window was closed by
+script; clicking the real close button hasn't been tested.
 
 ## Paths, instance lock, and privacy
 

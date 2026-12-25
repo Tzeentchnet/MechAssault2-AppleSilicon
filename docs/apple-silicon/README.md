@@ -30,13 +30,13 @@ As of 2026-12-24, on upstream 1.2.7. [issues.md](issues.md) has the detail and
 | Area | Works | Missing or unproven |
 |---|---|---|
 | Game | Boots from a validated disc dump and plays the title menu, the Main Hub and the first mission, including quitting to the hub and going back in. | The rest of the campaign, bot matches and custom scenarios haven't been tried. |
-| Graphics | A Metal renderer that keeps everything on the GPU, at 1920x1080 and 16:9 by default, with nothing falling back to the CPU in those scenes. See [renderer.md](renderer.md). | Thin coloured lines around lamps and vehicles are unclassified. Scene loads freeze the picture for 0.2-0.5 s. |
-| Speed | On an M5, the 180-second first-mission run averages 198 FPS with no frame over 20 ms. | One run on 1.2.7, from a cold cache. The warm run hasn't been repeated, and no other Mac has been measured. |
+| Graphics | A Metal renderer that keeps everything on the GPU, at 1920x1080 and 16:9 by default, with nothing falling back to the CPU in those scenes. See [renderer.md](renderer.md). | Button prompts are sometimes misplaced or overlap their icon (AS-025). Thin coloured lines around lamps and vehicles are unclassified. Scene loads freeze the picture for 0.2-0.5 s. |
+| Speed | On an M5, the 180-second first-mission run averages 198 FPS from a cold cache and 206 FPS from a warm one, with no frame over 20 ms. | One run of each on 1.2.7. No other Mac has been measured. |
 | Input | Keyboard with `RECOMP_KEYBOARD=1`, in two [fixed layouts](settings.md#keyboard): number pad, or W/A/S/D. SDL controller mapping and hotplug pass synthetic tests. | The W/A/S/D layout and physical controllers haven't been tested in play. No rebinding, mouse aiming or keyboard prompts. |
 | Audio | The emulated Xbox audio chip plays through SDL and keeps real time. Its two sound programs run as native code when generation has made their [settings file](settings.md#threads-and-sound). | Nobody has checked it through speakers. Rare dropouts are possible. |
-| Movies | Play through the game's own decoder, or are skipped with `--safe-start`. | Some show white blocks. Upstream's FFmpeg player isn't ported. |
+| Movies | Play through the game's own decoder, or are skipped with `--safe-start`. | Some look corrupted, the startup ones included (AS-007). Upstream's FFmpeg player isn't ported. |
 | Memory and devices | Xbox memory on 16 KB pages, and trapped device registers decoded from arm64 instructions. See [runtime.md](runtime.md). | |
-| Quitting | A cooperative shutdown is written and passes its unit tests. | It hasn't been tried in the real game and isn't in this repository yet. Closing the window during play exits with an error status. |
+| Quitting | Closing the window, a macOS Quit request, SIGINT and SIGTERM all end the game cleanly, and a save in progress is finished first. See [host.md](host.md#quitting). | |
 | Settings and packaging | Environment variables only: [settings.md](settings.md). | No app bundle, installer, launcher or settings page. The scenario editor is Windows-only. |
 
 The runtime in this repository isn't a clean copy of one xboxrecomp release. It
@@ -53,7 +53,7 @@ is pinned to v0.18.0; read it before writing or importing a runtime fix.
 | AS2: Guest initialization | Done | A locally generated build loads the supported retail XBE, maps guest memory, initializes the kernel bridge, and reaches the guest entry point. |
 | AS3: First frame | Done | The game creates a window and presents a correct frame through a non-D3D11 path. |
 | AS4: Playable loop | In progress: the first mission can be controlled from the keyboard; a physical controller and save/restart are untested | Controller/keyboard input, storage, timing, and enough graphics work to enter and play a mission. |
-| AS5: Media parity | In progress: audio runs but hasn't been checked by ear; movies have white blocks | APU audio and required movie playback work with recoverable device errors. |
+| AS5: Media parity | In progress: audio runs but hasn't been checked by ear; movies can look corrupted | APU audio and required movie playback work with recoverable device errors. |
 | AS6: Distribution | Not started | A self-contained macOS app can be built locally; signing, notarization, updater/installer work, and editor support are tracked separately. |
 
 Passing a milestone requires a recorded command, host details, result, and a

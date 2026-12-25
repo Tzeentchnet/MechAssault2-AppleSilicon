@@ -6,14 +6,13 @@ active campaign missions**, with no CPU fallback in steady state.
 Where we are (2026-12-24, on `main`, with upstream 1.2.7 merged):
 
 - The bar is met at 1920×1080 on an M5, with nothing drawn by the CPU: title
-  menu 138 FPS (median), Main Hub 267 FPS, and first mission 198 FPS over
-  180 s of active play with no frame over 20 ms. The mission figure is one
-  cold run on 1.2.7. The menu and hub were measured on 1.1.5. Phase 7 has the
-  runs.
-- Still open: a warm mission sample on 1.2.7, rare long frames (Phase 6),
-  0.2–0.5 s freezes while a scene loads (Phase 7), sound checked on a real
-  output device, a clean quit tried in the real game, and everything after the
-  first mission.
+  menu 138 FPS (median), Main Hub 267 FPS, and first mission 198 FPS (cold)
+  and 206 FPS (warm) over 180 s of active play with no frame over 20 ms. The
+  mission figures are one run each on 1.2.7. The menu and hub were measured on
+  1.1.5. Phase 7 has the runs.
+- Still open: rare long frames (Phase 6), 0.2–0.5 s freezes while a scene
+  loads (Phase 7), sound checked by ear, misplaced button prompts, and
+  everything after the first mission.
 - [renderer.md](docs/apple-silicon/renderer.md) describes the renderer as it is
   now. The [issue register](docs/apple-silicon/issues.md) lists what is known to
   be broken.
@@ -141,8 +140,8 @@ How it got here, measured at 640×480 on 2026-12-12 and 2026-12-13:
     (`ma2_metal_open_cache`). At launch, before the executor starts, all of
     them begin compiling in the background, so later draws find them ready.
     The file is saved at most every ten seconds while it changes, and at
-    destroy. The regular saves matter because quitting never reached destroy;
-    a clean quit is written, but not yet tried in the real game or committed.
+    destroy. Until the clean quit (2026-12-24) quitting never reached destroy,
+    so the regular saves were the only ones.
     The file is written whole and renamed into place. A changed combiner shader source, a bad checksum or
     a malformed record makes the renderer ignore the file and replace it.
     `RECOMP_METAL_CACHE=0` turns it off; `metal_backend_shader_cache` checks
@@ -470,7 +469,8 @@ per-frame sync, uploads and vertex work (Phase 3).
     Two earlier default-QoS runs of the merge failed as well: 54.8 ms max,
     and 42.7 ms max with 1 underrun. The stalls are rare, so one QoS run
     supports the change but does not show they are gone.
-  - [ ] More QoS samples, a warm one included, and a 1.1.5 baseline. The
+  - [ ] More QoS samples and a 1.1.5 baseline. A warm one passed on
+    2026-12-24 (Phase 7). The
     1.1.5 run of 2026-12-22 does not count: the game paused itself when its
     window lost focus (the probe now prevents that).
 - [ ] **Raster worker pool** for whatever still falls back. Upstream reports
@@ -597,7 +597,9 @@ per-frame sync, uploads and vertex work (Phase 3).
   With upstream 1.2.7 merged (2026-12-22) the cold sample passes with the
   game and pushbuffer threads at user-interactive QoS (Phase 6, Thread
   placement): 197.6 unique FPS, max 19.9 ms, worst 5 s p99 13.2 ms, 0
-  underruns. The warm sample has not been repeated on 1.2.7.
+  underruns. The warm sample passed on 2026-12-24, with the clean quit in the
+  build: 205.8 unique FPS, max 18.4 ms, worst 5 s p99 10.3 ms, 0 underruns and
+  0 repeated frames. It ended with exit status 0.
 
   Frame contents are checked too (2026-12-14), without frame dumps or
   waits. With `RECOMP_PERF` (or `RECOMP_METAL_FINGERPRINT=1`; `=0` turns it

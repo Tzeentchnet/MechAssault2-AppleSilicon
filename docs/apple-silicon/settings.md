@@ -9,7 +9,8 @@ RECOMP_KEYBOARD=1 RECOMP_KEYBOARD_LAYOUT=pc \
   <private-build>/mechassault2_recomp_guest --safe-start
 ```
 
-`--safe-start` skips the movies. [host.md](host.md#launch-and-settings) covers
+`--safe-start` skips the movies, which can look corrupted on the Mac, the
+startup ones included. [host.md](host.md#launch-and-settings) covers
 the other command-line options, and
 [generation.md](generation.md#what-you-end-up-with) where `game_files` comes
 from.
