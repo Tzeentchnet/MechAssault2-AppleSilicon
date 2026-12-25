@@ -1,3 +1,4 @@
+#include "button_prompts.h"
 #include "bink_native.h"
 #include "bots/ma2_bot_api.h"
 #include "bots/ma2_bot_c7.h"
@@ -12,6 +13,38 @@
 #include <stdint.h>
 
 extern ptrdiff_t g_xbox_mem_offset;
+float pc_display_aspect(float original); /* platform/pc_frontend.h */
+
+/* In a widescreen view, put the button icons of the menu's forms (0: of the
+ * open dialogs) next to their captions. Runs on the game's menu thread. */
+static void align_button_prompts(uint32_t menu)
+{
+    uint8_t *guest = (uint8_t *)(uintptr_t)g_xbox_mem_offset;
+    if (!(pc_display_aspect(4.0f / 3.0f) > 4.0f / 3.0f + 1e-4f))
+        return;
+    if (menu) {
+        if (menu >= 0x10000u && menu < 0x03FFF000u)
+            ma2_button_prompts_align_forms(guest, MEM32(menu + 4), MEM32(menu + 8));
+        return;
+    }
+    uint32_t begin = MEM32(0x5240D0), end = MEM32(0x5240D4);
+    if (begin < 0x10000u || end > 0x03FFF000u || end < begin || end - begin > 4096u || (begin & 3u))
+        return;
+    for (uint32_t entry = begin; entry < end; entry += 4) {
+        uint32_t dialog = MEM32(entry);
+        if (dialog < 0x10000u || dialog >= 0x03FFF000u)
+            continue;
+        /* The name keyboard keeps its form in its owner, not in the dialog. */
+        uint32_t owner = MEM32(dialog + 0x1C), form = MEM32(dialog + 4);
+        if (form >= 0x10000u && form < 0x03FFF000u)
+            ma2_button_prompts_align(guest, MEM32(form + 0x38));
+        if (owner >= 0x10000u && owner < 0x03FFF000u && MEM32(owner) == 0x48F7D0u) {
+            form = MEM32(owner + 0x23C);
+            if (form >= 0x10000u && form < 0x03FFF000u)
+                ma2_button_prompts_align(guest, MEM32(form + 0x38));
+        }
+    }
+}
 
 int c7_on(const char *piece, const char *environment, const char *key, int fallback)
 {
@@ -464,8 +497,9 @@ uint32_t ma2_pc_localized(uint32_t identifier, uint32_t original)
 
 void ma2_pc_menu_pulse(uint32_t object, uint32_t vtable)
 {
-    (void)object;
     (void)vtable;
+    if (object)
+        align_button_prompts(object);
 }
 
 void ma2_pc_menu_selection(uint32_t object, uint32_t selected, int activated)
@@ -477,6 +511,7 @@ void ma2_pc_menu_selection(uint32_t object, uint32_t selected, int activated)
 
 void ma2_pc_modal_pulse(void)
 {
+    align_button_prompts(0);
 }
 
 uint32_t ma2_pc_prompt_text(uint32_t original)
@@ -497,8 +532,9 @@ void ma2_pc_submenu_result(uint32_t object, int result)
 
 int ma2_pc_submenu_update(uint32_t object, uint32_t vtable)
 {
-    (void)object;
     (void)vtable;
+    if (object)
+        align_button_prompts(object);
     return -1;
 }
 

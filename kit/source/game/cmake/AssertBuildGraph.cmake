@@ -177,7 +177,8 @@ function(ma2_assert_apple_graph)
         ma2_assert_link(mechassault2_recomp_guest ma2_game_core)
         ma2_assert_link(mechassault2_recomp_guest ma2_apple_metal)
         foreach(_source IN ITEMS src/recomp_manual.c src/ma2_tank_fixedstep.c
-            src/bots/ma2_bots_ui.c src/apple/guest/optional_contracts.c)
+            src/bots/ma2_bots_ui.c src/apple/guest/optional_contracts.c
+            src/apple/guest/button_prompts.c)
             ma2_assert_source(ma2_game_core "${_source}")
         endforeach()
         foreach(_source IN LISTS RECOMP_GEN_SOURCES)

@@ -45,9 +45,10 @@ The switches named here are listed in [settings.md](settings.md#renderer).
 
 Scene surfaces at least 640 guest pixels wide, and their depth buffers, are
 drawn at the render size: 1920x1080 by default. The game's camera and HUD widen
-to 16:9, or keep the original 4:3 view with `RECOMP_PRESERVE_ASPECT=0`. Data
-going back to guest RAM is reduced to guest size, and visibility counts are
-reported in guest pixels.
+to 16:9, or keep the original 4:3 view with `RECOMP_PRESERVE_ASPECT=0`. In
+widescreen, menu button icons are moved next to their captions (AS-025 in
+[issues.md](issues.md)). Data going back to guest RAM is reduced to guest size,
+and visibility counts are reported in guest pixels.
 
 The window letterboxes the frame. When the drawable is larger than the frame, a
 MetalFX spatial scaler enlarges it first; `RECOMP_METAL_UPSCALE=linear` uses a

@@ -331,7 +331,7 @@ else()
     if(MA2_GENERATED_DIR)
         list(APPEND MA2_PORTABLE_GAME_SOURCES
             src/recomp_manual.c src/ma2_tank_fixedstep.c src/bots/ma2_bots_ui.c
-            src/apple/guest/optional_contracts.c)
+            src/apple/guest/optional_contracts.c src/apple/guest/button_prompts.c)
     endif()
     add_library(ma2_game_core OBJECT ${MA2_PORTABLE_GAME_SOURCES} ${RECOMP_GEN_SOURCES})
     set_target_properties(ma2_game_core PROPERTIES EXCLUDE_FROM_ALL TRUE)

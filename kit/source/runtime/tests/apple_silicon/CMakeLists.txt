@@ -141,6 +141,11 @@ add_executable(frontend_movie_skip_test frontend_movie_skip_test.c)
 target_link_libraries(frontend_movie_skip_test PRIVATE platform)
 add_test(NAME frontend_movie_skip COMMAND frontend_movie_skip_test)
 
+set(_ma2_guest_sources "${CMAKE_CURRENT_SOURCE_DIR}/../../../game/src/apple/guest")
+add_executable(button_prompts_test button_prompts_test.c "${_ma2_guest_sources}/button_prompts.c")
+target_include_directories(button_prompts_test PRIVATE "${_ma2_guest_sources}")
+add_test(NAME button_prompts COMMAND button_prompts_test)
+
 add_executable(memory_dispatch_test memory_dispatch_test.c generated_stubs.c)
 target_link_libraries(memory_dispatch_test PRIVATE xboxrecomp)
 if(MA2_RUNTIME_TEST_INJECTION)
