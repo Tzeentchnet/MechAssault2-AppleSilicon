@@ -16,7 +16,7 @@ Crashes also leave a `crash-<number>.dmp` in `%LOCALAPPDATA%\MechAssault2\Logs`.
 
 ## Working on the code
 
-Start with [docs/building.md](docs/building.md). You need your own disc to build or test anything.
+Start with [docs/building.md](docs/building.md), or [docs/apple-silicon/](docs/apple-silicon/README.md) for the Mac build. You need your own disc to build or test anything.
 
 - Changes to translated game code go in as patch entries, made with `tools/make_patches.py`. See [docs/patches.md](docs/patches.md).
 - Keep the game logic original. A fix should be the smallest change that makes the PC build behave like the Xbox, or a clearly optional PC feature with a setting.

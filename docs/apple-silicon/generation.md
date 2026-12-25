@@ -2,8 +2,13 @@
 
 The generation workflow was validated on native macOS arm64 at MA2 source
 revision `5ecc611d18e20de1ab04313b0c50e453d8d63b29`, using the embedded
-toolkit without upgrading it. This is **not** evidence that the game builds or
-runs on macOS.
+toolkit without upgrading it. The game built from its output runs; see
+[build.md](build.md) for the next step.
+
+Upstream 1.2.7, merged on 2026-12-22, changes the generated code. Output from an
+older checkout doesn't match this one: generate again into a new directory, then
+make a new [ABI overlay](build.md#compile-a-private-generated-tree) and build
+directory. The table below records the original 1.1.5 validation.
 
 ## Result
 
@@ -18,7 +23,8 @@ runs on macOS.
 | Interrupted FastCode-state installer recovery and exact final replay | Pass |
 | Completed generation resume and repeat verification | Pass |
 | PC overlay manifest, cache marker, and stale-asset regeneration | Pass |
-| Native game build, installation, and packaging | Not supported yet |
+| Building the game | Done separately with CMake: [build.md](build.md) |
+| Installation and packaging | Not supported yet |
 
 The disc image, extracted assets, generated sources, state, and detailed logs
 remain in private session storage **outside the repository**. Logs and analysis
@@ -64,6 +70,23 @@ order. Missing or changed generated results are treated as stale on a
 subsequent generation run; interrupted patch replay keeps the existing
 recovery behavior. Missing, empty, or inconsistent generation manifests are
 rejected, not recreated.
+
+### What you end up with
+
+| Folder in `$PRIVATE_DEST` | What it is | Where it's used |
+|---|---|---|
+| `game_files` | Everything from the disc | `MA2_GAME_DIR` when you [run the game](settings.md) |
+| `pc_assets` | Files made from the disc, including the native sound settings, `dsp_params.ndsp` | Read by the game. Keep it next to `game_files`. |
+| `_work/toolkit/MechAssault2/src/recomp/gen` | The generated C code | `MA2_GENERATED_DIR` when you [build](build.md#compile-a-private-generated-tree). `--keep-work` is what keeps it. |
+
+`_work/toolkit/MechAssault2` also has a `game_files` folder, with little more
+than the executable in it. Don't point `MA2_GAME_DIR` there.
+
+`dsp_params.ndsp` is optional: if the last command can't make it, it says so and
+carries on, and the game plays its sound through a
+[slower interpreter](settings.md#threads-and-sound).
+
+### Text encoding and platform limits
 
 Generated translator and helper text uses UTF-8/CRLF to match the frozen base.
 FastCode inputs are explicitly normalized to LF and its output is checked

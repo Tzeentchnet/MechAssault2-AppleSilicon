@@ -12,29 +12,29 @@ Not affiliated with Microsoft, Day 1 Studios, the upstream project's author, or 
 
 ## Where it stands
 
-Tested on an M5 Mac at 1920×1080. The goal was 30 FPS or more in the menus and in missions, and that bar is now met by a wide margin:
+Tested on an M5 Mac at 1920×1080. The goal was 30 FPS or more in the menus and in missions, and that bar is now met by a wide margin. The mission figure is one run on upstream 1.2.7; the other two were measured on 1.1.5.
 
-| Scene | Median FPS |
+| Scene | FPS |
 |---|---|
 | Title menu | 138 |
-| First mission, 180 s of active play | 182 |
+| First mission, 180 s of active play | 198 |
 | Campaign hub (Main Hub) | 267 |
 
 What works:
 
 - The game boots from your own validated disc dump, plays through its startup sequence, and reaches the title menu, the campaign hub and the first mission.
-- In the first mission you have control: moving, turning the camera and firing all work. The mission and its 180-second runs have passed with no frames over 36 ms. Quitting to the hub and going back into the mission also works without shader-compile hitches.
+- In the first mission you have control: moving, turning the camera and firing all work. The latest 180-second run had no frame over 20 ms, though a rare longer one is still possible. Quitting to the hub and going back into the mission also works without shader-compile hitches.
 - Graphics are drawn entirely on the GPU through Metal, with no CPU fallback in the tested scenes. The original CPU renderer stays in as a reference (`RECOMP_PB_BACKEND=cpu`).
 - 16:9 widescreen at 1920×1080 by default, with the HUD widened to fit. `RECOMP_RENDER_WIDTH`/`RECOMP_RENDER_HEIGHT` change the size and `RECOMP_PRESERVE_ASPECT=0` keeps the original 4:3 view.
-- Compiled shaders are cached between launches in `~/Library/Caches/MechAssault2/`, so a scene doesn't stutter the second time you see it.
+- The game keeps a list of the shaders it has used in `~/Library/Caches/MechAssault2/` and compiles them at the next launch, so a scene doesn't stutter the second time you see it.
 - Code generation from your disc runs natively on the Mac, with the same checks as the Windows installer.
 
 What doesn't work yet:
 
-- **Input:** the keyboard uses the game's original layout (numpad 8/2 to move, J/L to turn, 3 to fire, Return for Start). Upstream's PC input layer isn't on the Mac yet: no rebinding, no mouse in the menus, no keyboard button prompts. Physical controllers go through SDL but haven't been tested in play.
+- **Input:** the keyboard has to be turned on with `RECOMP_KEYBOARD=1` and has two fixed [layouts](docs/apple-silicon/settings.md#keyboard). The default one moves with the number pad. `RECOMP_KEYBOARD_LAYOUT=pc` uses W/A/S/D instead, but hasn't been tried in the game yet. Upstream's PC input layer isn't on the Mac: no rebinding, no mouse aiming, no mouse in the menus, no keyboard button prompts. Physical controllers go through SDL but haven't been tested in play.
 - **Sound** runs through SDL and keeps time, but nobody has checked that it plays properly through speakers.
 - **Cutscenes** play through the game's own video decoder, and some show white blocks. Upstream's FFmpeg cutscene player hasn't been ported.
-- **Quitting** doesn't shut the game down cleanly yet.
+- **Quitting** by closing the window during play ends with an error status. A clean quit is written, but it hasn't been tried in the real game and isn't in this repo yet.
 - **Loading** a scene can freeze the picture for 0.2–0.5 s.
 - **Coverage:** only the first mission and the hub have been played. The rest of the campaign, bot matches and custom scenarios haven't been tried on the Mac.
 - **Startup:** now and then a launch stops at boot with a `Templates.mgf` disc error. Launching again fixes it.
@@ -59,7 +59,7 @@ You need an Apple Silicon Mac with Xcode or the Command Line Tools (including th
 1. Set up the Python environment: `tools/apple_silicon/setup.sh`.
 2. Generate the game code from your disc, outside this repository: [generation.md](docs/apple-silicon/generation.md).
 3. Configure and build `mechassault2_recomp_guest` against that generated code: [build.md](docs/apple-silicon/build.md).
-4. Run it against your validated game folder: [host.md](docs/apple-silicon/host.md#launch-and-settings).
+4. Run it against your validated game folder: [settings.md](docs/apple-silicon/settings.md) has the command, the controls and known launch problems.
 
 Keep the disc image, extracted files, generated code, logs and shader caches out of Git. The docs explain where each one goes.
 

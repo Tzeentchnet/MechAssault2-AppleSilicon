@@ -7,7 +7,8 @@ Two things can be built from this repository:
 2. **The game itself**, from your own disc: what the installer does on a player's PC. You need this to
    work on the game code.
 
-Everything runs on Windows 10/11 x64.
+Everything on this page runs on Windows 10/11 x64. To build the game natively on an Apple Silicon Mac, see
+[apple-silicon/build.md](apple-silicon/build.md).
 
 ## Prerequisites
 

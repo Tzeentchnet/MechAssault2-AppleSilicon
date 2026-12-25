@@ -1,26 +1,21 @@
 # Apple Silicon runtime and retail bring-up
 
-The native arm64 runtime now enters the generated retail executable, completes
-kernel, storage, audio, USB, and renderer initialization, and reaches the
-first campaign mission through the CPU NV2A reference executor and SDL
-presenter. The private guest also registers the first synchronous downstream
-Metal slice, with explicit CPU fallback for unsupported state. Scripted input
-has established active mission execution and verified keyboard-driven movement,
-camera, and fire responses after the player-control component replaces the menu
-component. The primary fragmented-geometry bug is fixed, and a matching retail
-A/B confirms the major purple-floor bands and widespread horizontal flecks are
-gone after the dependent texture-stage work. Thin coloured lines still need
-classification, lifted Bink output remains corrupt, CPU rendering remains
-roughly 1-2.5 FPS depending on scene and worker count, and physical
-controls/audio plus cooperative shutdown are unverified. This is not yet an
-accepted playable port or a complete Metal renderer. The work reconciles the
-MA2 runtime at
+This page covers the portable runtime under the game: memory, devices, audio,
+input, the renderer seam, and the rules a host must follow. The game now runs
+on it through the title menu, the Main Hub and the first mission. For the Metal
+renderer see [renderer.md](renderer.md), for switches
+[settings.md](settings.md), for open problems [issues.md](issues.md), and for
+measurements [ROADMAP.md](../../ROADMAP.md).
+
+The first version reconciled the MA2 runtime at
 [`5ecc611d18e20de1ab04313b0c50e453d8d63b29`](https://github.com/Mazillion/MechAssault2-PC-Recomp/commit/5ecc611d18e20de1ab04313b0c50e453d8d63b29)
 against the clean xboxrecomp v0.18.0 release at
 [`37b61d589168adee3680fabd51805ee81427bf07`](https://github.com/sp00nznet/xboxrecomp/commit/37b61d589168adee3680fabd51805ee81427bf07).
 See [baseline.md](baseline.md) for the frozen inventory and
 [upstream.md](upstream.md) for the upstream policy. No runtime directory or
-commit was copied wholesale or cherry-picked.
+commit was copied wholesale or cherry-picked. Upstream MA2 1.2.7 was merged on
+2026-12-22; [upstream.md](upstream.md#ma2-upstream-merges) lists what it changed
+on macOS.
 
 ## Provenance and adaptations
 
@@ -34,7 +29,7 @@ local files were reconciled with MA2's independently evolved implementation.
 | Trapped devices | `src/platform/mmio_decode_a64.h`, `src/apu/apu_mmio_hook.c`, `src/usb/ohci.c`, `src/usb/ohci.h` | Reconciled ARM64 decoding, APU/AC97/OHCI dispatch, OHCI register lanes and worker lifecycle, with MA2 DSP register and descriptor/report behavior retained. |
 | Audio | `src/apu/apu_sdl2.c`, `src/apu/CMakeLists.txt` | SDL queue implements MA2's existing `xa2_*` acceptance and wait contract; the VP/DSP monitor and software mixer remain authoritative. |
 | Input | `src/input/xinput_device.c`, `src/input/xinput_xbox.h`, `src/input/keyboard_sdl.c`, `src/input/input_map.c`, `src/input/input_map.h` | SDL physical-to-Xbox mapping and instance-ID hotplug are reconciled with MA2's frontend, bindings, capture, active-pad selection, disconnect pause, feedback policy, and OHCI report path. Upstream's optional generic remapping settings are not copied over MA2's binding system. |
-| Presentation | `src/video/fb_present.c`, `src/video/fb_present_sdl.c`, `src/video/CMakeLists.txt` | A main-thread SDL window and a bounded frame handoff are host primitives for a later reference presenter; they are not an NV2A implementation. |
+| Presentation | `src/video/fb_present.c`, `src/video/fb_present_sdl.c`, `src/video/CMakeLists.txt` | A main-thread SDL window and a bounded frame handoff are host primitives; they are not an NV2A implementation. The Metal renderer now presents most frames itself. |
 | Embedding | `CMakeLists.txt` | `XBOXRECOMP_BUILD_D3D8` defaults to `ON`; an embedder can set it `OFF` or supply an `xbox_d3d8` target before adding the runtime. |
 | Renderer contract | `src/kernel/nv2a_backend.h`, `src/kernel/nv2a_pb_exec.c`, `tests/nv2a_ffp_backend/nv2a_backend_fixture.c`, `tests/nv2a_ffp_backend/nv2a_backend_contract_test.c`, `tests/nv2a_ffp_backend/nv2a_present_sync_test.c` | A versioned, opt-in MA2 backend seam and synthetic fixture follow the renderer-neutral, host-owned presentation direction, but are **not ABI-compatible** with upstream's stage-0 contract. |
 
@@ -52,81 +47,16 @@ The relevant merged upstream directions are
 [#319](https://github.com/sp00nznet/xboxrecomp/pull/319). They are provenance
 and design references, not claims that those commits were applied verbatim.
 The open upstream Metal and D3D11 work in [upstream.md](upstream.md) remains
-prior art rather than copied implementation; the local downstream Metal slice
+prior art rather than copied implementation; the Metal renderer in this fork
 uses the MA2 backend contract.
 
-## Current retail execution boundary
+## Running the retail game
 
 The private `mechassault2_recomp_guest` target is a native arm64 Mach-O. It
 loads a validated owner-controlled retail directory, establishes the complete
 guest memory and generated ABI, starts the POSIX MMIO broker and devices, and
 enters the generated XBE on the off-main guest thread. Retail data, generated
 code, captures, symbols, and private logs remain outside Git.
-
-The CPU reference path and the initial Metal-plus-fallback path both produce
-changing 640x480 frames. Internal framebuffer readback has confirmed:
-
-- the Day 1 Studios logo;
-- the MechAssault 2: Lone Wolf title screen and `Press START` prompt;
-- the campaign hub and difficulty-selection dialog after deterministic
-  key actions delivered through the SDL host;
-- the campaign transition and mission-loading screen;
-- an active first-mission scene with characters, animation, audio processing,
-  and continuously changing frames;
-- the retail in-mission pause menu, including `Resume Game`, after the
-  cinematic route advances;
-- authoritative QueueFlip scanout alternating between the two expected
-  surfaces.
-
-Early image-only control gates were rejected. Full-height frames occurred
-inside the opening cinematic, and a later dark/cyan/green signature was an
-authored control-room transition rather than the HUD. The accepted gate uses
-`RECOMP_BOT_DIAG=1`: the frontend's original look component is recorded, and
-commands are withheld until the primary context calls the look path with a
-different, unlocked component. The matching capture has the complete pilot
-HUD and an active third-person player view.
-
-The bounded control route used the CPU oracle with eight opt-in raster workers.
-To finish the long opening under the diagnostic deadline, it disabled register
-combiners only while an owner-controlled flag existed. At the player-component
-transition the harness removed the flag, the executor reported that register
-combiners were restored at the next frame boundary, and the route waited before
-capturing input responses. The resulting full-shading sequence shows the pilot
-entering a forward stride, the camera rotating to a different side of the
-scene, and a bright green weapon discharge after fire. Consecutive checkpoints
-changed 20.6%, 94.6%, and 100.0% of pixels respectively; the firing checkpoint
-contained 1,114 bright-green pixels versus 311-353 in the preceding
-checkpoints. `close` was issued immediately after the sequence. The process
-returned the known cooperative-shutdown status 1 (`worker_stop_requested`
-followed by `worker_failed`), with no watchdog status 3. This establishes
-scripted player control, not physical-controller, audio, save/restart, or
-performance acceptance.
-
-The dotted diagonal geometry was caused by clipping only against positive W.
-The vertex-program epilogue already emits screen-space coordinates, so the
-executor now converts each position to `(x*w, y*w, z*w, w)`, clips against W
-and the homogeneous near-Z plane, then divides by W. A controlled
-`RECOMP_CLIP_NEAR_Z=0` A/B reproduced the streaks; the default near-Z path
-removed them from the same title frames. Triangle-strip winding was not the
-cause of those diagonal streaks, but it later proved to be a separate source
-of registered-fallback fragmentation: odd triangles now swap their first two
-vertices before software culling, matching hardware strip semantics.
-`RECOMP_CLIP_NEAR_Z=0` and `RECOMP_STRIP_ALT_WINDING=0` are diagnostic only.
-
-First frame, menus, mission loading, and active mission execution are
-established, but complete visual and behavioral parity are not. A native
-process sample also resolved the apparent post-title “GPU event hang”: the
-NV2A executor remained inside triangle rasterization while repeated telemetry
-showed DMA GET catching DMA PUT between frames. The title waits on the
-notification event at the device's `+0x1DCC` when the pushbuffer is full;
-NV097 software method 5 signals that event through the original miniport
-callback. The wait is valid backpressure, not a missing event. Removing the
-pathological near-plane slivers improved the settled title rate to about 1.15
-unique FPS. Rendering complete strips measures roughly 1.07-1.14 FPS in
-complex title/hub scenes; the first active-mission probe remained CPU-bound
-at roughly 1.18-1.41 FPS. A later corrected mission scene settled near
-1.37 FPS and 728-734 ms of draw work per frame in serial mode, far below the
-30 FPS target.
 
 ### Retail cache lifecycle
 
@@ -206,11 +136,27 @@ and logs failures.
 
 The SDL audio backend queues 48 kHz stereo signed 16-bit PCM produced by the
 existing MA2 DSP/VP and mixer. It starts after two real blocks, bounds the
-queue, and reports ready/timeout/device-or-stall failure to
-`xa2_wait_for_space`. `RECOMP_AUDIO_BUF_SAMPLES` accepts multiples of 256
-from 256 through 2048; `RECOMP_AUDIO_BUF_COUNT` accepts 2 through 8.
-Partial monitor blocks are discarded on restart. A failed SDL device is
-reported rather than silently replaced; recovery requires backend restart.
+queue (four 1024-sample buffers by default), and reports ready, timeout, or
+device-or-stall failure to `xa2_wait_for_space`. `RECOMP_AUDIO_BUF_SAMPLES`
+accepts multiples of 256 from 256 through 2048; `RECOMP_AUDIO_BUF_COUNT`
+accepts 2 through 8. Partial monitor blocks are discarded on restart. A failed
+SDL device is reported rather than silently replaced; recovery requires backend
+restart.
+
+Since upstream 1.2.7 the GP and EP programs can run as native code
+([src/apu/native](../../kit/source/runtime/src/apu/native/)) instead of through
+the DSP56300 interpreter. That needs `dsp_params.ndsp`, which
+[generation](generation.md#what-you-end-up-with) makes from the disc. At startup
+[guest_bootstrap.c](../../kit/source/game/src/apple/guest/guest_bootstrap.c)
+looks for it in the `pc_assets` folder next to `MA2_GAME_DIR`, unless
+`RECOMP_APU_DSP_PARAMS` already names a file. If the file is missing or invalid
+the interpreter runs, and only the private log says so.
+`RECOMP_APU_NATIVE_DSP=0` forces the interpreter.
+
+The APU and DSP threads run at user-interactive priority. At the default they
+were sometimes starved, which caused bursts of dropouts (`RECOMP_APU_QOS=0`
+restores it).
+
 On POSIX, guest-backed APU initialization fails unless the matching guest
 RAM and MCPX host alias are available; a null RAM pointer remains supported
 for unbacked synthetic use.
@@ -244,31 +190,32 @@ data. Optional `present_sync` prepares the selected surface; readback must
 complete into guest memory before the host snapshots QueueFlip's authoritative
 scanout. `flip` follows snapshot/dump and never owns the host window.
 
-The Apple guest now registers a synchronous offscreen Metal implementation by
-default; `RECOMP_PB_BACKEND=cpu` selects the CPU-only oracle. It supports
-masked pitched clears and transformed A8R8G8B8 triangles with Z16/Z24S8
-depth, blend, cull, and scissor state, plus supported 2D textures, register
-combiners, and shaded alpha tests. Unsupported texture or draw state,
-stencil tests, polygon offset, unsafe aliases, and unsupported formats decline
-before submission. Issued command or readback failures latch the backend and
-discard the frame rather than pretending the CPU can replay it.
+Optional callbacks added for the Metal renderer let a backend run vertex
+programs (`draw_program_indexed`), read guest vertex arrays (`draw_buffers`),
+answer `GET_REPORT` when the GPU finishes (`visibility_report`), and present a
+frame without a guest-memory copy (`present`). A backend that leaves them out
+gets the CPU path. The contract is not a promise of source or ABI compatibility
+with later upstream revisions.
 
-Retail telemetry confirms registration and correct presentation without a
-Metal failure. In the current title route, visibility counting and unsupported
-draw state keep every sampled draw on the CPU. The backend accepted and
-submitted the initial clear, but the executor's visibility-count gate prevented
-the approximately 2,793 batches per frame in the settled scene from invoking a
-Metal draw callback. This slice therefore establishes the contract and
-correctness boundary, not meaningful acceleration yet. `RECOMP_PERF=1` emits
-accepted/declined Metal operation and submission counters. The contract is not
-a promise of source or ABI compatibility with later upstream revisions.
+The Apple guest registers the [Metal renderer](renderer.md) by default;
+`RECOMP_PB_BACKEND=cpu` selects the CPU reference.
 
-Investigation of `SET_ZPASS_PIXEL_COUNT_ENABLE` confirms that the executor
-currently excludes registered hardware draws while counting is enabled, for
-both programmable and legacy batches. The CPU retains the 32-bit count and
-implements `CLEAR_REPORT_VALUE` and `GET_REPORT`; Metal has no counted-draw
-result path yet. Exact Metal visibility counting and its failure, fallback,
-and report-ordering tests remain unimplemented and unverified.
+## CPU reference renderer
+
+The CPU executor is what Metal output is compared with, and what draws anything
+Metal declines. This section records the faults found in it during bring-up in
+November 2026. Each fix has a regression test, and the switches named here are
+for diagnosis only.
+
+**Near-plane clipping.** Dotted diagonal geometry came from clipping only
+against positive W. The vertex-program epilogue already emits screen-space
+coordinates, so the executor converts each position to `(x*w, y*w, z*w, w)`,
+clips against W and the homogeneous near-Z plane, then divides by W.
+`RECOMP_CLIP_NEAR_Z=0` reproduces the fault.
+
+**Pushbuffer waits.** The title waits on the notification event at the device's
+`+0x1DCC` when the pushbuffer is full, and NV097 software method 5 signals it.
+That wait is normal backpressure, not a missing event.
 
 The CPU fallback also preserves NV2A type-2 colour surfaces in Morton order.
 These surfaces are render-to-texture inputs; clearing or rasterizing them
@@ -277,12 +224,7 @@ local executor now computes the swizzled extent for overlap validation, applies
 clear rectangles in Morton order, and uses the same address mapping for
 blending, colour masks, and pixel writes. `RECOMP_SWIZZLED_RT=0` remains a
 controlled comparison switch. A synthetic 64x64 target verifies both a
-partial clear and a two-triangle quad at their exact Morton indices. In a
-controlled retail comparison, campaign-hub captures 5 through 27 were
-byte-identical with the path enabled and disabled, and later dynamic mission
-frames retained the same qualitative corruption. This is a required
-title-independent correctness fix, but it is not the primary cause of the
-current MA2 artifacts.
+partial clear and a two-triangle quad at their exact Morton indices.
 
 A separate CPU-oracle comparison isolated the major fragmented-geometry
 failure. The CPU-only path rendered coherent mission characters, while merely
@@ -299,9 +241,7 @@ Texture addressing is also reconciled with the pinned upstream behavior.
 Mirror mode reflects alternating integer coordinate intervals, while BORDER
 sampling distinguishes the texture-format border-source bit from the
 programmed `SET_TEXTURE_BORDER_COLOR` value. Exact textured-quad regressions
-cover both behaviors. Corrected retail comparisons retained the remaining
-white blocks, establishing that these semantics were necessary but were not
-their source.
+cover both behaviors.
 
 An active-mission frame trace then exposed a CPU texture-shader gap. Twenty-four
 draws used programs `0x02621` or `0x22621`, whose stage sequence includes
@@ -351,11 +291,9 @@ remains serial by default: an earlier compatibility-event implementation
 regressed retail frame time, so `RECOMP_RASTER_THREADS` will not become a
 default optimization without a new controlled retail A/B.
 
-An initial four-worker retail route improved a representative first-mission
-passage from roughly 1.37 FPS serial to about 2.4-2.5 FPS, but the fixed
-wall-clock input schedule reached different cinematic frames and later dense
-shots fell below 1 FPS. The result proves useful parallel work but is not a
-hash-aligned acceptance A/B and does not justify changing the default.
+In the first mission the CPU renderer ran at about 1.4 FPS serially and 2.4-2.5
+FPS with four workers, so it is a reference for checking pictures, not a way to
+play.
 
 ### Movie decode boundary and safe skipping
 
@@ -369,8 +307,7 @@ near-plane geometry bugs.
 The repository has an FFmpeg-based native Bink implementation, but the Apple
 guest currently links no-op native decode/copy/release contracts. Playback
 therefore falls through to the lifted retail decoder, where an ARM64
-translation or media-copy defect remains possible. The current campaign
-milestone does not claim native movie playback.
+translation or media-copy defect remains possible.
 
 Safe-start instead rearms one request when each title/legal or attract/campaign
 movie screen initializes. The update consumes it only once, allowing the
@@ -388,8 +325,7 @@ asserted on every update made the Title/Legal player repeat its seek/stop path
 and alternate indefinitely between the Day 1 Studios logo and its fade. With
 per-lifecycle rearming, a 140-second scripted replay left that logo, traversed
 difficulty selection and mission loading, and reached an active first-mission
-scene without presenting the corrupted campaign movie. The run ended only at
-the scripted close and the already-known non-cooperative retail join failure.
+scene without presenting the corrupted campaign movie.
 
 ## POSIX MMIO signal contract and host handoff
 
@@ -456,11 +392,12 @@ performance-qualified.
    of the 32 slots for their concurrently executing IRQ threads. An IRQ that
    cannot register is not delivered on that attempt and is logged.
    The Apple guest worker, kernel-created guest threads, and APU/OHCI interrupt
-   callbacks now adopt this contract. Synthetic saturation tests and retail
-   startup through title rendering exercise it; cooperative post-entry shutdown
-   still needs proof.
-5. Prevent new guest threads, stop/join guest and executor producers, and
-   require `mcpx_apu_quiesce(apu)` to park the APU frame/IRQ producer.
+   callbacks adopt this contract. Synthetic saturation tests and play in the
+   real game exercise it.
+5. Prevent new guest threads and stop/join guest and executor producers. The
+   Apple guest's code for this isn't in the repository yet
+   ([host.md](host.md#quitting)). If a thread can't be stopped, keep the fault
+   handlers installed too, because it still needs them. Then require `mcpx_apu_quiesce(apu)` to park the APU frame/IRQ producer.
    Then call `xbox_PosixMmioSealProducers()` to prevent new registrations
    while any already-registered interrupt finishes. Retry
    `xbox_OhciShutdown()` until it succeeds; it refuses to stop or restore
@@ -502,19 +439,15 @@ A CPU diagnostic replay that missed the 60-second policy reached
 `guest_kernel_ready` and generated entry after the deadline was raised to
 120 seconds; no `SIGBUS` or `SIGSEGV` occurred.
 
-The CPU-reference presenter, private game host, generated arm64 integration,
-homogeneous near-plane fix, and initial Metal backend are active. Physical
-controller/audio testing, cooperative retail shutdown, campaign validation,
-remaining thin-line classification, native movie playback, and broad Metal
-state coverage remain. Scripted active mission entry, the in-mission pause
-menu, safe startup, and campaign movie transitions are established but do not
-satisfy the physical-control, save/restart, visual, or 1080p30 acceptance
-gates. SDL presentation is still only the host-owned final handoff; it is not
-the game renderer.
-
 ## Native synthetic validation
 
-The following ran on native macOS ARM64 with 16,384-byte host pages, Apple
+The suite has grown since this record: on 2026-12-22 it passed **43/43**,
+including the Metal renderer, stall watcher and thread priority tests, and
+three guest-stop tests that aren't in the repository yet.
+[build.md](build.md#runtime-and-renderer-tests) has the current commands.
+What follows describes the original device and memory tests from November 2026.
+
+These ran on native macOS ARM64 with 16,384-byte host pages, Apple
 Clang 21, CMake 4.4.4, SDL2-compat and OpenSSL 3. Tests use synthetic data
 and generated-hook stand-ins, not game data or generated game code.
 
@@ -557,7 +490,7 @@ strip-culling, mirror/border texture-addressing, dependent texture-stage, and
 POSIX parallel-raster tests. A frame-boundary combiner-gate regression disables
 the final combiner while a marker exists, removes the marker, and requires the
 exact dependent-stage output after the next flip; it then verifies the reverse
-transition as well. The current injected Release suite passes **30/30**. The
+transition as well. The
 swizzled test
 would fail if either clear or raster output were written row-major; the strip
 test would fail if odd triangles retained the old winding; the dependent-stage

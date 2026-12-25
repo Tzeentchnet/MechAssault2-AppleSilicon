@@ -1,15 +1,11 @@
 # Apple Silicon build and host graph
 
 The default macOS target builds a public-data native arm64 **host shell** with
-an SDL/AppKit window and synthetic worker. When the owner supplies a verified
-generated tree and private ABI overlay, the graph also builds
-`mechassault2_recomp_guest`, which links the generated game core and enters the
-validated retail XBE off the main thread. The private target now renders the
-title, campaign hub, and difficulty dialog through the initial Metal backend
-with explicit CPU fallback, or through the selectable CPU-only reference path.
-It reaches active first-mission execution and the retail pause menu, but
-player-controlled behavior and 1080p30 are not yet accepted. See [host.md](host.md) for
-lifecycle, privacy, launch, and renderer selection details.
+an SDL/AppKit window and synthetic worker. When you supply a verified generated
+tree and private ABI overlay, the graph also builds
+`mechassault2_recomp_guest`, which links the generated game code and runs the
+game. See [host.md](host.md) for lifecycle and launch details and
+[settings.md](settings.md) for controls and switches.
 
 ## Requirements
 
@@ -21,9 +17,34 @@ Homebrew dependencies. Configure checks that:
 - The host and selected architecture are arm64, and C, C++, Objective-C, and
   Objective-C++ use Apple Clang.
 - SDL2 and OpenSSL can link as arm64; Objective-C and Objective-C++ can link
-  AppKit, Foundation, QuartzCore, and Metal; `metal` and `metallib` are found.
+  AppKit, Foundation, QuartzCore, and Metal; the MetalFX framework, `metal` and
+  `metallib` are found.
 - The runtime's bundled D3D8 library is omitted. Requesting it, a missing
   tool, or Windows-only PC packaging is an error, not a fallback.
+
+### If CMake can't find the Metal compiler
+
+Recent Xcode versions install the Metal toolchain separately, and leave a stub
+that fails with `cannot execute tool 'metal' due to missing Metal Toolchain`.
+Install it with:
+
+```sh
+xcodebuild -downloadComponent MetalToolchain
+```
+
+If the error stays after that, as it does on the reference Mac, pass the real
+tools to CMake. The folder name contains a version, so look it up first:
+
+```sh
+ls -d /var/run/com.apple.security.cryptexd/mnt/*MetalToolchain*
+METAL_BIN="<that folder>/Metal.xctoolchain/usr/bin"
+# add to the cmake configure command:
+#   -DMA2_METAL_COMPILER="$METAL_BIN/metal"
+#   -DMA2_METALLIB_EXECUTABLE="$METAL_BIN/metallib"
+```
+
+The path changes when macOS updates the toolchain; configure again if a build
+stops finding it.
 
 ## Configure without game-derived inputs
 
@@ -51,13 +72,22 @@ in [host.md](host.md#launch-and-settings).
 ## Compile a private generated tree
 
 First use the existing verified generation, patch, and FastCode workflow with
-an owned, supported disc. Point `MA2_GENERATED_DIR` at its **existing**
-`src/recomp/gen` directory; do not copy it into this repository:
+an owned, supported disc ([generation.md](generation.md)). Point
+`MA2_GENERATED_DIR` at its **existing** `src/recomp/gen` directory; do not copy
+it into this repository. If you followed that page, it is
+`_work/toolkit/MechAssault2/src/recomp/gen` in your private destination. CMake
+only accepts a path ending in `recomp/gen`.
+
+The generated code must match this checkout. After merging an upstream release
+that changes it, as 1.2.7 did, generate it again and use a new overlay and build
+directory.
+
+Configure and build:
 
 ```sh
 SDL="$(brew --prefix sdl2-compat)"
 OPENSSL="$(brew --prefix openssl@3)"
-MA2_GENERATED_DIR="<outside-repository>/src/recomp/gen"
+MA2_GENERATED_DIR="<private destination>/_work/toolkit/MechAssault2/src/recomp/gen"
 MA2_PRIVATE_BUILD="<owner-only-outside-repository>/game-private-build"
 MA2_ABI_OVERLAY_DIR="<owner-only-outside-repository>/abi-overlay"
 umask 077
@@ -71,6 +101,19 @@ cmake -S kit/source/game -B "$MA2_PRIVATE_BUILD" -G Ninja \
 cmake --build "$MA2_PRIVATE_BUILD" \
   --target ma2_macos_core mechassault2_recomp_guest --parallel 3
 ```
+
+Configuring also makes the ABI overlay from the generated header and puts it in
+`MA2_ABI_OVERLAY_DIR`. To check a header without configuring, run that step by
+itself:
+
+```sh
+umask 077
+python3 kit/source/game/src/apple/abi/prepare_overlay.py \
+  --header "$MA2_GENERATED_DIR/recomp_types.h" \
+  --output-dir "$MA2_ABI_OVERLAY_DIR"
+```
+
+[settings.md](settings.md) has the command to start the game.
 
 The default `MA2_PATCH_DIR` is `kit/patches`; set it explicitly if using a
 separately located patch kit. CMake requires the shipped patch and FastCode
@@ -112,10 +155,9 @@ contain private code or local paths: keep them local and out of Git and reports.
 - `ma2_apple_host` is an interface for SDL2/AppKit/Foundation/QuartzCore
   dependencies. `ma2_host_shell` uses it and the existing SDL framebuffer host
   to own the window and presentation on the main thread.
-  `ma2_apple_metal` is the Apple-only offscreen NV2A backend. It compiles Metal
-  shaders at startup and synchronously reads accepted operations back to guest
-  memory; it does not own the window or drawable. Presentation remains
-  host-owned.
+  `ma2_apple_metal` is the [Metal renderer](renderer.md). It keeps surfaces on
+  the GPU and draws finished frames into the layer the host gives it; the host
+  still owns the window.
 - The default macOS build and the explicit `mechassault2_recomp` target produce
   the arm64 host executable. It does **not** link `ma2_game_core` or generated
   guest code even when a generated directory is configured. Unused guest-only
@@ -138,14 +180,15 @@ contain private code or local paths: keep them local and out of Git and reports.
 The private ABI audit classifies 90 contracts that were originally supplied by
 Windows-only host services, cinematic/diagnostic hooks, bot/scenario
 integration, settings/prompts, GUI integration, and native movie handling.
-The campaign-critical startup subset now has portable behavior. Remaining
-optional capabilities are disabled explicitly and logged; any unclassified
-omission still fails. Weak aliases and fake success stubs are not accepted.
+The subset the game needs to start and play has portable behavior. The rest
+(offline bots, custom scenarios, native movies, PC settings and prompts)
+answers as the original game would and is logged as disabled at startup; any
+unclassified omission still fails. Weak aliases and fake success stubs are not accepted.
 
 Guest register/XMM behavior, thread-local state, 16-bit guest strings,
 unaligned access, x87 rounding, stack wrap, and concurrent dispatch tracing are
-covered by the dedicated ABI suite. Compile success still does not start the
-guest, display a frame, or prove gameplay.
+covered by the dedicated ABI suite. A successful compile doesn't prove that the
+game runs.
 
 ## Focused tests
 
@@ -182,13 +225,46 @@ memory-dispatch fixture protects a contiguous allocation, releases and reuses
 it, and verifies host-page alignment, rounded size, restored write permission,
 and a successful write on large-page hosts.
 
+### Runtime and renderer tests
+
+The runtime has its own test project: devices, memory, audio queue, input,
+quitting, and the Metal renderer. It uses synthetic data only.
+
+```sh
+cmake -S kit/source/runtime/tests/apple_silicon \
+  -B _work/apple-silicon/runtime-tests -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix sdl2-compat)"
+cmake --build _work/apple-silicon/runtime-tests --parallel 8
+ctest --test-dir _work/apple-silicon/runtime-tests --output-on-failure
+```
+
+After changing the renderer, run them again with Metal's validation layers:
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+  ctest --test-dir _work/apple-silicon/runtime-tests --output-on-failure
+```
+
+Don't run the `host_process` test, or a second copy of the game, while the game
+is running: only one instance is allowed and it fails with `instance_busy`.
+
+### ABI tests
+
 The generated ABI suite is documented in [abi.md](abi.md). It registers
 native, ASan/UBSan, TSan, architecture, runtime-thread, UTF-16, and optional
 x86-reference checks with CTest.
 
 ## Sanitized validation record
 
-On 2026-11-21, using native arm64 macOS, Apple Clang, Release, SDL2 and OpenSSL:
+On 2026-12-22, on upstream 1.2.7, the private guest built in Release and the
+runtime test project passed 43 of 43. The test project passed 43 of 43 again on
+2026-12-24, in a Debug build and without Metal's validation layers. Three of
+those tests cover the [clean quit](host.md#quitting), which isn't in this
+repository yet, so expect 40 here.
+
+The table below is the original record from the first complete build. On
+2026-11-21, using native arm64 macOS, Apple Clang, Release, SDL2 and OpenSSL:
 
 | Check | Result |
 |---|---|
@@ -206,9 +282,5 @@ On 2026-11-21, using native arm64 macOS, Apple Clang, Release, SDL2 and OpenSSL:
 
 The plain `git diff --check` also reports pre-existing CRLF-as-whitespace
 diagnostics in runtime work outside this milestone. They were not changed.
-No Windows SDK/MSVC build, active campaign gameplay, correct 1080p output, or
-30 FPS acceptance run has been performed. Retail entry and post-title menu
-rendering are established. Homogeneous near-plane clipping removed the known
-diagonal streaks in a controlled A/B and raised the settled title path to about
-1.15 FPS, still far below real time. The initial Metal slice registers and
-presents correctly but current title draws remain on explicit CPU fallback.
+No Windows SDK/MSVC build has been made from this fork. Gameplay, 1080p and
+frame-rate results came later and are in [ROADMAP.md](../../ROADMAP.md).

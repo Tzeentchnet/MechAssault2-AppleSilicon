@@ -115,6 +115,6 @@ The private `mechassault2_recomp_guest` target now:
 4. enters the retail XBE only after memory, kernel, APU, OHCI, dispatch, TLS,
    and guest stack initialization succeeds.
 
-That implementation now reaches changing title/menu frames. The ABI milestone
-alone still does not establish renderer correctness, audible output, active
-gameplay, cooperative shutdown, or frame-rate acceptance.
+The game now runs on it through the first mission; [README.md](README.md#current-state)
+has the current state. The ABI suite itself says nothing about rendering, sound
+or speed.

@@ -23,12 +23,13 @@ does not by itself prove that its complete workflow works on macOS.
 ## Native Apple Silicon setup
 
 The setup below is for native macOS arm64, not an x86 shell under Rosetta. It
-needs Xcode or the Command Line Tools, Git, Homebrew, CMake 3.20 or newer, and
-the Homebrew formulae `python@3.13`, `pkgconf`, `sdl2-compat`, `libepoxy`, and
-`openssl@3`. Check the preinstalled formulae with:
+needs Xcode or the Command Line Tools, the
+[Metal toolchain](build.md#if-cmake-cant-find-the-metal-compiler), Git,
+Homebrew, CMake 3.20 or newer, Ninja, and the Homebrew formulae `python@3.13`,
+`pkgconf`, `sdl2-compat`, `libepoxy`, and `openssl@3`. Check the preinstalled formulae with:
 
 ```sh
-brew list --versions python@3.13 cmake pkgconf sdl2-compat libepoxy openssl@3
+brew list --versions python@3.13 cmake ninja pkgconf sdl2-compat libepoxy openssl@3
 ```
 
 If any are missing, install only those prerequisites before running the
@@ -36,7 +37,7 @@ scripts; for example, the following installs the complete prerequisite set:
 
 ```sh
 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
-  brew install python@3.13 cmake pkgconf sdl2-compat libepoxy openssl@3
+  brew install python@3.13 cmake ninja pkgconf sdl2-compat libepoxy openssl@3
 ```
 
 The scripts do **not** run `brew install` or otherwise install system packages.
@@ -110,10 +111,9 @@ cmake -S kit/source/runtime -B _work/apple-silicon/local-runtime \
   -DOPENSSL_CRYPTO_LIBRARY="$OPENSSL/lib/libcrypto.dylib"
 ```
 
-This configures the local runtime; it does **not** prove that the entire runtime
-or game compiles, links, or runs. FFmpeg remains a separate future requirement
-for the game's native movie path, subject to the existing licensing and
-dependency-verification rules. The trimmed local toolkit also does not contain
+This configures only the runtime; [build.md](build.md) builds the game. FFmpeg
+remains a separate future requirement for the game's native movie path, subject
+to the existing licensing and dependency-verification rules. The trimmed local toolkit also does not contain
 the historical `tools/macos/setup.sh`; the current upstream script has different
 side effects and is not run here. See [upstream.md](upstream.md).
 
@@ -157,6 +157,58 @@ none was installed. Shell syntax was checked with `bash -n`. No Rosetta receipt
 was found, but that alone does not establish whether Rosetta is installed.
 Upstream's container-based 32-bit x86 conformance suite was **not run** and
 requires additional tooling/images.
+
+## Measuring performance
+
+[perf_probe.sh](../../tools/apple_silicon/perf_probe.sh) starts the private
+guest, plays it with scripted input and writes `summary.txt` with frame rate,
+frame pacing, GPU time, declined draws, audio dropouts and a pass/fail verdict.
+`perf_probe.sh --help` lists every option.
+
+```sh
+# Title menu, 40 seconds
+SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy caffeinate -dimu \
+  tools/apple_silicon/perf_probe.sh \
+  --guest "<private-build>/mechassault2_recomp_guest" \
+  --game-dir "<private destination>/game_files" \
+  --out "<new private folder>" --seconds 40 --startup-limit 120 < /dev/null
+
+# First mission, 180 seconds of play: the acceptance run
+#   add: --mission --active --seconds 180 --control-limit 420
+# Mission, quit to the hub, and back in
+#   add: --mission --active --seconds 60 --round-trip 60
+```
+
+It passes when all of these hold during the measured time: at least 29.5 new
+frames a second, at most 1% of frames over 36 ms, none over 50 ms, nothing
+drawn by the CPU, and no audio dropouts. With `--active` the picture must also
+keep changing.
+
+- The probe uses its own home folder inside `--out`, so your saves and logs
+  aren't touched. A new folder is a **cold** run, with no shader list; to get a
+  **warm** one, start from the `home` folder of an earlier run.
+- `--out` holds private paths and game symbols. Keep it outside the repository
+  and don't share it.
+- The game window opens on screen. Only one copy can run at a time.
+- `caffeinate` keeps the Mac awake. Plug it in, turn Low Power Mode off, and
+  let Spotlight and backups settle first.
+- The dummy audio driver avoids the startup deadlock (AS-022) but plays no
+  sound, so these runs say nothing about what you'd hear.
+- If the launch stops at the disc error screen (AS-019), run it again.
+  `--startup-limit 120` keeps the probe from waiting 20 minutes for it.
+- Mission stretches differ between runs. Compare GPU time and draws per frame
+  as well as FPS.
+- `--dump-every N` saves every Nth frame as a picture, to check the scene. It
+  slows the run, so don't use it while measuring.
+
+For CPU time, add `--sample 10`. For GPU time, record a Metal System Trace while
+the game runs:
+
+```sh
+xcrun xctrace record --template 'Metal System Trace' \
+  --attach "$(pgrep -x mechassault2_recomp_guest)" --time-limit 3s \
+  --output "<private folder>/game.trace"
+```
 
 ## Local development workflow
 

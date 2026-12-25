@@ -10,14 +10,9 @@ The macOS graph builds two native arm64 executables:
   storage, APU, USB, generated dispatch, and the NV2A executor, then enters the
   retail XBE on the off-main worker.
 
-The private target now reaches changing Day 1 Studios and MechAssault 2 title
-frames through the initial Metal backend with explicit CPU fallback, or through
-the CPU-only reference renderer. Deterministic SDL-hosted key actions can
-advance it through `Press START`, the campaign hub, and difficulty selection.
-The scripted route reaches active first-mission execution, although the
-fallback-heavy renderer remains far below real time and physical input,
-save/restart, and cooperative shutdown are not accepted; see
-[runtime.md](runtime.md).
+The private target boots to the title menu, the Main Hub and the first mission,
+drawing through the [Metal renderer](renderer.md). Controls, settings and log
+files are in [settings.md](settings.md).
 
 ## Launch and settings
 
@@ -30,33 +25,34 @@ _work/apple-silicon/game-no-generated/mechassault2_recomp
 ```
 
 When the private target has been configured as described in
-[build.md](build.md), launch it only against the validated owner-controlled
-directory:
+[build.md](build.md), launch it only against the `game_files` folder that
+[generation](generation.md#what-you-end-up-with) extracted and checked:
 
 ```sh
-MA2_GAME_DIR="<owner-only-validated-extracted-directory>" \
+MA2_GAME_DIR="<private destination>/game_files" \
   <private-build>/mechassault2_recomp_guest --safe-start
 ```
 
-`MA2_GAME_DIR` must name the validated extracted runtime directory, not the
-generation workspace. One diagnostic run against the generation workspace
+[settings.md](settings.md#game-and-window) lists what the game checks about that
+path. Don't use the smaller `game_files` in the generation workspace, `_work`.
+One diagnostic run against the generation workspace
 reached generated entry and then faulted at `0x70ABCDEF11` while
 `sub_000788C0__fast` followed guest marker `0xABCDEF01`. Restoring the validated
 runtime directory eliminated the fault and survived the bounded entry probe.
 Treat this signature as invalid runtime input; do not weaken memory or manifest
 validation to bypass it.
 
-The private Apple guest selects Metal when `RECOMP_PB_BACKEND` is absent or is
-`metal`. Set `RECOMP_PB_BACKEND=cpu` for the CPU-only correctness oracle. Any
-other value fails closed before memory or device startup. Metal remains
-offscreen and synchronous; SDL/AppKit continues to own the window and final
-presentation. The guest also enables the title-required asynchronous file-I/O
-and heap-reclamation modes before kernel initialization.
+Metal is the default renderer; `RECOMP_PB_BACKEND=cpu` selects the CPU
+reference. Any other value fails before memory or device startup. The renderer
+hands finished frames to the window's `CAMetalLayer`, and the main thread draws
+them; SDL/AppKit still owns the window. The guest also enables the
+asynchronous file I/O and heap reclamation this title needs before kernel
+initialization.
 
 The public shell defaults to a resizable 960x540 logical window,
-`safe_start=false`, and `smoke=false`. These are host defaults, not a game
-resolution. Closing the window, SIGINT, or SIGTERM requests cooperative
-shutdown.
+`safe_start=false`, and `smoke=false`. `RECOMP_WINDOW_WIDTH` and
+`RECOMP_WINDOW_HEIGHT` change the window; the game's render size is separate.
+Closing the window, SIGINT, or SIGTERM requests cooperative shutdown.
 
 - `--smoke` opens, pumps, and closes the real framebuffer host and exits after
   at least three successful pumps and a worker-start handshake. It does not
@@ -89,10 +85,11 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
   _work/apple-silicon/game-no-generated/mechassault2_recomp --smoke --safe-start
 ```
 
-The existing SDL framebuffer attempts accelerated presentation and may use
-software presentation if acceleration is unavailable. The shell reports the
-actual choice as `presentation_accelerated` or the explicit warning
-`presentation_software`; neither is an NV2A/game renderer. The dummy driver
+This is about the SDL framebuffer path, which the public shell uses and the
+private guest uses only when a frame can't be presented by the GPU. It attempts
+accelerated presentation and may use software presentation if acceleration is
+unavailable. The shell reports the actual choice as `presentation_accelerated`
+or the explicit warning `presentation_software`; neither is an NV2A/game renderer. The dummy driver
 normally selects software. A window, texture, or pump failure is an error.
 
 ### Deterministic diagnostic input
@@ -110,7 +107,7 @@ RECOMP_UI_SCRIPT='18000:key=13down,24000:key=13up,32000:key=13down,38000:key=13u
 entries. Supported actions are `key=<virtual-key>`, `key=<virtual-key>down`,
 `key=<virtual-key>up`, and `close`. A tap sends down then up in one scheduled
 action. `RECOMP_INPUT_LATCH=1` retains the press edge until the guest
-acknowledges it, which is necessary while CPU-rendered frames take seconds.
+acknowledges it, which matters when frames are slow, as with the CPU renderer.
 Virtual key 13 is Return and maps to Xbox Start in the legacy keyboard layout.
 The script clock begins when the SDL host opens, before private guest
 initialization. For diagnostic startup that can approach the retail deadline,
@@ -128,11 +125,16 @@ and active first-mission execution.
 
 ## Ownership and teardown
 
+While the window is open the host tells macOS that a user-initiated,
+latency-critical activity is running, so a hidden window isn't slowed by App
+Nap (`RECOMP_APP_NAP=1` allows it). The game, pushbuffer and audio threads ask
+for user-interactive priority.
+
 The process main thread alone invokes `xbox_FramebufferHostOpen`,
 `xbox_FramebufferHostPump`, and `xbox_FramebufferHostClose`; the shell rejects
-those operations from other threads. The private guest submits completed
-guest-memory scanout frames through the bounded handoff; SDL texture upload and
-presentation remain on the main thread.
+those operations from other threads. The private guest normally presents GPU
+frames through the Metal renderer. Frames the GPU can't present go through a
+bounded guest-memory handoff instead. Both are drawn on the main thread.
 
 The joinable worker initializes a distinct host thread-local context and
 monotonic start time, then runs its supplied initializer followed by its
@@ -145,10 +147,10 @@ resources. It checks SDL video/event ownership on close. Synthetic worker
 initialization has a three-second monotonic deadline; private retail
 initialization has a bounded 120-second deadline because validated guest memory,
 kernel, storage, audio, USB, and renderer setup has exceeded both 30 and 60
-seconds under heavy diagnostics or host load. Callback completion has a five-second monotonic deadline before
-the blocking `pthread_join`. On a missed deadline the process terminates
-without tearing resources out from under the worker, rather than detaching it
-or reporting success. Arbitrary blocking thread-exit destructors cannot be
+seconds under heavy diagnostics or host load. Callback completion has a
+five-second monotonic deadline before the blocking `pthread_join`. On a missed
+deadline the process terminates without tearing resources out from under the
+worker, rather than detaching it or reporting success. Arbitrary blocking thread-exit destructors cannot be
 timed out by `pthread_join` on macOS; the synthetic callback installs none, and
 the retail guest path must ensure its thread-exit cleanup also terminates.
 A CPU diagnostic replay that missed the former 60-second deadline subsequently
@@ -158,9 +160,33 @@ reached `guest_kernel_ready`, `host_ready`, and `guest_entry` under the
 The public shell's worker TLS is not guest state. The private initializer now
 establishes the guest register set, stack, TIB, XBE TLS, generated dispatch,
 thread-scoped intercepted exit, and MMIO producer registration on that same
-worker. Kernel-created guest threads register independently. Cooperative
-shutdown is still unproven after real retail entry; watchdog probes terminate
-diagnostically rather than claiming orderly teardown.
+worker. Kernel-created guest threads register independently.
+
+### Quitting
+
+**Status:** written and unit-tested on 2026-12-22, but not yet tried in the real
+game and not in this repository yet. Until it is, closing the window during play
+exits with status 1 and logs `worker_failed`.
+
+With the change, closing the window, SIGINT and SIGTERM all follow the same
+path:
+
+1. The host calls `ma2_guest_request_stop`, then waits up to five seconds for
+   the game worker.
+2. Each guest thread leaves at the edge of its next outermost kernel call
+   ([kernel_bridge.c](../../kit/source/runtime/src/kernel/kernel_bridge.c),
+   `guest_stop_point`). It never leaves at raised IRQL, and it releases any
+   guest locks it holds. Blocked waits and sleeps on guest threads end early.
+3. Save files are written in place on macOS, so the stop waits for open ones to
+   close, plus a quarter of a second for the next file of the same save. It
+   never waits longer than two seconds.
+4. The worker waits up to 2.5 seconds for the other guest threads, tears down
+   the devices, memory and renderer, and logs `guest_cleanup_passed`. The
+   process exits with status 0.
+
+A thread that loops without making a kernel call can't be stopped this way.
+Guest memory and the fault handlers then stay in place, and the process ends
+with `worker_failed` and status 1.
 
 ## Paths, instance lock, and privacy
 
@@ -170,6 +196,7 @@ creates these standard per-user directories, with bounded paths:
 | Purpose | Directory |
 |---|---|
 | Application support and lock | `~/Library/Application Support/MechAssault2` |
+| Saved games (private guest only) | `~/Library/Application Support/MechAssault2/Saved Games` |
 | Cache | `~/Library/Caches/MechAssault2` |
 | Structured log | `~/Library/Logs/MechAssault2` |
 
@@ -197,7 +224,7 @@ be denied in restricted/sandboxed contexts. Either failure is explicit, not a
 fallback.
 
 Host logs are fixed-vocabulary JSON lines written to the original stderr and
-`host.jsonl`; no argument, environment value, path, SDL error string, signal
+appended to `host.jsonl`; no argument, environment value, path, SDL error string, signal
 address, register, or stack is interpolated. Runtime/SDL stderr is suppressed
 while the shell is active because those strings can contain private paths;
 the shell emits sanitized, actionable status instead, including presentation
@@ -240,6 +267,5 @@ termination. Process tests use isolated synthetic homes and the dummy video
 driver to check smoke lifecycle ordering, CLI errors, path/symlink rejection,
 redaction, simultaneous instances (including different homes), signal shutdown,
 fatal diagnostics, and lock reacquisition. See [build.md](build.md#focused-tests)
-for the commands. Those public tests do not use retail data. Separate private
-validation establishes generated arm64 entry and title frames, but not campaign
-gameplay or the final 1080p30 gate.
+for the commands. Those public tests do not use retail data. Results from the
+real game are in [ROADMAP.md](../../ROADMAP.md).

@@ -7,6 +7,18 @@ such as `t03.pb-exec-role` are fact ids you can look up with `python wq.py "<id>
 The repository contains no game data. You need your own copy of the retail disc; the installer turns it into the PC
 build on your machine ([building.md](building.md), [patches.md](patches.md)).
 
+This page describes the Windows build. The Apple Silicon build in this fork uses the same generated code and patch set, and
+replaces the parts around them:
+
+| Part | Windows | Apple Silicon |
+|---|---|---|
+| Compiler | MSVC, x64 | Apple Clang, arm64, with an [ABI overlay](apple-silicon/abi.md) |
+| Graphics | NV2A to D3D11 | NV2A to [Metal](apple-silicon/renderer.md) |
+| Audio output | XAudio2 | SDL |
+| Window and input | Win32, XInput | [SDL/AppKit host](apple-silicon/host.md) |
+| Device registers | Vectored exception handler | [Signal handlers and a broker thread](apple-silicon/runtime.md#posix-mmio-signal-contract-and-host-handoff) |
+| Launcher, PC settings, bots, scenarios, FFmpeg movies | Yes | Not yet |
+
 ## 1. The pipeline at a glance
 
 ```

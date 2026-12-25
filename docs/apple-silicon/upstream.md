@@ -100,7 +100,8 @@ inventory.
 What 1.2.7 changes on macOS:
 
 - **Audio:** the GP and EP programs run natively (`src/apu/native`) instead of
-  through the DSP56300 interpreter.
+  through the DSP56300 interpreter, when the game finds the
+  [settings file](settings.md#threads-and-sound) made from the disc.
 - **Streaming:** wave bank reads run on their own thread. A duplicated POSIX
   handle shares its file descriptor, so `xbox_NtReadFile` reads at an offset
   with `pread`; `host_primitives` tests this.
@@ -108,7 +109,7 @@ What 1.2.7 changes on macOS:
   at high frame rates, invalid projectiles, and several freezes and crashes.
 - **Guest heap:** allocation is locked, as several guest threads allocate.
 
-What stays Windows-only: atomic saves (POSIX closes the file as before), split
+What stays Windows-only: atomic saves (POSIX writes the file in place), split
 screen, the language and prompt pages, the field of view setting, display
 pacing modes 3 and 4, and shaders built during the install (the Metal backend
 keeps its own list). `optional_contracts.c` and the POSIX branches answer the

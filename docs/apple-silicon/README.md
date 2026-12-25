@@ -18,53 +18,64 @@ assets stay on the developer's machine. See
    inputs or generated outputs.
 4. Separate reusable xboxrecomp fixes from MechAssault 2-specific changes so
    they can be proposed upstream.
-5. Port the installer, scenario editor, and auxiliary GUI tools after the game
-   is playable. Command-line tools needed to build or diagnose the game are not
-   deferred.
+5. Port the installer, scenario editor, and auxiliary GUI tools after the
+   campaign has been accepted. Command-line tools needed to build or diagnose
+   the game are not deferred.
 
-## Current baseline
+## Current state
 
-| Area | State in this clone | Port implication |
+As of 2026-12-24, on upstream 1.2.7. [issues.md](issues.md) has the detail and
+[ROADMAP.md](../../ROADMAP.md) the measurements.
+
+| Area | Works | Missing or unproven |
 |---|---|---|
-| Game target | [The game CMake file](../../kit/source/game/CMakeLists.txt) preserves the Windows GUI/launcher graph, builds a public native arm64 host shell, and conditionally builds a private generated guest with explicit SDL/AppKit and Metal boundaries. | The private guest now enters the retail XBE and reaches an active first-mission scene; behavioral acceptance and distribution remain. |
-| Platform primitives | The runtime's [platform target](../../kit/source/runtime/src/platform/CMakeLists.txt) selects `win32_compat.c` on non-Windows hosts. That implementation already contains Darwin-specific memory and timing paths. | Reuse and validate this layer instead of replacing it with game-specific wrappers. |
-| Memory | [xbox_memory_layout.c](../../kit/source/runtime/src/kernel/xbox_memory_layout.c) implements validated Darwin reservations, mirrors, 16 KB protection handling, and guest allocation/reclaim paths. | Host-page-isolated contiguous reuse removes the mission-load protection fault; synthetic tests and a 112-second scripted route under a 120-second watchdog pass without `SIGBUS`. |
-| Graphics | The CPU NV2A executor is the correctness reference. Homogeneous near-plane clipping removes the earlier diagonal streaks, hardware-correct alternating strip winding removes registered-fallback fragmentation, type-2 render targets preserve Morton-order output, and the matching mission A/B confirms the dependent texture-stage port removes the large purple floor bands and widespread white flecks. An Apple-only synchronous Metal correctness slice registers by default with explicit CPU fallback. | Serial CPU rendering remains about 1.37 FPS in the settled mission shot; four opt-in raster workers reach roughly 2.4-2.5 FPS in a representative passage but are not a hash-aligned acceptance result. Exact Metal visibility counts are required before retail draws can leave the CPU path. |
-| Input | SDL mapping, hotplug, keyboard fallback, capture, and OHCI delivery have synthetic coverage. Deterministic host key actions traverse `Press START` through mission loading, active mission execution, and the retail pause menu. A 330-second movement/camera/fire probe remained inside the letterboxed cinematic, so it did not prove control. | Re-run commands after an unambiguous HUD/player-control transition with close scheduled before the watchdog, then repeat with a physical controller and validate prompts, rumble, disconnect behavior, audio, and save/restart. |
-| Audio | SDL implements the existing `xa2_*` queue contract and retail APU/DSP startup runs. | Physical audible output, long-run pacing, device loss, and underrun behavior remain to be accepted. |
-| Video | The Apple guest currently uses lifted retail Bink decode because its native Bink contract is stubbed. A fullscreen-quad trace proves observed white blocks are already present in the decoded 720x480 source surface, not introduced by NV2A rasterization. | One-shot per-lifecycle safe-start skipping has traversed the retail startup and campaign route into the first mission through normal screen completion; native FFmpeg Bink parity remains later work. |
-| Game host layer | The SDL/AppKit shell owns presentation and lifecycle while the private bootstrap owns retail validation, guest services, dispatch, and generated entry. | Cooperative shutdown after real retail entry and native settings/distribution remain. |
-| Editor and packaging | The editor is Win32/Direct3D 11 and the installer builds with MSVC and Windows SDK tools. | Defer GUI parity and release packaging until the native game loop works. |
+| Game | Boots from a validated disc dump and plays the title menu, the Main Hub and the first mission, including quitting to the hub and going back in. | The rest of the campaign, bot matches and custom scenarios haven't been tried. |
+| Graphics | A Metal renderer that keeps everything on the GPU, at 1920x1080 and 16:9 by default, with nothing falling back to the CPU in those scenes. See [renderer.md](renderer.md). | Thin coloured lines around lamps and vehicles are unclassified. Scene loads freeze the picture for 0.2-0.5 s. |
+| Speed | On an M5, the 180-second first-mission run averages 198 FPS with no frame over 20 ms. | One run on 1.2.7, from a cold cache. The warm run hasn't been repeated, and no other Mac has been measured. |
+| Input | Keyboard with `RECOMP_KEYBOARD=1`, in two [fixed layouts](settings.md#keyboard): number pad, or W/A/S/D. SDL controller mapping and hotplug pass synthetic tests. | The W/A/S/D layout and physical controllers haven't been tested in play. No rebinding, mouse aiming or keyboard prompts. |
+| Audio | The emulated Xbox audio chip plays through SDL and keeps real time. Its two sound programs run as native code when generation has made their [settings file](settings.md#threads-and-sound). | Nobody has checked it through speakers. Rare dropouts are possible. |
+| Movies | Play through the game's own decoder, or are skipped with `--safe-start`. | Some show white blocks. Upstream's FFmpeg player isn't ported. |
+| Memory and devices | Xbox memory on 16 KB pages, and trapped device registers decoded from arm64 instructions. See [runtime.md](runtime.md). | |
+| Quitting | A cooperative shutdown is written and passes its unit tests. | It hasn't been tried in the real game and isn't in this repository yet. Closing the window during play exits with an error status. |
+| Settings and packaging | Environment variables only: [settings.md](settings.md). | No app bundle, installer, launcher or settings page. The scenario editor is Windows-only. |
 
-This clone does not contain the latest xboxrecomp runtime as one clean
-snapshot. Its runtime declares version 0.9.0, while its trimmed toolkit README
-describes v0.13.0 and includes later project-specific work. Current xboxrecomp
-main is v0.18.0 and already contains additional Apple Silicon foundations.
-See [upstream.md](upstream.md) before implementing or importing a runtime fix.
+The runtime in this repository isn't a clean copy of one xboxrecomp release. It
+declares version 0.9.0, the trimmed toolkit README describes v0.13.0, and both
+include later project-specific work. The survey in [upstream.md](upstream.md)
+is pinned to v0.18.0; read it before writing or importing a runtime fix.
 
 ## Milestones
 
-| Milestone | Exit condition |
-|---|---|
-| AS0: Baseline | A documented, repeatable arm64 macOS configure attempt identifies failures without modifying or committing game data. |
-| AS1: Portable build graph | The runtime and a game host target compile with Apple Clang for arm64. Platform-specific sources and dependencies are selected explicitly. |
-| AS2: Guest initialization | A locally generated build loads the supported retail XBE, maps guest memory, initializes the kernel bridge, and reaches the guest entry point. |
-| AS3: First frame | The game creates a window and presents a correct frame through a non-D3D11 path. |
-| AS4: Playable loop | Controller/keyboard input, storage, timing, and enough graphics work to enter and play a mission. |
-| AS5: Media parity | APU audio and required movie playback work with recoverable device errors. |
-| AS6: Distribution | A self-contained macOS app can be built locally; signing, notarization, updater/installer work, and editor support are tracked separately. |
+| Milestone | Status | Exit condition |
+|---|---|---|
+| AS0: Baseline | Done | A documented, repeatable arm64 macOS configure attempt identifies failures without modifying or committing game data. |
+| AS1: Portable build graph | Done | The runtime and a game host target compile with Apple Clang for arm64. Platform-specific sources and dependencies are selected explicitly. |
+| AS2: Guest initialization | Done | A locally generated build loads the supported retail XBE, maps guest memory, initializes the kernel bridge, and reaches the guest entry point. |
+| AS3: First frame | Done | The game creates a window and presents a correct frame through a non-D3D11 path. |
+| AS4: Playable loop | In progress: the first mission can be controlled from the keyboard; a physical controller and save/restart are untested | Controller/keyboard input, storage, timing, and enough graphics work to enter and play a mission. |
+| AS5: Media parity | In progress: audio runs but hasn't been checked by ear; movies have white blocks | APU audio and required movie playback work with recoverable device errors. |
+| AS6: Distribution | Not started | A self-contained macOS app can be built locally; signing, notarization, updater/installer work, and editor support are tracked separately. |
 
 Passing a milestone requires a recorded command, host details, result, and a
 small reproducible test. "Compiles" and "runs" are separate results.
 
 ## Documentation map
 
+To build and play, read in this order: [tools.md](tools.md),
+[generation.md](generation.md), [build.md](build.md), then
+[settings.md](settings.md).
+
+- [settings.md](settings.md): keyboard layouts, the main Mac settings, where
+  saves and logs are, and known launch problems.
+- [renderer.md](renderer.md): how the Metal renderer works, what still falls
+  back to the CPU, and the shader cache.
+- [ROADMAP.md](../../ROADMAP.md): the performance plan and every measurement.
 - [baseline.md](baseline.md): pinned revisions, reproducible path inventory,
   Windows invariants, and strict generator/patch baseline.
 - [formats.md](formats.md): game containers and resource formats, existing
   parsers, and unknowns.
-- [tools.md](tools.md): repository tooling, host dependencies, and the
-  upstreaming workflow.
+- [tools.md](tools.md): repository tooling, host dependencies, performance
+  measurement, and the upstreaming workflow.
 - [data-types.md](data-types.md): guest/host ABI and serialized data rules that
   matter on arm64.
 - [issues.md](issues.md): prioritized, evidence-backed port issue register.
@@ -77,13 +88,13 @@ small reproducible test. "Compiles" and "runs" are separate results.
 - [generation.md](generation.md): deterministic private generation, patch,
   FastCode, and asset-validation workflow.
 - [build.md](build.md): native arm64 core and host graph, target boundaries,
-  validation commands, and remaining guest work.
+  test commands, and validation records.
 - [abi.md](abi.md): verified private-header adaptation, arm64 conformance
   tests, complete generated-core audit, and guest-entry contract inventory.
 - [host.md](host.md): native SDL/AppKit shell, worker lifecycle, private
   per-user paths, structured logging, and signal-chain boundary.
-- [architecture.md](../architecture.md): current Windows architecture and
-  static recompilation pipeline.
+- [architecture.md](../architecture.md): the static recompilation pipeline and
+  the Windows architecture.
 - [fact-index.md](../fact-index.md): searchable long-form research already in
   the repository.
 

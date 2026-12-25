@@ -3,7 +3,22 @@
 Goal: native arm64 build that holds **≥ 30 FPS in the front-end menus and in
 active campaign missions**, with no CPU fallback in steady state.
 
-Where we are (2026-12-12, now on `main`):
+Where we are (2026-12-24, on `main`, with upstream 1.2.7 merged):
+
+- The bar is met at 1920×1080 on an M5, with nothing drawn by the CPU: title
+  menu 138 FPS (median), Main Hub 267 FPS, and first mission 198 FPS over
+  180 s of active play with no frame over 20 ms. The mission figure is one
+  cold run on 1.2.7. The menu and hub were measured on 1.1.5. Phase 7 has the
+  runs.
+- Still open: a warm mission sample on 1.2.7, rare long frames (Phase 6),
+  0.2–0.5 s freezes while a scene loads (Phase 7), sound checked on a real
+  output device, a clean quit tried in the real game, and everything after the
+  first mission.
+- [renderer.md](docs/apple-silicon/renderer.md) describes the renderer as it is
+  now. The [issue register](docs/apple-silicon/issues.md) lists what is known to
+  be broken.
+
+How it got here, measured at 640×480 on 2026-12-12 and 2026-12-13:
 
 - `nv2a_metal.mm` is a GPU-resident Metal renderer. It has exact visibility
   counts, cube maps, stencil (`Depth32Float_Stencil8`) and fog factors that
@@ -31,7 +46,9 @@ Where we are (2026-12-12, now on `main`):
   `RECOMP_METAL_VERTEX_PROGRAMS=0`, same build). The pushbuffer thread now
   mostly waits. GPU attribute fetch then cut its draw time from 3.7 to
   2.0 ms per frame (A/B with `RECOMP_VERTEX_PULL=0`: 51.3 → 54.9 FPS). The
-  busiest remaining CPU work is the audio DSP emulator (`dsp56k_*`).
+  busiest CPU work left at that point was the audio DSP emulator (`dsp56k_*`).
+  Upstream 1.2.7 can replace it with native code (see
+  [runtime.md](docs/apple-silicon/runtime.md#audio-input-and-presentation)).
 - `RECOMP_PERF=1` logs `[PERF]`, `[PERF-VISIBILITY]` and `[NV2A-METAL]` lines:
   accepted and declined draws, declines grouped by reason, render-to-texture
   blits and reuses, sampled declines, and textures that force a write-back.
@@ -123,9 +140,10 @@ Where we are (2026-12-12, now on `main`):
     `~/Library/Caches/MechAssault2/metal-shaders.bin`
     (`ma2_metal_open_cache`). At launch, before the executor starts, all of
     them begin compiling in the background, so later draws find them ready.
-    The file is saved at most every ten seconds while it changes (the guest
-    still has no clean shutdown) and at destroy. It is written whole and
-    renamed into place. A changed combiner shader source, a bad checksum or
+    The file is saved at most every ten seconds while it changes, and at
+    destroy. The regular saves matter because quitting never reached destroy;
+    a clean quit is written, but not yet tried in the real game or committed.
+    The file is written whole and renamed into place. A changed combiner shader source, a bad checksum or
     a malformed record makes the renderer ignore the file and replace it.
     `RECOMP_METAL_CACHE=0` turns it off; `metal_backend_shader_cache` checks
     that a second renderer draws specialised at its first draw, and that a
@@ -178,9 +196,11 @@ decline per frame can cost more than the rest of the frame.
   captures N seconds plus an optional `sample` profile, and prints FPS, the
   last Metal counters and decline samples.
   - [x] Input goes through `RECOMP_UI_LIVE` (in-process). `--mission` taps
-    Return until `RECOMP_BOT_DIAG` reports the player's look component
-    (about 290 s after launch: the opening cinematic does not skip), then
-    measures. `--dump-every N` saves frames to check the scene.
+    Return until `RECOMP_BOT_DIAG` reports the player's look component, then
+    measures. The opening cinematic does not skip, so that takes about 152 s
+    from launch. Until 73599c2 (2026-12-22) it took 274-290 s, because the
+    taps kept pausing the scene. `--dump-every N` saves frames to check the
+    scene.
   - [x] p50/p99 frame time: `[PERF-PACING]` reports each 5 s window's
     median, p95, p99 and max, and counts intervals over 36 ms and 50 ms.
     Percentiles do not add up across windows; those counts do, so the
@@ -209,8 +229,13 @@ decline per frame can cost more than the rest of the frame.
   for CPU, with the Metal System Trace in Instruments for GPU and command
   buffer timing. Record per-thread time for the guest CPU thread, the
   pushbuffer thread, raster workers and audio.
-- [ ] **Per-frame counters** for GPU waits (`finish()` calls), command buffers
-  committed, bytes uploaded, texture-cache misses and pipeline-cache misses.
+- [x] **Counters** for GPU waits (`finish()` calls), command buffers
+  committed, bytes uploaded, texture-cache misses and pipeline builds. With
+  `RECOMP_PERF=1` the `[NV2A-METAL] operations=` and `vertex programs:` lines
+  give them as running totals; divide the change between two lines by the change
+  in `flips=` for a per-frame figure.
+  - [ ] They are averages, so they cannot explain one long frame (see the load
+    stalls in Phase 7).
 
 Exit: we can say what each frame's milliseconds are spent on, for the menu and
 for a mission.
@@ -263,14 +288,18 @@ per-frame sync, uploads and vertex work (Phase 3).
   alpha-blended, about 1.4 a frame) cost a sync for nothing. The first
   mission now has no declines: 39.7 -> 46.5 FPS median. Points still
   decline.
-- [ ] Close declines in order of cost. Likely candidates:
-  - more texture formats (palettized P8, YUY2/UYVY, compressed formats on
-    linear surfaces),
-  - polygon offset through `setDepthBias`,
-  - surface aliasing (the same memory bound as both a render target and a
-    texture),
-  - unusual primitive types (quads and quad strips converted to triangle
-    indices on the GPU side).
+- [ ] Close declines in order of cost, if later missions hit them. Quads, quad
+  strips and polygons are already drawn as triangles, P8 and YUV textures are
+  decoded, and aliased surfaces no longer wait (Phase 5). What still declines:
+  - polygon offset (`setDepthBias` could do it),
+  - points,
+  - R5G6B5 colour targets,
+  - depth or stencil testing with a swizzled colour target,
+  - linear volumes, volumes outside PROJECT3D, and custom borders on mipmapped,
+    cube, volume or anisotropic textures.
+
+  [renderer.md](docs/apple-silicon/renderer.md#what-still-falls-back-to-the-cpu)
+  has the full list.
 - [ ] Check emissive and lamp lines (the purple/yellow edges from `TODO.md`)
   against the CPU oracle once the scene is drawn fully on the GPU.
 
@@ -368,9 +397,12 @@ per-frame sync, uploads and vertex work (Phase 3).
   - Expand palettes and odd formats in a compute kernel, if a scene needs it.
 - [ ] **Cheaper cache invalidation.** Hash on upload, track dirty pages for
   guest writes, and skip re-hashing large static textures every frame.
-- [ ] **Upload rings for vertices, indices, constants and staging**, with
-  three frames' worth of space. The toolkit's 4 MB DrawPrimitiveUP ring is the
-  model. No per-draw `newBuffer` calls.
+- [x] **Upload rings for vertices and indices.** Up to eight 16 MB blocks are
+  used in turn, each again once the GPU has finished reading it (Phase 5).
+  Constants go in with `setVertexBytes` and `setFragmentBytes`. Neither needs a
+  `newBuffer` call per draw.
+  - [ ] Surface loads, write-backs and readbacks still allocate a staging buffer
+    each. Pool them if they show up in a profile.
 
 ## Phase 5: CPU and GPU overlap (frames in flight)
 
