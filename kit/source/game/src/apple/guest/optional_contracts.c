@@ -12,6 +12,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The names the guest call macros use. */
+#define eax g_eax
+#define ecx g_ecx
+#define esp g_esp
+
 extern ptrdiff_t g_xbox_mem_offset;
 float pc_display_aspect(float original); /* platform/pc_frontend.h */
 
@@ -538,10 +543,41 @@ int ma2_pc_submenu_update(uint32_t object, uint32_t vtable)
     return -1;
 }
 
+/* If a Video Calibration slider moved, keep its level (position + offset) and
+ * give the display object the level it wants (base - level, or the level). */
+static void preview_calibration(uint32_t object, uint32_t slider, uint32_t level, float offset,
+                                int inverted, float base, uint32_t method, uint32_t return_address)
+{
+    uint32_t widget = MEM32(object + slider);
+    if (!widget)
+        return;
+    float value = MEMF(widget + 0xC4) + offset;
+    if (value == MEMF(object + level))
+        return;
+    MEMF(object + level) = value;
+    uint32_t saved_esp = esp;
+    ecx = MEM32(object + 0x64);
+    PUSH32(esp, 0);
+    MEMF(esp) = inverted ? base - value : value;
+    uint32_t target = MEM32(MEM32(ecx) + method);
+    PUSH32(esp, return_address);
+    RECOMP_ICALL_SAFE(target, saved_esp);
+}
+
+/* The generated hook returns this result instead of running the menu's own
+ * update (0x002206BD), because the Windows edition opens its settings page here.
+ * The Mac keeps the disc's Video Calibration menu, so do that update's work:
+ * preview the brightness, contrast and gamma sliders, then run the update all
+ * menus share. Its result is 2 once the player leaves. */
 int ma2_pc_video_menu_update(uint32_t object)
 {
-    (void)object;
-    return 2;
+    preview_calibration(object, 0x6C, 0x78, -0.5f, 0, 0.0f, 0x9C, 0x00220701u);
+    preview_calibration(object, 0x70, 0x7C, -0.5f, 1, 0.0f, 0x98, 0x0022073Fu);
+    preview_calibration(object, 0x74, 0x80, 0.5f, 1, 2.0f, 0xA0, 0x00220786u);
+    ecx = object;
+    PUSH32(esp, 0x0022078Du);
+    RECOMP_ABI_CALL(0x001FD243u, sub_001FD243);
+    return (int)eax;
 }
 
 uint32_t ma2_pc_wide(const wchar_t *text)

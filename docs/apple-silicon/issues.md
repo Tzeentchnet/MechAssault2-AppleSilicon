@@ -16,7 +16,7 @@ findings belong in the fact wiki.
 
 ## Issue status
 
-Updated 2026-12-24.
+Updated 2026-12-25.
 
 | ID | Priority | Status / evidence | Problem | Next proof |
 |---|---|---|---|---|
@@ -45,6 +45,7 @@ Updated 2026-12-24.
 | AS-023 | P2 | open / observed | One cold launch on 2026-12-14 stopped drawing about 220 s in, during the opening sequence, with the game alive and no error logged. | Sample the process if it happens again. |
 | AS-024 | P3 | open / observed | Since 2026-12-15 some runs draw about 119 window frames a second instead of 60, which doubles the upscaler's work. | Log the display's refresh rate and the presenter's draw requests. |
 | AS-025 | P2 | resolved / confirmed | Button prompts in widescreen menus overlapped their icon or sat too far from it. The disc gives a button icon and its caption separate widescreen positions, which fit together on a 720 pixel wide 16:9 screen. The widescreen patch lays menus out 853 units wide, which moved the captions but not the icons. On the disc, 104 of 322 pairs overlapped this way. The Windows edition corrects it in its menu overlay, which also replaces the icons with key names, so the Mac doesn't load it. [button_prompts.c](../../kit/source/game/src/apple/guest/button_prompts.c) now makes the same correction to the loaded menus and keeps the icons; none of the 322 pairs overlap. Checked in the game on 2026-12-24 at 16:9 in the Main Hub, pause menu, player options, profiles, multiplayer and dialogs, and in two menus at 21:9. The 4:3 view is unchanged. | The `button_prompts` test covers the rule. 14 pairs in online and Conquest menus still have a wide gap, from the disc's own layout; these weren't opened in the game. |
+| AS-026 | P3 | open / confirmed | Player Options > Video Settings opens the disc's own menu, and its brightness, contrast and gamma levels are saved, but they don't change the picture. The game turns them into a gamma ramp and writes it to the display palette registers (`PRMDIO`), which the runtime ignores. Until 2026-12-25 the menu closed at once, because the Mac's `ma2_pc_video_menu_update` answered "closed" in place of the menu's own update. | Keep the palette writes and apply the ramp when the frame is drawn to the window, then compare the three sliders at both ends. |
 
 ## Resolved issues
 
